@@ -1,4 +1,4 @@
-## Unreleased
+## 0.5.14
 
 - **Reshare in the browser.** The WASM build answers `Wallet:reshare` and
   `Wallet:repairRemoteKey` (they were "unknown endpoint"), with the same
