@@ -327,6 +327,37 @@ messages no round was waiting for. That last case means the signing fleet and
 this libwallet run different revisions of the TSS protocol: `repairRemoteKey`
 won't help, and the error should be reported with its text.
 
+## Changing the 2FA contact
+
+The email or phone number behind the remote share can't be edited in place.
+To move a wallet to a new contact, reshare it onto a RemoteKey created for
+that contact:
+
+```dart
+// 1. A RemoteKey for the NEW contact, verified by the code sent there.
+final s = await client.remoteKeys.create(email: newEmail); // or number:
+final v = await client.remoteKeys.validate(session: s.session, code: code);
+
+// 2. Reshare from the two local shares onto a committee with that RemoteKey.
+await for (final e in client.wallets.reshare(wallet.id,
+  oldKeys: [
+    KeyDescription.vault(deviceEntryId, walletKeyId: device.id),
+    KeyDescription(type: 'Password', id: pass.id, key: userPassword),
+  ],
+  newKeys: [
+    KeyDescription.vault(newDevice.id),
+    KeyDescription.password(userPassword),
+    KeyDescription.remoteKey(v.remoteKey),
+  ],
+)) { /* Progress … Complete(wallet) */ }
+```
+
+The new contact is proven by its code and the change is authorised by the
+local shares, so the old contact isn't asked. It is a reshare like any other:
+verify the new local shares, then replace the backup, since backups made
+before it no longer restore the wallet. For the `Wallet:multiCreate` pair, do
+each wallet in turn with a RemoteKey session of its own.
+
 ## In the browser (WASM)
 
 The WASM build answers the same requests with the same parameters, so the

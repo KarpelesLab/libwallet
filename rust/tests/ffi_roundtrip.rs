@@ -3540,6 +3540,71 @@ fn device_transfer_keeps_the_device_share_in_the_vault() {
 }
 
 #[test]
+fn remotekey_reshare_onto_a_new_remote_key_over_live_wdrone() {
+    // Changing the 2FA contact: reshare from the two local shares onto a
+    // committee whose RemoteKey was created for the new contact (here the same
+    // test number, which still gives a different RemoteKey). The fleet takes
+    // no part in that reshare, only the upload of the new share. The new
+    // remote share must then work: a second reshare has the wdrone play it.
+    // Gated behind SPOT_LIVE=1.
+    if std::env::var("SPOT_LIVE").ok().as_deref() != Some("1") {
+        return;
+    }
+    let h = new_env();
+    let wi = request(h, r#"{"path":"Info:setWalletInfo","params":{"ClientId":"com.ellipx.walletapp","Name":"libwallet-tests"}}"#);
+    assert_eq!(wi["result"], "success", "{wi}");
+    let validate = |session: &str| -> String {
+        let v = request(h, &format!(r#"{{"path":"RemoteKey:validate","params":{{"session":"{session}","code":"000000"}}}}"#));
+        v["data"]["RemoteKey"].as_str().unwrap_or_else(|| panic!("validate: {v}")).to_string()
+    };
+    let new_key = || -> String {
+        let n = request(h, r#"{"path":"RemoteKey:new","params":{"number":"+14045551234"}}"#);
+        validate(n["data"]["session"].as_str().unwrap_or_else(|| panic!("new: {n}")))
+    };
+    let reshare = |id: &str, old: String, new: String| -> serde_json::Value {
+        let (rx, ud) = request_async(h, &format!(r#"{{"path":"Wallet/{id}:reshare","params":{{"Old":{old},"New":{new}}}}}"#));
+        let resp = rx.recv_timeout(Duration::from_secs(240)).expect("reshare resolved");
+        drop(unsafe { Box::from_raw(ud as *mut Sender<String>) });
+        serde_json::from_str(&resp).unwrap()
+    };
+    let ids = |w: &serde_json::Value, kind: &str| -> Vec<String> {
+        w["Keys"].as_array().unwrap().iter().filter(|k| k["Type"] == kind).map(|k| k["Id"].as_str().unwrap().to_string()).collect()
+    };
+
+    let rk_old = new_key();
+    let w = request(h, &format!(
+        r#"{{"path":"Wallet","verb":"POST","params":{{"Name":"Contact","Curve":"ed25519","Keys":[{{"Type":"Plain"}},{{"Type":"Plain"}},{{"Type":"RemoteKey","Key":"{rk_old}"}}]}}}}"#
+    ));
+    assert_eq!(w["result"], "success", "create failed: {w}");
+    let (id, pubkey) = (w["data"]["Id"].as_str().unwrap().to_string(), w["data"]["Pubkey"].clone());
+
+    // Onto a RemoteKey of its own (a different crws than the wallet's).
+    let rk_new = new_key();
+    assert_ne!(rk_new.split(':').next(), rk_old.split(':').next(), "a new RemoteKey");
+    let plain = ids(&w["data"], "Plain");
+    let a = reshare(
+        &id,
+        format!(r#"[{{"Id":"{}"}},{{"Id":"{}"}}]"#, plain[0], plain[1]),
+        format!(r#"[{{"Type":"Plain"}},{{"Type":"Plain"}},{{"Type":"RemoteKey","Key":"{rk_new}"}}]"#),
+    );
+    assert_eq!(a["result"], "success", "reshare onto the new RemoteKey failed: {a}");
+    assert_eq!(a["data"]["Pubkey"], pubkey);
+
+    // The new remote share is live: the wdrone co-reshares with it.
+    let rn = request(h, &format!(r#"{{"path":"RemoteKey:reshare","params":{{"key":"{rk_new}"}}}}"#));
+    assert_eq!(rn["result"], "success", "RemoteKey:reshare on the new key failed: {rn}");
+    let rk_new2 = validate(rn["data"]["session"].as_str().expect("session"));
+    let b = reshare(
+        &id,
+        format!(r#"[{{"Id":"{}"}},{{"Type":"RemoteKey","Id":"{}","Key":"{rk_new2}"}}]"#, ids(&a["data"], "Plain")[0], ids(&a["data"], "RemoteKey")[0]),
+        format!(r#"[{{"Type":"Plain"}},{{"Type":"Plain"}},{{"Type":"RemoteKey","Key":"{rk_new2}"}}]"#),
+    );
+    assert_eq!(b["result"], "success", "reshare with the new remote share failed: {b}");
+    assert_eq!(b["data"]["Pubkey"], pubkey);
+    LibwalletDestroy(h);
+}
+
+#[test]
 fn remotekey_reshare_multicreate_pair_over_live_wdrone() {
     // A Wallet:multiCreate pair shares one RemoteKey. Restoring it means
     // resharing both wallets: this pins down whether one fresh RemoteKey
