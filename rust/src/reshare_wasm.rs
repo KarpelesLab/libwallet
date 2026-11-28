@@ -16,7 +16,7 @@ use futures_util::StreamExt;
 use serde_json::{json, Value};
 
 use tsslib::frosttss::{Key as FrostKey, Keygen};
-use tsslib::tss::{BrokerResult, JsonMessage, MessageBroker, MessageReceiver, Parameters};
+use tsslib::tss::{BrokerResult, Message as JsonMessage, MessageBroker, MessageReceiver, Parameters};
 
 use crate::env::Env;
 use crate::error::{Error, Result};
@@ -241,4 +241,164 @@ pub async fn join_sign(env: &Env, wallet_id: &str, remote_key: &str, peers: &[Jo
     let sig = run_ceremony(client.clone(), sid.clone(), broker.clone(), out_rx, || signing.try_result()).await?;
     if sig.signature.len() != 64 { return Err(Error::Env(format!("joinSign: expected 64-byte signature, got {}", sig.signature.len()))); }
     Ok(sig.signature)
+}
+
+// ── Wallet:reshare (wasm) ───────────────────────────────────────────────────
+//
+// The same ceremony as the native `reshare::{reshare_frost, reshare_dkls}`,
+// over the same shared pieces (`reshare_common`: committees, hub, error
+// wording, party start). What differs is only the driving: here every
+// in-process party runs on the one thread, the wdrone's frames arrive through
+// a channel, and a single timer bounds the whole ceremony.
+
+use crate::reshare_common::{check_reshare, rounds_error, start_dkls_parties, start_frost_parties, LocalParties, RemoteParty, ResharePlan, RESHARE_ROUNDS_TIMEOUT_SECS};
+use crate::sign::KeyDescription;
+
+/// A wdrone playing an old RemoteKey party: frames for it are queued for the
+/// sender task (Go `spotPeer.Send` addressing).
+struct QueuedRemote {
+    sid: String,
+    peer: String,
+    out: UnboundedSender<OutMsg>,
+}
+
+impl RemoteParty for QueuedRemote {
+    fn send(&self, msg: &JsonMessage) -> BrokerResult {
+        let body = serde_json::to_vec(msg).map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?;
+        let kind = if msg.to.is_some() { "single" } else { "broadcast" };
+        let from_id = msg.from.as_ref().map(|f| f.id.clone()).unwrap_or_default();
+        let _ = self.out.unbounded_send(OutMsg {
+            target: format!("{}/walletsign/{}/{kind}", self.peer, self.sid),
+            sender: format!("/{}/{from_id}", self.sid),
+            body,
+        });
+        Ok(())
+    }
+}
+
+/// selectPeer: the first wdrone of the fleet that answers a ping.
+async fn select_peer(client: &spotlib::Client, client_id: Option<&str>) -> Result<String> {
+    let ids = crate::walletsign::fetch_peer_spot_ids(client, client_id).await?;
+    for k in &ids {
+        if client.query(&format!("{k}/ping"), &[0u8; 32], Duration::from_secs(10)).await.is_ok() {
+            return Ok(k.clone());
+        }
+    }
+    Err(Error::Env("reshare: no wdrone peer answered ping".into()))
+}
+
+/// The transport of a browser reshare: the frames the wdrones send back, the
+/// reason one of them gave for failing, and the ceremony's deadline.
+struct Rounds {
+    in_rx: UnboundedReceiver<Vec<u8>>,
+    fail: Arc<Mutex<Option<String>>>,
+    deadline: gloo_timers::future::TimeoutFuture,
+}
+
+/// Start the remote side of a reshare: for each old RemoteKey, pick a wdrone,
+/// listen on the session, and run the `walletsign/<sid>/init` handshake. The
+/// deadline starts here, so it covers the handshake as well as the rounds.
+async fn start_remotes(env: &Env, plan: &ResharePlan, threshold: usize, curve: &str, protocol: &str) -> Result<Rounds> {
+    let fail: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    {
+        let slot = fail.clone();
+        plan.hub.set_on_error(Box::new(move |reason| {
+            slot.lock().unwrap().get_or_insert(reason);
+        }));
+    }
+    let (in_tx, in_rx) = unbounded::<Vec<u8>>();
+    let deadline = gloo_timers::future::TimeoutFuture::new((RESHARE_ROUNDS_TIMEOUT_SECS * 1000) as u32);
+    if plan.remotes.is_empty() {
+        return Ok(Rounds { in_rx, fail, deadline });
+    }
+
+    let client = env.spot_start().map_err(|e| Error::Env(e.to_string()))?;
+    client.wait_online(Duration::from_secs(15)).await.map_err(|e| {
+        Error::Env(format!("spot network unavailable (could not reach the relay mesh to contact the remote 2FA participant): {e}"))
+    })?;
+    let client_id = env.config_get("walletinfo:clientId").ok().flatten().and_then(|b| String::from_utf8(b).ok()).filter(|s| !s.is_empty());
+
+    let (out_tx, mut out_rx) = unbounded::<OutMsg>();
+    for r in &plan.remotes {
+        // Inbound first: the closure holds only the Send+Sync sender.
+        let tx = in_tx.clone();
+        client.set_handler(&r.sid, Some(move |m: &spotlib::Message| {
+            let _ = tx.unbounded_send(m.body.clone());
+            Ok(None)
+        }));
+        let peer = select_peer(&client, client_id.as_deref()).await?;
+        plan.hub.add_remote(&r.party.id, Arc::new(QueuedRemote { sid: r.sid.clone(), peer: peer.clone(), out: out_tx.clone() }));
+        let body = serde_json::to_vec(&plan.init_info(&r.party, threshold, curve, protocol)).map_err(|e| Error::Env(e.to_string()))?;
+        client
+            .query(&format!("{peer}/walletsign/{}/init", r.sid), &body, Duration::from_secs(15))
+            .await
+            .map_err(|e| Error::Env(format!("reshare: wdrone init failed: {e}")))?;
+    }
+    // The sender task owns the Client and ends when the hub (and with it the
+    // last queue sender) is dropped. One task, awaited in order: a frame is
+    // never overtaken by a later one. A failed send surfaces as the ceremony
+    // error rather than as two minutes of silence.
+    drop(out_tx);
+    let send_failed = fail.clone();
+    wasm_bindgen_futures::spawn_local(async move {
+        while let Some(o) = out_rx.next().await {
+            if let Err(e) = client.send_to_with_from(&o.target, &o.body, &o.sender, Duration::from_secs(20)).await {
+                send_failed.lock().unwrap().get_or_insert(format!("could not send a round message to the remote participant: {e}"));
+            }
+        }
+    });
+    Ok(Rounds { in_rx, fail, deadline })
+}
+
+/// Run the started parties to completion: feed each frame from the wdrones to
+/// the hub (which runs the rounds), until every in-process party finished, a
+/// participant reported a failure, or the deadline passed.
+async fn run_rounds<K>(plan: &ResharePlan, mut rounds: Rounds, mut parties: LocalParties<K>) -> Result<HashMap<String, K>> {
+    loop {
+        let remote_failure = || rounds.fail.lock().unwrap().clone();
+        match parties.poll() {
+            Ok(true) => return Ok(parties.into_shares()),
+            Ok(false) => {}
+            Err(e) => return Err(rounds_error(remote_failure(), false, None, format!("reshare failed: {e}"))),
+        }
+        if let Some(reason) = remote_failure() {
+            return Err(rounds_error(Some(reason), false, None, String::new()));
+        }
+        match select(rounds.in_rx.next(), &mut rounds.deadline).await {
+            Either::Left((Some(bytes), _)) => plan.hub.deliver_inbound_bytes(&bytes),
+            Either::Left((None, _)) => return Err(Error::Env("reshare: inbound channel closed".into())),
+            Either::Right(_) => {
+                let (local_done, local_total) = parties.progress();
+                let progress = plan.hub.progress(local_done, local_total);
+                return Err(rounds_error(remote_failure(), true, Some(&progress), String::new()));
+            }
+        }
+    }
+}
+
+/// `Wallet:reshare` (wasm): rotate a wallet's shares to a new committee,
+/// keeping its group public key. An old RemoteKey share is played by the
+/// wdrone fleet over the walletsign transport; a new one is sealed to the
+/// fleet and uploaded once every local share is sealed.
+pub async fn reshare(env: &Env, wallet_id: &str, old_keys: &[KeyDescription], new_keys: &[KeyDescription]) -> Result<()> {
+    let wallet = crate::models::wallet::fetch(env, wallet_id)?.ok_or_else(|| Error::Env("wallet not found".into()))?;
+    match wallet.curve.as_str() {
+        "ed25519" => {
+            let threshold = check_reshare(&wallet, "ed25519", "frost", old_keys, new_keys)?;
+            let plan = ResharePlan::new(&wallet, old_keys, new_keys)?;
+            let rounds = start_remotes(env, &plan, threshold, "ed25519", "frost").await?;
+            let parties = start_frost_parties(&plan, &wallet, old_keys, threshold)?;
+            let shares = run_rounds(&plan, rounds, parties).await?;
+            crate::models::wallet::persist_reshared_frost_async(env, &wallet, new_keys, &plan.new_wk_ids, &plan.new_parties, &shares).await
+        }
+        "secp256k1" => {
+            let threshold = check_reshare(&wallet, "secp256k1", "dkls23", old_keys, new_keys)?;
+            let plan = ResharePlan::new(&wallet, old_keys, new_keys)?;
+            let rounds = start_remotes(env, &plan, threshold, "secp256k1", "dkls23").await?;
+            let parties = start_dkls_parties(&plan, &wallet, old_keys, threshold)?;
+            let shares = run_rounds(&plan, rounds, parties).await?;
+            crate::models::wallet::persist_reshared_dkls_async(env, &wallet, new_keys, &plan.new_wk_ids, &plan.new_parties, &shares).await
+        }
+        other => Err(Error::Env(format!("reshare unsupported for curve {other}"))),
+    }
 }

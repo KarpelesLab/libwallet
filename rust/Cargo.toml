@@ -65,7 +65,12 @@ chrono = { version = "0.4", default-features = false, features = ["std", "clock"
 xuid-rs = "0.1.0"
 uuid = { version = "1", features = ["v4"] }
 bottlers = "0.1.5"
-tsslib = "0.2.16"
+# 0.2.17 is the resharing wire the signing fleet is told we speak
+# (reshare_common::RESHARE_WIRE = 2). A tsslib upgrade that changes the
+# resharing messages again has to raise that constant, and the fleet (wdrone,
+# on Go tss-lib) has to learn the new wire first: check with the Go peer test
+# (TSS_GO_PEER, see reshare_common's driver tests).
+tsslib = "0.2.17"
 # ethrpc-rs ≥0.3.1 dropped its direct tokio dep, so the chain registry
 # (ethrpc_rs::chains — pure data: names, explorers, native currency) builds on
 # wasm. default-features off drops the ABI helpers we don't use. This is what

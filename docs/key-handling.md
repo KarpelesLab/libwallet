@@ -321,6 +321,43 @@ the server's remote share may be out of sync with the wallet: run
 `Wallet:repairRemoteKey` with its own fresh session, then reshare again (see
 the `repairRemoteKey` doc comment in `dart/lib/src/api/wallet_api.dart`).
 
+A stalled reshare says how far it got: whether the remote participant sent
+any round message, how many local parties finished, and the types of any
+messages no round was waiting for. That last case means the signing fleet and
+this libwallet run different revisions of the TSS protocol: `repairRemoteKey`
+won't help, and the error should be reported with its text.
+
+## In the browser (WASM)
+
+The WASM build answers the same requests with the same parameters, so the
+restore flow above is the same in an extension or a web wallet:
+`Wallet:restore`, `Wallet/Key/<id>:verify`, `RemoteKey:reshare` and
+`:validate`, `Wallet/<id>:reshare` (or `Wallet:reshare` with `WalletId`) and
+`Wallet/<id>:repairRemoteKey`. The WalletSign calls and the ceremony with the
+signing fleet travel over the Spot connection instead of HTTP.
+
+**There is one backup format.** `Wallet:backup` produces the same entries on
+every platform and `Wallet:restore` reads them on every platform. What differs
+between a backup made by the mobile app and one made by a browser wallet is
+the committee inside it:
+
+| Backup from | Local shares | After `Wallet:restore` in the browser |
+|---|---|---|
+| Browser wallet | Two `Password` shares (the passkey-derived secret and the user's password), or whatever the wallet chose | Both open with their secrets: the wallet signs straight away. |
+| Mobile app | `StoreKey` (device) + `Password` | The device share's key is in the phone's enclave, so `verify` reports it unusable. Reshare. |
+
+So the rule is the one from [Restore](#restore), on every client: `verify`
+each local share, and if one doesn't open, ask for the 2FA code and reshare
+from the two shares that work (here Password + Remote) onto this client's own
+committee. Ask for a new backup only once the reshare has succeeded, and
+replace the old one with it.
+
+A reshare gives the wallet a new committee, and the server keeps only the new
+remote share. The client the backup came from still holds the old device and
+password shares: it can no longer use the remote share, and its own backups no
+longer restore. A wallet is used from one client at a time; moving it back
+means restoring the new backup there and resharing again.
+
 ## Implementor checklist
 
 - [ ] New wallets: 3 shares (device in the vault, password, RemoteKey),

@@ -1,5 +1,6 @@
-//! Browser (wasm32) twins of the two spot ceremony handlers that must `.await`
-//! the async Spot transport: `Wallet:initiateKeygen` and `Wallet:joinSign`. The
+//! Browser (wasm32) twins of the spot ceremony handlers that must `.await` the
+//! async Spot transport: `Wallet:initiateKeygen`, `Wallet:joinSign`,
+//! `Wallet:reshare` and `Wallet:repairRemoteKey`. The
 //! native `mod spot` is native-only (blocking threads + the sync Spot client),
 //! so these small async twins live here and route through
 //! [`crate::reshare_wasm`]. Param parsing + response shapes match the native
@@ -82,4 +83,51 @@ pub async fn join_sign_async(env: &Env, params: &Value) -> ApiResult {
         .await
         .map_err(|e| ApiError::new(500, e.to_string()))?;
     Ok(json!({ "signature": base64::engine::general_purpose::STANDARD.encode(sig) }))
+}
+
+/// The wallet id of a `Wallet/<id>:<action>` or `Wallet:<action>` request:
+/// `WalletId` / `Id` from the params, else the id in the path.
+fn wallet_id_of<'a>(path: &'a str, params: &'a Value) -> &'a str {
+    params
+        .get("WalletId")
+        .or_else(|| params.get("Id"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .or_else(|| path.strip_prefix("Wallet/").and_then(|r| r.split_once(':')).map(|(id, _)| id))
+        .unwrap_or("")
+}
+
+/// `Wallet:reshare` (wasm) — see [`crate::handlers::spot::wallet_reshare`].
+/// Same params (`Old`, `New`), same answer (the updated wallet).
+pub async fn wallet_reshare_async(env: &Env, path: &str, params: &Value) -> ApiResult {
+    let wallet_id = wallet_id_of(path, params);
+    if wallet_id.is_empty() {
+        return Err(ApiError::new(400, "wallet id required"));
+    }
+    let old: Vec<crate::sign::KeyDescription> = params.get("Old").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
+    let new: Vec<crate::sign::KeyDescription> = params.get("New").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
+    if old.is_empty() || new.is_empty() {
+        return Err(ApiError::new(400, "Old and New key lists are required"));
+    }
+    if crate::models::wallet::fetch(env, wallet_id).map_err(ApiError::internal)?.is_none() {
+        return Err(ApiError::new(404, "wallet not found"));
+    }
+    crate::reshare_wasm::reshare(env, wallet_id, &old, &new).await.map_err(|e| ApiError::new(500, e.to_string()))?;
+    let w = crate::models::wallet::fetch(env, wallet_id).map_err(ApiError::internal)?.ok_or_else(|| ApiError::new(404, "wallet not found"))?;
+    Ok(serde_json::to_value(w).unwrap())
+}
+
+/// `Wallet:repairRemoteKey` (wasm) — see
+/// [`crate::handlers::spot::repair_remote_key`].
+pub async fn repair_remote_key_async(env: &Env, path: &str, params: &Value) -> ApiResult {
+    let wallet_id = wallet_id_of(path, params);
+    if wallet_id.is_empty() {
+        return Err(ApiError::new(400, "wallet id required"));
+    }
+    let key = params.get("Key").and_then(Value::as_str).unwrap_or("");
+    if key.is_empty() {
+        return Err(ApiError::new(400, "Key (validated RemoteKey session) is required"));
+    }
+    let w = crate::models::wallet::repair_remote_key_async(env, wallet_id, key).await.map_err(|e| ApiError::new(500, e.to_string()))?;
+    Ok(serde_json::to_value(w).unwrap())
 }

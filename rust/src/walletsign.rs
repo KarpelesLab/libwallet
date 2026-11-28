@@ -61,12 +61,10 @@ pub async fn fetch_decrypt_keys(client: &spotlib::Client, client_id: Option<&str
     parse_decrypt_keys(data)
 }
 
-/// Fetch the wdrone fleet's Spot ids (Go `selectPeer`'s discovery half): GET
-/// `Crypto/WalletSign:keys` → for each signed IDCard, `k.<b64url(sha256(self))>`
-/// (the same derivation spotlib uses for a client's own target id).
-#[cfg(not(target_arch = "wasm32"))]
-pub fn fetch_peer_spot_ids(base: &str, client_id: Option<&str>) -> Result<Vec<String>> {
-    let data = crate::rest::do_get_with_client_id(base, "Crypto/WalletSign:keys", client_id)?;
+/// Parse the `Crypto/WalletSign:keys` response into the wdrone fleet's Spot
+/// ids: for each signed IDCard, `k.<b64url(sha256(self))>` (the same derivation
+/// spotlib uses for a client's own target id).
+fn parse_peer_spot_ids(data: Value) -> Result<Vec<String>> {
     let ids = data.as_array().ok_or_else(|| Error::Env("WalletSign:keys did not return a list".into()))?;
     let mut out = Vec::new();
     for id in ids {
@@ -87,6 +85,19 @@ pub fn fetch_peer_spot_ids(base: &str, client_id: Option<&str>) -> Result<Vec<St
         return Err(Error::Env("no wdrone peers available".into()));
     }
     Ok(out)
+}
+
+/// Fetch the wdrone fleet's Spot ids (Go `selectPeer`'s discovery half): GET
+/// `Crypto/WalletSign:keys`, then [`parse_peer_spot_ids`].
+#[cfg(not(target_arch = "wasm32"))]
+pub fn fetch_peer_spot_ids(base: &str, client_id: Option<&str>) -> Result<Vec<String>> {
+    parse_peer_spot_ids(crate::rest::do_get_with_client_id(base, "Crypto/WalletSign:keys", client_id)?)
+}
+
+/// Browser twin of [`fetch_peer_spot_ids`]: the GET rides the Spot connection.
+#[cfg(target_arch = "wasm32")]
+pub async fn fetch_peer_spot_ids(client: &spotlib::Client, client_id: Option<&str>) -> Result<Vec<String>> {
+    parse_peer_spot_ids(crate::rest::spot_do(client, "Crypto/WalletSign:keys", "GET", &serde_json::Value::Null, client_id).await?)
 }
 
 /// Upload a sealed RemoteKey share to the backend (Go `encrypt`'s

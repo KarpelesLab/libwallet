@@ -11,13 +11,12 @@
 //! committees, then the tss-lib resharing rounds flow over the same transport.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 use tsslib::frosttss::{Key as FrostKey, Keygen, Resharing};
-use tsslib::tss::{BrokerResult, JsonMessage, MessageBroker, MessageReceiver, Parameters, PartyId, ReSharingParameters};
+use tsslib::tss::{BrokerResult, JsonMessage, MessageBroker, Parameters, PartyId, ReSharingParameters};
 
 use crate::sign::KeyDescription;
 use crate::{Env, Error, Result};
@@ -27,201 +26,7 @@ use crate::{Env, Error, Result};
 // here so `crate::reshare::{JoinPeer, sid_from_remote_key, ...}` paths — and the
 // tests below via `super::*` — keep resolving unchanged.
 pub use crate::reshare_common::{build_party_ids, open_local_share, sid_from_remote_key, JoinPeer};
-
-/// Per-operation router: local (in-process) brokers + remote (Spot) wdrone
-/// peers, keyed by tss `PartyId.id` (Go `tssHub`).
-pub struct Hub {
-    local: Mutex<HashMap<String, Arc<LocalBroker>>>,
-    remote: Mutex<HashMap<String, Arc<WdronePeer>>>,
-    /// Invoked (once) with the reason carried by a `walletsign:error` frame — a
-    /// remote (wdrone) participant reporting a terminal ceremony failure (e.g.
-    /// its resharing party failed to start on a stale share). Ceremony owners
-    /// wire this to their [`RoundsGuard`] so the ceremony fails fast with the
-    /// remote's reason instead of waiting out the rounds deadline. Fleet
-    /// versions that predate the frame simply never send it (Go `tssHub.onError`).
-    on_error: Mutex<Option<Box<dyn Fn(String) + Send + Sync>>>,
-    error_fired: AtomicBool,
-}
-
-impl Hub {
-    fn new() -> Arc<Hub> {
-        Arc::new(Hub {
-            local: Mutex::new(HashMap::new()),
-            remote: Mutex::new(HashMap::new()),
-            on_error: Mutex::new(None),
-            error_fired: AtomicBool::new(false),
-        })
-    }
-
-    /// Wire the terminal-failure handler (Go `hub.onError = failRounds`).
-    fn set_on_error(&self, f: Box<dyn Fn(String) + Send + Sync>) {
-        *self.on_error.lock().unwrap() = Some(f);
-    }
-
-    /// Deliver a remote-reported terminal error to the ceremony owner, once
-    /// (Go `tssHub.fail` guarded by `errorOnce`).
-    fn fail(&self, reason: String) {
-        if self.error_fired.swap(true, Ordering::SeqCst) {
-            return;
-        }
-        if let Some(f) = self.on_error.lock().unwrap().as_ref() {
-            f(reason);
-        }
-        // No handler wired: the reason is dropped (Go logs it). In this port
-        // the handler is always installed before remotes start.
-    }
-
-    /// Register an in-process party and return its broker (Go `addLocal`).
-    fn add_local(self: &Arc<Self>, id: &PartyId) -> Arc<LocalBroker> {
-        let b = Arc::new(LocalBroker {
-            hub: Arc::downgrade(self),
-            self_id: id.id.clone(),
-            handlers: Mutex::new(HashMap::new()),
-            pending: Mutex::new(HashMap::new()),
-        });
-        self.local.lock().unwrap().insert(id.id.clone(), b.clone());
-        b
-    }
-
-    fn add_remote(&self, p: Arc<WdronePeer>) {
-        self.remote.lock().unwrap().insert(p.party_id.id.clone(), p);
-    }
-
-    /// Route an outbound message produced by a local party (Go `dispatch`).
-    fn dispatch(&self, msg: &JsonMessage) -> BrokerResult {
-        let from_id = msg.from.as_ref().map(|f| f.id.clone());
-        if let Some(to) = msg.to.as_ref() {
-            // Release the map lock BEFORE delivering: delivery re-enters the hub
-            // (a party's round callback runs inline and may dispatch again), and
-            // std Mutex is not reentrant — holding the guard here would deadlock.
-            let lb = self.local.lock().unwrap().get(&to.id).cloned();
-            if let Some(lb) = lb {
-                return lb.receive(msg);
-            }
-            let rp = self.remote.lock().unwrap().get(&to.id).cloned();
-            if let Some(rp) = rp {
-                return rp.send(msg);
-            }
-            return Err(format!("tssHub: unknown target party {}", to.id).into());
-        }
-        // Broadcast: every party except the sender.
-        let locals: Vec<Arc<LocalBroker>> = self
-            .local
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|(id, _)| from_id.as_deref() != Some(id.as_str()))
-            .map(|(_, b)| b.clone())
-            .collect();
-        let remotes: Vec<Arc<WdronePeer>> = self
-            .remote
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|(id, _)| from_id.as_deref() != Some(id.as_str()))
-            .map(|(_, p)| p.clone())
-            .collect();
-        let mut first_err: BrokerResult = Ok(());
-        for lb in locals {
-            if let Err(e) = lb.receive(msg) {
-                if first_err.is_ok() {
-                    first_err = Err(e);
-                }
-            }
-        }
-        for rp in remotes {
-            if let Err(e) = rp.send(msg) {
-                if first_err.is_ok() {
-                    first_err = Err(e);
-                }
-            }
-        }
-        first_err
-    }
-
-    /// Route a message that arrived from outside the process (Go `deliver`):
-    /// only local parties are candidates, and only a registered remote party
-    /// may be the sender. The frame is untrusted network input: one claiming a
-    /// local party as its sender would be taken for that party's own outbound
-    /// message by [`LocalBroker::receive`] and re-dispatched (endlessly when it
-    /// is also addressed to that party), or impersonate one local party to
-    /// another — see [`crate::reshare_common::check_inbound_sender`].
-    fn deliver(&self, msg: &JsonMessage) -> BrokerResult {
-        // Each guard is dropped at the end of its closure (before any receive).
-        crate::reshare_common::check_inbound_sender(
-            msg.from.as_ref(),
-            |id| self.local.lock().unwrap().contains_key(id),
-            |id| self.remote.lock().unwrap().contains_key(id),
-        )?;
-        let from_id = msg.from.as_ref().map(|f| f.id.clone());
-        if let Some(to) = msg.to.as_ref() {
-            let lb = self.local.lock().unwrap().get(&to.id).cloned(); // guard dropped before receive
-            return match lb {
-                Some(lb) => lb.receive(msg),
-                None => Err(format!("tssHub: no local party {}", to.id).into()),
-            };
-        }
-        let locals: Vec<Arc<LocalBroker>> = self
-            .local
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|(id, _)| from_id.as_deref() != Some(id.as_str()))
-            .map(|(_, b)| b.clone())
-            .collect();
-        let mut first_err: BrokerResult = Ok(());
-        for lb in locals {
-            if let Err(e) = lb.receive(msg) {
-                if first_err.is_ok() {
-                    first_err = Err(e);
-                }
-            }
-        }
-        first_err
-    }
-}
-
-/// tss `MessageBroker` for one in-process party (Go `localBroker`). Outbound
-/// (from == self) routes through the hub; inbound dispatches to a handler or
-/// buffers until one connects.
-struct LocalBroker {
-    hub: Weak<Hub>,
-    self_id: String,
-    handlers: Mutex<HashMap<String, Arc<dyn MessageReceiver + Send + Sync>>>,
-    pending: Mutex<HashMap<String, Vec<JsonMessage>>>,
-}
-
-impl MessageReceiver for LocalBroker {
-    fn receive(&self, msg: &JsonMessage) -> BrokerResult {
-        if msg.from.as_ref().map(|f| f.id.as_str()) == Some(self.self_id.as_str()) {
-            return match self.hub.upgrade() {
-                Some(hub) => hub.dispatch(msg),
-                None => Ok(()),
-            };
-        }
-        let handler = self.handlers.lock().unwrap().get(&msg.typ).cloned();
-        match handler {
-            Some(h) => h.receive(msg),
-            None => {
-                self.pending.lock().unwrap().entry(msg.typ.clone()).or_default().push(msg.clone());
-                Ok(())
-            }
-        }
-    }
-}
-
-impl MessageBroker for LocalBroker {
-    fn connect(&self, typ: &str, dest: Arc<dyn MessageReceiver + Send + Sync>) {
-        let queued = {
-            let mut h = self.handlers.lock().unwrap();
-            h.insert(typ.to_string(), dest.clone());
-            self.pending.lock().unwrap().remove(typ).unwrap_or_default()
-        };
-        for m in queued {
-            let _ = dest.receive(&m);
-        }
-    }
-}
+use crate::reshare_common::{check_reshare, rounds_error, Hub, RemoteParty, ResharePlan, RoundsProgress, RESHARE_ROUNDS_TIMEOUT_SECS};
 
 /// A TSS party living on the other end of the Spot network (Go `spotPeer`) — a
 /// wdrone that holds a RemoteKey share. Forwards outbound tss messages over
@@ -301,38 +106,15 @@ impl WdronePeer {
     }
 
     fn deliver_inbound(&self, bytes: &[u8]) {
-        // The wdrone also emits a non-tss `{step,...}` diagnostic stream on this
-        // channel; anything that isn't a well-formed JsonMessage is ignored.
-        let jm: JsonMessage = match serde_json::from_slice(bytes) {
-            Ok(m) => m,
-            Err(_) => return,
-        };
-        if jm.typ.is_empty() {
-            return;
-        }
-        // Terminal-failure frame from a wdrone participant (Go `spotPeer.
-        // messageHandler`): fail the ceremony immediately with the remote's
-        // reason rather than waiting out the rounds deadline in silence.
-        if jm.typ == "walletsign:error" {
-            let reason = match &jm.data {
-                tsslib::tss::Payload::Json(v) => v.as_str().unwrap_or("").to_string(),
-                _ => String::new(),
-            };
-            let reason = if reason.is_empty() {
-                "remote participant reported an unspecified failure".to_string()
-            } else {
-                reason
-            };
-            if let Some(hub) = self.hub.upgrade() {
-                hub.fail(reason);
-            }
-            return;
-        }
         if let Some(hub) = self.hub.upgrade() {
-            // A frame the hub refuses (no / local / unknown sender, unknown
-            // target) is dropped, like any other stray traffic on the channel.
-            let _ = hub.deliver(&jm);
+            hub.deliver_inbound_bytes(bytes);
         }
+    }
+}
+
+impl RemoteParty for WdronePeer {
+    fn send(&self, msg: &JsonMessage) -> BrokerResult {
+        WdronePeer::send(self, msg)
     }
 }
 
@@ -349,19 +131,6 @@ fn select_peer(base: &str, client_id: Option<&str>, client: &spotlib::Client) ->
     Err(Error::Env("reshare: no wdrone peer answered ping".into()))
 }
 
-/// tss `PartyId` for a WalletKey id (party key = its UUID bytes), matching Go
-/// `tss.NewPartyID(id, id, big.Int(UUID))`.
-fn party_for(wk_id: &str) -> Result<PartyId> {
-    let xid: xuid::Xuid = wk_id.parse().map_err(|e| Error::Env(format!("bad walletkey id {wk_id}: {e}")))?;
-    let uuid = xid.uuid().as_bytes().to_vec();
-    Ok(PartyId::new(wk_id.to_string(), wk_id.to_string(), uuid))
-}
-
-/// Serialize a sorted committee to the Go `tss.SortedPartyIDs` JSON shape.
-fn peers_json(sorted: &[PartyId]) -> Value {
-    Value::Array(sorted.iter().map(|p| serde_json::to_value(p).unwrap_or(Value::Null)).collect())
-}
-
 // ── Reshare rounds deadline + remote-reported failures (Go reshare.go) ───────
 
 /// Bounds the interactive TSS reshare rounds (remote peer init + message
@@ -370,7 +139,7 @@ fn peers_json(sorted: &[PartyId]) -> Value {
 /// selectPeer + 15s init query) ≈ 90s`) plus ~30s of rounds headroom. Without
 /// a bound, a remote party that goes silent after init hangs the ceremony
 /// forever (Go `reshareRoundsTimeout`).
-pub const RESHARE_ROUNDS_TIMEOUT: Duration = Duration::from_secs(120);
+pub const RESHARE_ROUNDS_TIMEOUT: Duration = Duration::from_secs(RESHARE_ROUNDS_TIMEOUT_SECS);
 
 /// Bounds a [`RoundsGuard`]-wrapped reshare and turns the terminal condition
 /// into a descriptive, actionable error (Go `reshareRoundsContext`). Because
@@ -433,25 +202,16 @@ impl RoundsGuard {
     /// remote-reported reason → surface it; our deadline → "stopped responding";
     /// otherwise the party error is returned unchanged.
     pub fn wrap(&self, err_msg: String, hit_deadline: bool) -> Error {
+        self.wrap_at(err_msg, hit_deadline, None)
+    }
+
+    /// [`RoundsGuard::wrap`], saying how far the rounds got when they stalled.
+    pub fn wrap_at(&self, err_msg: String, hit_deadline: bool, progress: Option<&RoundsProgress>) -> Error {
         // Caller-initiated cancel: pass the error through untouched.
         if self.caller_canceled {
             return Error::Env(err_msg);
         }
-        // A remote participant reported a terminal failure — surface its reason
-        // (not a timeout), with the committee-unchanged assurance.
-        if let Some(reason) = self.remote_failure() {
-            return Error::Env(format!(
-                "reshare failed — remote participant reported: {reason}; the wallet committee is unchanged"
-            ));
-        }
-        // Our own deadline fired: a participant went silent mid-ceremony.
-        if hit_deadline {
-            return Error::Env(format!(
-                "reshare TSS rounds timed out after {}s — a committee participant stopped responding mid-ceremony (for a RemoteKey this can indicate the server-side share is out of sync); the wallet committee is unchanged: {err_msg}",
-                RESHARE_ROUNDS_TIMEOUT.as_secs()
-            ));
-        }
-        Error::Env(err_msg)
+        rounds_error(self.remote_failure(), hit_deadline, progress, err_msg)
     }
 }
 
@@ -467,6 +227,7 @@ impl Default for RoundsGuard {
 /// returned, keyed by `PartyId.id` (Go: `wg.Wait()` + the `wrapRoundsErr` gate).
 fn collect_reshared<K>(
     guard: &RoundsGuard,
+    hub: &Hub,
     new_sorted: &[PartyId],
     rx: mpsc::Receiver<(usize, std::result::Result<Option<K>, String>)>,
     total: usize,
@@ -479,7 +240,8 @@ fn collect_reshared<K>(
             return Err(guard.wrap(String::new(), false));
         }
         if guard.expired() {
-            return Err(guard.wrap("rounds deadline exceeded".into(), true));
+            let progress = hub.progress(got, total);
+            return Err(guard.wrap_at("rounds deadline exceeded".into(), true, Some(&progress)));
         }
         // Poll in short slices so a mid-flight remote failure / the deadline is
         // observed promptly even while a party thread is still running.
@@ -592,22 +354,11 @@ pub fn rest_do_retry_critical(base: &str, path: &str, params: &Value, client_id:
     }
 }
 
-/// The transport + committee scaffolding shared by every reshare protocol: the
-/// resolved old/new committees, the wired [`Hub`], and the started wdrone peers.
-struct Ceremony {
-    old_sorted: Vec<PartyId>,
-    new_sorted: Vec<PartyId>,
-    new_parties: Vec<PartyId>,
-    new_wk_ids: Vec<xuid::Xuid>,
-    hub: Arc<Hub>,
-    /// Kept alive for the duration of the ceremony (their handlers feed the hub).
-    _remotes: Vec<Arc<WdronePeer>>,
-}
-
 /// Resolve the committees, wire the hub (local new + local non-RemoteKey old),
 /// and run the `walletsign/<remotekey>/init` handshake for each old RemoteKey
 /// (Go `startReshareRemotes`). Protocol-agnostic — the caller then spawns the
-/// FROST/DKLs resharing parties over `hub`.
+/// FROST/DKLs resharing parties over the plan's hub. The returned peers must
+/// stay alive for the ceremony: their handlers feed the hub.
 fn setup_ceremony(
     env: &Arc<Env>,
     wallet: &crate::models::wallet::Wallet,
@@ -617,34 +368,12 @@ fn setup_ceremony(
     curve: &str,
     protocol: &str,
     on_error: Box<dyn Fn(String) + Send + Sync>,
-) -> Result<Ceremony> {
-    let mut old_parties: Vec<PartyId> = Vec::with_capacity(old_keys.len());
-    for kd in old_keys {
-        let wk = wallet.keys.iter().find(|k| k.id == kd.id).ok_or_else(|| Error::Env(format!("old key {} not on wallet", kd.id)))?;
-        old_parties.push(party_for(&wk.id)?);
-    }
-    let old_sorted = PartyId::sort(old_parties.clone(), 0);
-
-    let new_wk_ids: Vec<xuid::Xuid> = (0..new_keys.len()).map(|_| xuid::Xuid::new("wkey")).collect();
-    let new_parties: Vec<PartyId> = new_wk_ids.iter().map(|x| party_for(&x.to_string())).collect::<Result<_>>()?;
-    let new_sorted = PartyId::sort(new_parties.clone(), 0);
-
-    let hub = Hub::new();
+) -> Result<(ResharePlan, Vec<Arc<WdronePeer>>)> {
+    let plan = ResharePlan::new(wallet, old_keys, new_keys)?;
     // Wire the terminal-failure handler before any remote starts, so a
     // `walletsign:error` frame during init or rounds fails fast (Go sets
     // `hub.onError = failRounds` before `startReshareRemotes`).
-    hub.set_on_error(on_error);
-    for p in &new_sorted {
-        hub.add_local(p);
-    }
-    for (kd, party) in old_keys.iter().zip(old_parties.iter()) {
-        let wk = wallet.keys.iter().find(|k| k.id == kd.id).unwrap();
-        if wk.kind != "RemoteKey" {
-            if let Some(sp) = old_sorted.iter().find(|s| s.id == party.id) {
-                hub.add_local(sp);
-            }
-        }
-    }
+    plan.hub.set_on_error(on_error);
 
     let base = crate::rest::DEFAULT_HOST;
     let client_id = env
@@ -663,23 +392,17 @@ fn setup_ceremony(
     let self_spot_id = client.target_id();
 
     let mut remotes: Vec<Arc<WdronePeer>> = Vec::new();
-    for (kd, party) in old_keys.iter().zip(old_parties.iter()) {
-        let wk = wallet.keys.iter().find(|k| k.id == kd.id).unwrap();
-        if wk.kind != "RemoteKey" {
-            continue;
-        }
-        let sorted_party = old_sorted.iter().find(|s| s.id == party.id).unwrap().clone();
-        // reshare uses the FULL RemoteKey string as the walletsign sid.
-        let sid = if kd.key.is_empty() { wk.key.clone() } else { kd.key.clone() };
+    for r in &plan.remotes {
         let rp = Arc::new(WdronePeer {
-            hub: Arc::downgrade(&hub),
-            party_id: sorted_party.clone(),
+            hub: Arc::downgrade(&plan.hub),
+            party_id: r.party.clone(),
             client: client.clone(),
-            sid,
+            // reshare uses the FULL RemoteKey string as the walletsign sid.
+            sid: r.sid.clone(),
             self_spot_id: self_spot_id.clone(),
             peer: Mutex::new(String::new()),
         });
-        hub.add_remote(rp.clone());
+        plan.hub.add_remote(&r.party.id, rp.clone());
         // Descriptive spot-offline error (Go `waitOnlineSpot` wrap at the
         // remote-init sites): a bare timeout here is indistinguishable from a
         // ceremony failure, so name the real cause.
@@ -689,22 +412,11 @@ fn setup_ceremony(
                     .into(),
             ));
         }
-        let info = json!({
-            "old_peers": peers_json(&old_sorted),
-            "new_peers": peers_json(&new_sorted),
-            "name": serde_json::to_value(&sorted_party).unwrap_or(Value::Null),
-            "old_partycount": old_keys.len(),
-            "new_partycount": new_keys.len(),
-            "old_threshold": threshold,
-            "new_threshold": threshold,
-            "curve": curve,
-            "protocol": protocol,
-        });
-        rp.start(base, client_id.as_deref(), &info)?;
+        rp.start(base, client_id.as_deref(), &plan.init_info(&r.party, threshold, curve, protocol))?;
         remotes.push(rp);
     }
 
-    Ok(Ceremony { old_sorted, new_sorted, new_parties, new_wk_ids, hub, _remotes: remotes })
+    Ok((plan, remotes))
 }
 
 /// FROST reshare of an ed25519 wallet whose committee includes a RemoteKey held
@@ -717,19 +429,13 @@ pub fn reshare_frost(
     new_keys: &[KeyDescription],
 ) -> Result<()> {
     let wallet = crate::models::wallet::fetch(env, wallet_id)?.ok_or_else(|| Error::Env("wallet not found".into()))?;
-    if wallet.curve != "ed25519" || wallet.protocol != "frost" {
-        return Err(Error::Env("reshare_frost requires an ed25519/FROST wallet".into()));
-    }
-    let threshold = wallet.threshold.max(0) as usize;
-    if new_keys.is_empty() || threshold >= new_keys.len() {
-        return Err(Error::Env("invalid new committee size/threshold".into()));
-    }
+    let threshold = check_reshare(&wallet, "ed25519", "frost", old_keys, new_keys)?;
 
     // Bound the interactive rounds so a silent remote party errors out instead
     // of hanging the ceremony forever (Go `reshareRoundsContext`). The guard's
     // deadline covers the remote-peer init inside setup_ceremony too.
     let guard = RoundsGuard::new();
-    let cx = setup_ceremony(env, &wallet, old_keys, new_keys, threshold, "ed25519", "frost", guard.on_error_hook())?;
+    let (cx, _remotes) = setup_ceremony(env, &wallet, old_keys, new_keys, threshold, "ed25519", "frost", guard.on_error_hook())?;
 
     // Spawn resharing parties: new committee (input None) + local old committee
     // (input = decrypted old share). Each runs on its own thread and reports its
@@ -737,7 +443,7 @@ pub fn reshare_frost(
     let (tx, rx) = mpsc::channel::<(usize, std::result::Result<Option<FrostKey>, String>)>();
     let mut idx = 0usize;
     for p in &cx.new_sorted {
-        let broker = cx.hub.local.lock().unwrap().get(&p.id).cloned().unwrap();
+        let broker = cx.hub.local_broker(&p.id).unwrap();
         let params = ReSharingParameters::new(cx.old_sorted.clone(), cx.new_sorted.clone(), threshold, threshold, p.clone(), broker as Arc<dyn MessageBroker + Send + Sync>);
         let tx = tx.clone();
         let i = idx;
@@ -754,7 +460,7 @@ pub fn reshare_frost(
         }
         let sp = cx.old_sorted.iter().find(|s| s.id == wk.id).unwrap().clone();
         let key = FrostKey::from_json(&open_local_share(wk, &kd.key)?).map_err(|e| Error::Env(format!("load old frost share: {e:?}")))?;
-        let broker = cx.hub.local.lock().unwrap().get(&sp.id).cloned().unwrap();
+        let broker = cx.hub.local_broker(&sp.id).unwrap();
         let params = ReSharingParameters::new(cx.old_sorted.clone(), cx.new_sorted.clone(), threshold, threshold, sp.clone(), broker as Arc<dyn MessageBroker + Send + Sync>);
         let tx = tx.clone();
         let i = idx;
@@ -767,7 +473,7 @@ pub fn reshare_frost(
     let total = idx;
     drop(tx);
 
-    let new_shares = collect_reshared(&guard, &cx.new_sorted, rx, total)?;
+    let new_shares = collect_reshared(&guard, &cx.hub, &cx.new_sorted, rx, total)?;
     crate::models::wallet::persist_reshared_frost(env, &wallet, new_keys, &cx.new_wk_ids, &cx.new_parties, &new_shares)?;
     Ok(())
 }
@@ -784,33 +490,19 @@ pub fn reshare_dkls(
     use tsslib::dklstss::{Key as DklsKey, ResharingParty};
 
     let wallet = crate::models::wallet::fetch(env, wallet_id)?.ok_or_else(|| Error::Env("wallet not found".into()))?;
-    if wallet.curve != "secp256k1" || wallet.protocol != "dkls23" {
-        return Err(Error::Env("reshare_dkls requires a secp256k1/DKLs23 wallet".into()));
-    }
-    let threshold = wallet.threshold.max(0) as usize;
-    if new_keys.is_empty() || threshold >= new_keys.len() {
-        return Err(Error::Env("invalid new committee size/threshold".into()));
-    }
-    if old_keys.len() != threshold + 1 {
-        return Err(Error::Env(format!("dkls23 reshare needs exactly T+1={} old signers, got {}", threshold + 1, old_keys.len())));
-    }
+    let threshold = check_reshare(&wallet, "secp256k1", "dkls23", old_keys, new_keys)?;
 
-    // The wallet's compressed group pubkey → the ProjectivePoint every party
-    // binds to (Go `oldECDSAPub`).
-    let pk = crate::models::wallet::b64url_decode(&wallet.pubkey)?;
-    let old_ecdsa_pub = purecrypto::ec::secp256k1::AffinePoint::from_sec1(&pk)
-        .map_err(|e| Error::Env(format!("bad wallet pubkey: {e:?}")))?
-        .to_projective();
+    let old_ecdsa_pub = crate::reshare_common::dkls_wallet_pub(&wallet)?;
 
     // Bound the interactive rounds — see RESHARE_ROUNDS_TIMEOUT (Go
     // `reshareRoundsContext`).
     let guard = RoundsGuard::new();
-    let cx = setup_ceremony(env, &wallet, old_keys, new_keys, threshold, "secp256k1", "dkls23", guard.on_error_hook())?;
+    let (cx, _remotes) = setup_ceremony(env, &wallet, old_keys, new_keys, threshold, "secp256k1", "dkls23", guard.on_error_hook())?;
 
     let (tx, rx) = mpsc::channel::<(usize, std::result::Result<Option<DklsKey>, String>)>();
     let mut idx = 0usize;
     for p in &cx.new_sorted {
-        let broker = cx.hub.local.lock().unwrap().get(&p.id).cloned().unwrap();
+        let broker = cx.hub.local_broker(&p.id).unwrap();
         let params = ReSharingParameters::new(cx.old_sorted.clone(), cx.new_sorted.clone(), threshold, threshold, p.clone(), broker as Arc<dyn MessageBroker + Send + Sync>);
         let pub_pt = old_ecdsa_pub.clone();
         let tx = tx.clone();
@@ -828,7 +520,7 @@ pub fn reshare_dkls(
         }
         let sp = cx.old_sorted.iter().find(|s| s.id == wk.id).unwrap().clone();
         let key = DklsKey::from_json(&open_local_share(wk, &kd.key)?).map_err(|e| Error::Env(format!("load old dkls share: {e:?}")))?;
-        let broker = cx.hub.local.lock().unwrap().get(&sp.id).cloned().unwrap();
+        let broker = cx.hub.local_broker(&sp.id).unwrap();
         let params = ReSharingParameters::new(cx.old_sorted.clone(), cx.new_sorted.clone(), threshold, threshold, sp.clone(), broker as Arc<dyn MessageBroker + Send + Sync>);
         let pub_pt = old_ecdsa_pub.clone();
         let tx = tx.clone();
@@ -842,7 +534,7 @@ pub fn reshare_dkls(
     let total = idx;
     drop(tx);
 
-    let new_shares = collect_reshared(&guard, &cx.new_sorted, rx, total)?;
+    let new_shares = collect_reshared(&guard, &cx.hub, &cx.new_sorted, rx, total)?;
     crate::models::wallet::persist_reshared_dkls(env, &wallet, new_keys, &cx.new_wk_ids, &cx.new_parties, &new_shares)?;
     Ok(())
 }
@@ -912,7 +604,7 @@ pub fn initiate_keygen(
             self_spot_id: self_spot_id.clone(),
             peer: Mutex::new(p.spot_id.clone()),
         });
-        hub.add_remote(rp.clone());
+        hub.add_remote(&id.id, rp.clone());
         remotes.push(rp);
     }
     // Canonical InitPayload sent to every non-self peer (verbatim peer list).
@@ -1027,7 +719,7 @@ pub fn join_sign(
             self_spot_id: self_spot_id.clone(),
             peer: Mutex::new(p.spot_id.clone()),
         });
-        hub.add_remote(rp.clone());
+        hub.add_remote(&id.id, rp.clone());
         rp.arm_handler();
     }
 
@@ -1050,7 +742,8 @@ pub fn join_sign(
 mod inbound_sender_tests {
     use super::*;
     use crate::reshare_common::check_inbound_sender;
-    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tsslib::tss::MessageReceiver;
 
     struct Counter(AtomicUsize);
     impl MessageReceiver for Counter {
@@ -1110,7 +803,7 @@ mod inbound_sender_tests {
     fn local_parties_still_talk_to_each_other_through_the_hub() {
         let (hub, ca, cb) = hub_ab();
         // Outbound from a (its own broker sees from == self and dispatches).
-        let a = hub.local.lock().unwrap().get("a").cloned().unwrap();
+        let a = hub.local_broker("a").unwrap();
         a.receive(&frame(Some("a"), Some("b"))).unwrap();
         a.receive(&frame(Some("a"), None)).unwrap();
         assert_eq!((ca.0.load(Ordering::SeqCst), cb.0.load(Ordering::SeqCst)), (0, 2));

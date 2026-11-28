@@ -1,3 +1,22 @@
+## Unreleased
+
+- **Reshare in the browser.** The WASM build answers `Wallet:reshare` and
+  `Wallet:repairRemoteKey` (they were "unknown endpoint"), with the same
+  parameters as everywhere else, so a web wallet or an extension can restore
+  a backup made by the mobile app and reshare it onto its own committee. See
+  "In the browser (WASM)" in `docs/key-handling.md`.
+- **A stalled reshare says how far it got.** The "TSS rounds timed out" error
+  now reports whether the remote participant sent any round message, how many
+  local parties finished, and the types of messages no round was waiting for
+  (a TSS protocol version mismatch with the signing fleet).
+- **Reshare tells the signing fleet which TSS wire it speaks.** libwallet on
+  tsslib 0.2.17 uses a hardened resharing wire the fleet did not know, so every
+  reshare with a RemoteKey share timed out (ed25519) or failed on a missing
+  field (secp256k1). The fleet now speaks both, and libwallet names its
+  revision in the ceremony's opening message.
+- A reshare with fewer than `Threshold + 1` old shares, or with the same old
+  share listed twice, is refused before anything starts.
+
 ## 0.5.13
 
 - **Wallet recovery: `client.recovery`.** Bring funds over from another

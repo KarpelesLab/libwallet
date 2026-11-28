@@ -122,6 +122,13 @@ async fn handle_parsed_async(handle: &Handle, req: &mut Request) -> String {
         ("RemoteKey:passkeyAuthFinish", _) => crate::handlers::remotekey::wallet_sign_proxy(&handle.env, "passkeyAuthFinish", &req.params).await,
         ("Wallet:initiateKeygen", _) => crate::handlers::spot_wasm::initiate_keygen_async(&handle.env, &req.params).await,
         ("Wallet:joinSign", _) => crate::handlers::spot_wasm::join_sign_async(&handle.env, &req.params).await,
+        // Addressed as `Wallet:reshare` {WalletId} or `Wallet/<id>:reshare`.
+        (p, _) if p == "Wallet:reshare" || (p.starts_with("Wallet/") && p.ends_with(":reshare")) => {
+            crate::handlers::spot_wasm::wallet_reshare_async(&handle.env, p, &req.params).await
+        }
+        (p, _) if p == "Wallet:repairRemoteKey" || (p.starts_with("Wallet/") && p.ends_with(":repairRemoteKey")) => {
+            crate::handlers::spot_wasm::repair_remote_key_async(&handle.env, p, &req.params).await
+        }
         // Chain reads/broadcast run in Rust over rpc::call_async (browser Fetch),
         // resolving endpoints via the Network model — the JS never names a URL.
         ("Account:balance", _) => crate::handlers::account::balance_impl(&handle.env, &req.params).await,

@@ -1499,6 +1499,116 @@ fn seal_committee(
     Ok(wkeys)
 }
 
+/// Browser twin of [`seal_committee`], with the same two passes: every local
+/// recipient is sealed first, and only then are the RemoteKey shares sealed to
+/// the fleet's keys and uploaded over the Spot connection.
+#[cfg(target_arch = "wasm32")]
+async fn seal_committee_async(
+    env: &Env,
+    wallet_id: &str,
+    curve_out: &str,
+    protocol: &str,
+    generation: u64,
+    pending: &[PendingShare<'_>],
+) -> Result<Vec<WalletKey>> {
+    let mut sealed: Vec<Option<(Vec<u8>, String)>> = vec![None; pending.len()];
+    for (slot, p) in sealed.iter_mut().zip(pending) {
+        if p.kd.kind != "RemoteKey" {
+            *slot = Some(seal_share_full(env, curve_out, protocol, p.kd, &p.uuid, p.json.as_bytes())?);
+        }
+    }
+    if pending.iter().any(|p| p.kd.kind == "RemoteKey") {
+        let client = env.spot_start().map_err(|e| Error::Env(e.to_string()))?;
+        client.wait_online(std::time::Duration::from_secs(15)).await.map_err(|e| Error::Env(format!("spot not online: {e}")))?;
+        let cid = client_id(env);
+        let recipients = crate::walletsign::fetch_decrypt_keys(&client, cid.as_deref()).await?;
+        for (slot, p) in sealed.iter_mut().zip(pending) {
+            if p.kd.kind != "RemoteKey" {
+                continue;
+            }
+            let payload = build_remote_payload(curve_out, p.json.as_bytes())?;
+            let data = keystore::seal_json(&payload, &recipients).map_err(|e| Error::Env(e.to_string()))?;
+            upload_remote_share_wasm_critical(&client, cid.as_deref(), &p.kd.key, curve_out, protocol, &data).await.map_err(|e| {
+                Error::Env(format!(
+                    "RemoteKey share upload failed after extended retries (local wallet committee is unchanged; if any attempt reached the server the stored remote share may be out of sync — re-run this reshare from a device holding the local shares before relying on the RemoteKey): {e}"
+                ))
+            })?;
+            *slot = Some((data, p.kd.key.clone()));
+        }
+    }
+    let mut wkeys: Vec<WalletKey> = Vec::with_capacity(pending.len());
+    for (p, s) in pending.iter().zip(sealed) {
+        let (data, key_field) = s.ok_or_else(|| Error::Env("share was not sealed".into()))?;
+        wkeys.push(WalletKey {
+            id: p.id.clone(),
+            wallet: wallet_id.to_owned(),
+            kind: p.kd.kind.clone(),
+            schema: protocol.into(),
+            key: key_field,
+            data,
+            generation,
+        });
+    }
+    Ok(wkeys)
+}
+
+/// [`upload_remote_share_wasm`] with the tenacious retry of the native
+/// [`upload_remote_share_critical`]: abandoning this upload mid-reshare can
+/// leave the server-side share out of sync, so a transport failure (the
+/// request may or may not have landed) is retried with backoff for up to five
+/// minutes. An error the backend itself returned is definitive and is not.
+#[cfg(target_arch = "wasm32")]
+async fn upload_remote_share_wasm_critical(client: &spotlib::Client, client_id: Option<&str>, remote_key: &str, curve: &str, protocol: &str, data_cbor: &[u8]) -> Result<()> {
+    let deadline = js_sys::Date::now() + 300_000.0;
+    let mut backoff_ms: u32 = 2_000;
+    loop {
+        match upload_remote_share_wasm(client, client_id, remote_key, curve, protocol, data_cbor).await {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                // `spot_do` words a backend-returned error "(spot) error: …".
+                if e.to_string().contains("(spot) error:") || js_sys::Date::now() >= deadline {
+                    return Err(e);
+                }
+                gloo_timers::future::TimeoutFuture::new(backoff_ms).await;
+                backoff_ms = (backoff_ms * 2).min(30_000);
+            }
+        }
+    }
+}
+
+/// Browser twin of [`repair_remote_key`]: re-upload the wallet's stored
+/// RemoteKey share blob under a fresh, validated session over the Spot
+/// connection, and persist the refreshed session key.
+#[cfg(target_arch = "wasm32")]
+pub async fn repair_remote_key_async(env: &Env, wallet_id: &str, session_key: &str) -> Result<Wallet> {
+    if session_key.is_empty() {
+        return Err(Error::Env("Key (validated RemoteKey session) is required".into()));
+    }
+    let mut wallet = fetch(env, wallet_id)?.ok_or_else(|| Error::Env("Wallet required".into()))?;
+    let idx = wallet
+        .keys
+        .iter()
+        .position(|k| k.kind == "RemoteKey")
+        .ok_or_else(|| Error::Env("wallet has no RemoteKey share".into()))?;
+    if wallet.keys[idx].data.is_empty() {
+        return Err(Error::Env(
+            "wallet's RemoteKey share has no local data blob — was this wallet restored from a backup that includes key data?".into(),
+        ));
+    }
+    let (curve_param, protocol_param) = remote_share_wire_tags(&wallet.keys[idx].schema, &wallet.curve)?;
+    let client = env.spot_start().map_err(|e| Error::Env(e.to_string()))?;
+    client.wait_online(std::time::Duration::from_secs(15)).await.map_err(|e| Error::Env(format!("spot not online: {e}")))?;
+    upload_remote_share_wasm_critical(&client, client_id(env).as_deref(), session_key, curve_param, protocol_param, &wallet.keys[idx].data)
+        .await
+        .map_err(|e| Error::Env(format!("repair RemoteKey share upload failed: {e}")))?;
+    env.exec(
+        r#"UPDATE "WalletKey" SET "Key"=?1 WHERE "Id"=?2"#,
+        vec![SqlValue::Text(session_key.to_string()), SqlValue::Text(wallet.keys[idx].id.clone())],
+    )?;
+    wallet.keys[idx].key = session_key.to_string();
+    Ok(wallet)
+}
+
 /// The configured `walletinfo:clientId`, if set. Native sends it as the
 /// `Sec-ClientId` header (Go `withClientID`); the browser (over Spot) merges it
 /// into the request params as `client_id` — either way it selects the
@@ -1606,18 +1716,15 @@ pub fn repair_remote_key(env: &Env, wallet_id: &str, session_key: &str) -> Resul
     Ok(wallet)
 }
 
-/// Persist a FROST reshare's new committee: seal each new share per its
-/// KeyDescription, replace the wallet's WalletKey rows, bump generation, and
-/// keep the group pubkey (which reshare preserves). Verifies each new share
-/// still derives the stored pubkey before writing.
-pub fn persist_reshared_frost(
-    env: &Env,
+/// Check a FROST reshare's new shares and line them up with their
+/// descriptors, ready to seal. Each must still derive the stored group pubkey.
+fn reshared_frost_pending<'a>(
     wallet: &Wallet,
-    new_keys: &[KeyDescription],
+    new_keys: &'a [KeyDescription],
     new_wk_ids: &[Xuid],
     new_parties: &[PartyId],
     new_shares: &std::collections::HashMap<String, Key>,
-) -> Result<()> {
+) -> Result<Vec<PendingShare<'a>>> {
     if new_wk_ids.len() != new_keys.len() || new_parties.len() != new_keys.len() {
         return Err(Error::Env("reshare: new committee descriptors/ids/parties differ in length".into()));
     }
@@ -1635,25 +1742,21 @@ pub fn persist_reshared_frost(
         let json = share.to_json().map_err(|e| Error::Env(format!("{e:?}")))?;
         pending.push(PendingShare { id: new_wk_ids[i].to_string(), uuid: new_wk_ids[i].uuid().as_bytes().to_vec(), kd, json });
     }
-    let wkeys = seal_committee(env, &wallet.id, &wallet.curve, "frost", wallet.generation + 1, &pending)?;
-    replace_wallet_keys(env, wallet, &wkeys)
+    Ok(pending)
 }
 
-/// DKLs (secp256k1) twin of [`persist_reshared_frost`]: seal each new dkls23
-/// share, verify it still derives the 33-byte compressed group pubkey, and
-/// replace the wallet's WalletKey rows.
-pub fn persist_reshared_dkls(
-    env: &Env,
+/// DKLs (secp256k1) twin of [`reshared_frost_pending`]: each new dkls23 share
+/// must still derive the 33-byte compressed group pubkey.
+fn reshared_dkls_pending<'a>(
     wallet: &Wallet,
-    new_keys: &[KeyDescription],
+    new_keys: &'a [KeyDescription],
     new_wk_ids: &[Xuid],
     new_parties: &[PartyId],
     new_shares: &std::collections::HashMap<String, tsslib::dklstss::Key>,
-) -> Result<()> {
+) -> Result<Vec<PendingShare<'a>>> {
     if new_wk_ids.len() != new_keys.len() || new_parties.len() != new_keys.len() {
         return Err(Error::Env("reshare: new committee descriptors/ids/parties differ in length".into()));
     }
-    // Check EVERY new share before sealing any (a RemoteKey seal uploads).
     let mut pending: Vec<PendingShare> = Vec::with_capacity(new_keys.len());
     for (i, kd) in new_keys.iter().enumerate() {
         let party = &new_parties[i];
@@ -1667,7 +1770,68 @@ pub fn persist_reshared_dkls(
         let json = share.to_json().map_err(|e| Error::Env(format!("{e:?}")))?;
         pending.push(PendingShare { id: new_wk_ids[i].to_string(), uuid: new_wk_ids[i].uuid().as_bytes().to_vec(), kd, json });
     }
+    Ok(pending)
+}
+
+/// Persist a FROST reshare's new committee: seal each new share per its
+/// KeyDescription, replace the wallet's WalletKey rows, bump generation, and
+/// keep the group pubkey (which reshare preserves). Verifies each new share
+/// still derives the stored pubkey before writing.
+pub fn persist_reshared_frost(
+    env: &Env,
+    wallet: &Wallet,
+    new_keys: &[KeyDescription],
+    new_wk_ids: &[Xuid],
+    new_parties: &[PartyId],
+    new_shares: &std::collections::HashMap<String, Key>,
+) -> Result<()> {
+    let pending = reshared_frost_pending(wallet, new_keys, new_wk_ids, new_parties, new_shares)?;
+    let wkeys = seal_committee(env, &wallet.id, &wallet.curve, "frost", wallet.generation + 1, &pending)?;
+    replace_wallet_keys(env, wallet, &wkeys)
+}
+
+/// DKLs (secp256k1) twin of [`persist_reshared_frost`].
+pub fn persist_reshared_dkls(
+    env: &Env,
+    wallet: &Wallet,
+    new_keys: &[KeyDescription],
+    new_wk_ids: &[Xuid],
+    new_parties: &[PartyId],
+    new_shares: &std::collections::HashMap<String, tsslib::dklstss::Key>,
+) -> Result<()> {
+    let pending = reshared_dkls_pending(wallet, new_keys, new_wk_ids, new_parties, new_shares)?;
     let wkeys = seal_committee(env, &wallet.id, &wallet.curve, "dkls23", wallet.generation + 1, &pending)?;
+    replace_wallet_keys(env, wallet, &wkeys)
+}
+
+/// Browser twin of [`persist_reshared_frost`]: the RemoteKey share is uploaded
+/// over the Spot connection ([`seal_committee_async`]).
+#[cfg(target_arch = "wasm32")]
+pub async fn persist_reshared_frost_async(
+    env: &Env,
+    wallet: &Wallet,
+    new_keys: &[KeyDescription],
+    new_wk_ids: &[Xuid],
+    new_parties: &[PartyId],
+    new_shares: &std::collections::HashMap<String, Key>,
+) -> Result<()> {
+    let pending = reshared_frost_pending(wallet, new_keys, new_wk_ids, new_parties, new_shares)?;
+    let wkeys = seal_committee_async(env, &wallet.id, &wallet.curve, "frost", wallet.generation + 1, &pending).await?;
+    replace_wallet_keys(env, wallet, &wkeys)
+}
+
+/// Browser twin of [`persist_reshared_dkls`].
+#[cfg(target_arch = "wasm32")]
+pub async fn persist_reshared_dkls_async(
+    env: &Env,
+    wallet: &Wallet,
+    new_keys: &[KeyDescription],
+    new_wk_ids: &[Xuid],
+    new_parties: &[PartyId],
+    new_shares: &std::collections::HashMap<String, tsslib::dklstss::Key>,
+) -> Result<()> {
+    let pending = reshared_dkls_pending(wallet, new_keys, new_wk_ids, new_parties, new_shares)?;
+    let wkeys = seal_committee_async(env, &wallet.id, &wallet.curve, "dkls23", wallet.generation + 1, &pending).await?;
     replace_wallet_keys(env, wallet, &wkeys)
 }
 
