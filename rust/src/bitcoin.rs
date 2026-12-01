@@ -145,6 +145,11 @@ fn add_chain_output(tx: &mut BtcTx, chain_id: &str, address: &str, sats: u64) ->
         .map_err(|e| Error::Env(format!("invalid {chain_id} address {address:?}: {e}")))
 }
 
+/// Whether `address` is an address of the Bitcoin-family chain `chain_id`.
+pub(crate) fn is_address_of(chain_id: &str, address: &str) -> bool {
+    add_chain_output(&mut BtcTx::default(), chain_id, address, 1000).is_ok()
+}
+
 /// Encode a compressed secp256k1 pubkey as the HD receive/change address for
 /// `chain_id`, via outscript (P2WPKH/P2PKH per [`hd_address_kind`]).
 pub fn hd_address(pubkey_compressed: &[u8; 33], chain_id: &str) -> Result<String> {
@@ -531,6 +536,50 @@ pub(crate) fn select_utxos_for(all: &[DiscoveredUtxo], want_sats: u64, outs: u64
     Err(Error::Env(format!("insufficient funds: have {total} sats across {} utxos", out.len())))
 }
 
+/// The most data an `OP_RETURN` output may carry and still be relayed.
+pub const MAX_MEMO_BYTES: usize = 80;
+
+/// The `OP_RETURN` script carrying `memo` (at most [`MAX_MEMO_BYTES`]).
+pub(crate) fn memo_script(memo: &str) -> Result<Vec<u8>> {
+    let data = memo.as_bytes();
+    if data.is_empty() || data.len() > MAX_MEMO_BYTES {
+        return Err(Error::Env(format!("a memo is 1 to {MAX_MEMO_BYTES} bytes, not {}", data.len())));
+    }
+    let mut script = vec![0x6a]; // OP_RETURN
+    if data.len() > 75 {
+        script.push(0x4c); // OP_PUSHDATA1
+    }
+    script.push(data.len() as u8);
+    script.extend_from_slice(data);
+    Ok(script)
+}
+
+/// The size a memo's output adds to a transaction: value, script length, script.
+fn memo_vsize(memo: Option<&str>) -> Result<u64> {
+    match memo {
+        Some(m) => Ok(9 + memo_script(m)?.len() as u64),
+        None => Ok(0),
+    }
+}
+
+/// Append the zero-value `OP_RETURN` output carrying `memo`.
+pub(crate) fn add_memo_output(tx: &mut BtcTx, memo: &str) -> Result<()> {
+    let n = tx.outputs.len();
+    tx.outputs.push(outscript::btctx::BtcTxOutput { amount: outscript::BtcAmount(0), n, script: memo_script(memo)? });
+    Ok(())
+}
+
+/// What a plan carries beyond its payments.
+#[derive(Debug, Default, Clone)]
+pub struct PlanOptions {
+    /// Text for a zero-value `OP_RETURN` output, placed last.
+    pub memo: Option<String>,
+    /// Send the change back to the address of the first input instead of a
+    /// fresh change address — what a protocol that takes the first input as
+    /// "the sender" (THORChain) asks for.
+    pub change_to_sender: bool,
+}
+
 /// What a planned transfer pays.
 pub enum Spend {
     /// These `(address, satoshi)` outputs; what is left comes back as change.
@@ -583,6 +632,8 @@ pub struct TransferPlan {
     pub fee_rate: u64,
     /// Estimated virtual size of the signed transaction.
     pub vsize: u64,
+    /// Text of the `OP_RETURN` output that follows `outputs`, when there is one.
+    pub memo: Option<String>,
 }
 
 impl TransferPlan {
@@ -602,7 +653,7 @@ impl TransferPlan {
     /// (`Account:signTransaction`, `Account:signAndSendTransaction`): the
     /// explicit `{ChainId, UTXOs, Outputs}` shape, with the `Fee` it leaves.
     pub fn to_json(&self) -> serde_json::Value {
-        serde_json::json!({
+        let mut tx = serde_json::json!({
             "ChainId": self.chain_id,
             "UTXOs": self.inputs.iter().map(|i| serde_json::json!({
                 "txo": i.utxo.txo, "amount_sats": i.utxo.amount_sats, "height": i.utxo.height,
@@ -615,7 +666,11 @@ impl TransferPlan {
             "Fee": self.fee,
             "FeeRate": self.fee_rate,
             "VSize": self.vsize,
-        })
+        });
+        if let Some(memo) = &self.memo {
+            tx["Memo"] = serde_json::json!(memo);
+        }
+        tx
     }
 }
 
@@ -689,6 +744,28 @@ pub fn plan_transfer(
     all: &[DiscoveredUtxo],
     control: &CoinControl,
 ) -> Result<TransferPlan> {
+    plan_transfer_with(acct, chain_id, own_script, spend, fee_rate, all, control, &PlanOptions::default())
+}
+
+/// [`plan_transfer`] with a memo and / or the change sent back to the sender
+/// (see [`PlanOptions`]). The memo's bytes are paid for in the fee.
+#[allow(clippy::too_many_arguments)]
+pub fn plan_transfer_with(
+    acct: &crate::models::account::Account,
+    chain_id: &str,
+    own_script: Option<&str>,
+    spend: &Spend,
+    fee_rate: u64,
+    all: &[DiscoveredUtxo],
+    control: &CoinControl,
+    options: &PlanOptions,
+) -> Result<TransferPlan> {
+    let memo = options.memo.as_deref().filter(|m| !m.is_empty());
+    let memo_size = memo_vsize(memo)?;
+    let memo_fee = memo_size.checked_mul(fee_rate).ok_or_else(|| Error::Env("fee overflows".into()))?;
+    let fee_for = |ins: &[DiscoveredUtxo], outs: u64| -> Result<u64> {
+        fee_sats(ins, outs, fee_rate)?.checked_add(memo_fee).ok_or_else(|| Error::Env("fee overflows".into()))
+    };
     if acct.kind != "bitcoin" {
         return Err(Error::Env("account is not bitcoin".into()));
     }
@@ -739,7 +816,7 @@ pub fn plan_transfer(
     let (selected, mut outputs): (Vec<DiscoveredUtxo>, Vec<PlannedOutput>) = match spend {
         Spend::Max(to) => {
             let selected = utxos_of(&pool);
-            let fee = fee_sats(&selected, 1, fee_rate)?;
+            let fee = fee_for(&selected, 1)?;
             let amount = total_of(&selected)?
                 .checked_sub(fee)
                 .filter(|a| *a > DUST_SATS)
@@ -760,15 +837,23 @@ pub fn plan_transfer(
                 let total = total_of(&selected)?;
                 (selected, total)
             } else {
-                select_utxos_for(&utxos_of(&pool), want, n + 1, fee_rate)?
+                let need = want.checked_add(memo_fee).ok_or_else(|| Error::Env("amount + fee overflows".into()))?;
+                select_utxos_for(&utxos_of(&pool), need, n + 1, fee_rate)?
             };
             let mut outputs: Vec<PlannedOutput> =
                 outs.iter().map(|(address, amount)| PlannedOutput { address: address.clone(), amount: *amount, path: None }).collect();
             // With a change output if what is left is worth one; else the
             // remainder goes to the fee, which must still cover the rate.
-            let with_change = fee_sats(&selected, n + 1, fee_rate)?;
+            let with_change = fee_for(&selected, n + 1)?;
             let change = want.checked_add(with_change).and_then(|need| total.checked_sub(need)).filter(|c| *c > DUST_SATS);
             match change {
+                Some(amount) if options.change_to_sender => {
+                    // Back to the first input's own address.
+                    let first = selected.first().and_then(|u| pool.iter().find(|i| i.utxo.txo == u.txo));
+                    let first = first.filter(|i| !i.address.is_empty() && i.utxo.script == own_script);
+                    let first = first.ok_or_else(|| Error::Env("the first input has no address the change can return to".into()))?;
+                    outputs.push(PlannedOutput { address: first.address.clone(), amount, path: Some(first.utxo.path.clone()) });
+                }
                 Some(amount) => {
                     let index = next_change_index(all);
                     let (account_pub, account_cc) = account_keys(acct)?;
@@ -778,7 +863,7 @@ pub fn plan_transfer(
                     outputs.push(PlannedOutput { address, amount, path: Some(format!("m/1/{index}")) });
                 }
                 None => {
-                    let fee = fee_sats(&selected, n, fee_rate)?;
+                    let fee = fee_for(&selected, n)?;
                     if want.checked_add(fee).is_none_or(|need| total < need) {
                         return Err(Error::Env(format!("insufficient funds: {total} < {want} + fee {fee}")));
                     }
@@ -799,14 +884,14 @@ pub fn plan_transfer(
         .try_fold(0u64, |sum, o| sum.checked_add(o.amount))
         .ok_or_else(|| Error::Env("output total overflows".into()))?;
     let fee = total_in.checked_sub(total_out).ok_or_else(|| Error::Env(format!("insufficient funds: {total_in} < {total_out}")))?;
-    let vsize = estimate_vsize(&selected, outputs.len() as u64);
+    let vsize = estimate_vsize(&selected, outputs.len() as u64) + memo_size;
     // Keep the caller's order for pinned inputs, the selection's otherwise.
     let inputs = selected
         .iter()
         .map(|u| pool.iter().find(|i| i.utxo.txo == u.txo).cloned().ok_or_else(|| Error::Env("selected input vanished".into())))
         .collect::<Result<Vec<_>>>()?;
     outputs.shrink_to_fit();
-    Ok(TransferPlan { chain_id: chain_id.to_owned(), inputs, outputs, fee, fee_rate, vsize })
+    Ok(TransferPlan { chain_id: chain_id.to_owned(), inputs, outputs, fee, fee_rate, vsize, memo: memo.map(str::to_owned) })
 }
 
 /// One spendable output as a host writes it: `{txo, amount_sats (or amount),
@@ -838,8 +923,8 @@ pub fn utxo_from_json(u: &serde_json::Value, own_script: &str) -> Result<Discove
     })
 }
 
-/// A planned transfer read back: `(chain id, inputs, outputs)`.
-pub type Planned = (String, Vec<DiscoveredUtxo>, Vec<(String, u64)>);
+/// A planned transfer read back: `(chain id, inputs, outputs, memo)`.
+pub type Planned = (String, Vec<DiscoveredUtxo>, Vec<(String, u64)>, Option<String>);
 
 /// Read back a planned transfer — the `{ChainId, UTXOs, Outputs, Fee}` object
 /// [`TransferPlan::to_json`] writes, or one a host assembled itself — and
@@ -851,7 +936,10 @@ pub type Planned = (String, Vec<DiscoveredUtxo>, Vec<(String, u64)>);
 /// - `Fee` is stated and is exactly the inputs less the outputs, so an amount
 ///   edited after the user saw the plan is refused rather than signed.
 ///
-/// Returns `(chain id, inputs, outputs)` for [`sign_planned`].
+/// A `Memo` (text for an `OP_RETURN` output placed after the others) is read
+/// back too and must fit [`MAX_MEMO_BYTES`].
+///
+/// Returns `(chain id, inputs, outputs, memo)` for [`sign_planned`].
 pub fn parse_planned(
     acct: &crate::models::account::Account,
     tx: &serde_json::Value,
@@ -907,7 +995,16 @@ pub fn parse_planned(
     if fee != left {
         return Err(bad(format!("Transaction.Fee is {fee} but the inputs less the outputs leave {left}")));
     }
-    Ok((chain_id.to_owned(), inputs, outputs))
+    let memo = match tx.get("Memo") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(m)) if m.is_empty() => None,
+        Some(Value::String(m)) => {
+            memo_script(m)?;
+            Some(m.clone())
+        }
+        Some(_) => return Err(bad("Transaction.Memo must be text".into())),
+    };
+    Ok((chain_id.to_owned(), inputs, outputs, memo))
 }
 
 /// A UTXO to spend.
@@ -1271,14 +1368,15 @@ pub fn build_and_sign_controlled(
     let plan = plan_transfer(&acct, chain_id, None, &spend, fee_rate_sat_vb, all, control)?;
     let inputs: Vec<DiscoveredUtxo> = plan.inputs.iter().map(|i| i.utxo.clone()).collect();
     let outputs: Vec<(String, u64)> = plan.outputs.iter().map(|o| (o.address.clone(), o.amount)).collect();
-    sign_planned(env, account_id, unlock, chain_id, &inputs, &outputs)
+    sign_planned(env, account_id, unlock, chain_id, &inputs, &outputs, None)
 }
 
 /// DKLs-sign a planned transfer: spend exactly `inputs` (each under its own
 /// HD-derived key, `m/<chain>/<index>` below the account) into exactly
 /// `outputs`, whatever is left over being the fee. Every output must be an
 /// address of `chain_id`. Nothing is selected or added here — this is what
-/// signs a transaction the user was shown (see [`plan_transfer`]).
+/// signs a transaction the user was shown (see [`plan_transfer`]). `memo`
+/// becomes a zero-value `OP_RETURN` output after the others.
 pub fn sign_planned(
     env: &Env,
     account_id: &str,
@@ -1286,6 +1384,7 @@ pub fn sign_planned(
     chain_id: &str,
     selected: &[DiscoveredUtxo],
     outputs: &[(String, u64)],
+    memo: Option<&str>,
 ) -> Result<Vec<u8>> {
     use base64::Engine;
     let acct = crate::models::account::fetch(env, account_id)?
@@ -1381,6 +1480,9 @@ pub fn sign_planned(
     // parseable Bitcoin-family address).
     for (address, sats) in outputs {
         add_chain_output(&mut tx, chain_id, address, *sats)?;
+    }
+    if let Some(memo) = memo {
+        add_memo_output(&mut tx, memo)?;
     }
 
     // 5. Sign every input under its own key + scheme.
@@ -1900,7 +2002,7 @@ mod tests {
 
         // The JSON reads back as the same inputs and outputs.
         let json = plan.to_json();
-        let (chain, inputs, outputs) = parse_planned(&a, &json, None).unwrap();
+        let (chain, inputs, outputs, _) = parse_planned(&a, &json, None).unwrap();
         assert_eq!(chain, "bitcoin");
         assert_eq!(inputs.iter().map(|u| (u.txo.clone(), u.amount_sats, u.path.clone())).collect::<Vec<_>>(), vec![(all[1].txo.clone(), 100_000, "m/0/0".to_string())]);
         assert_eq!(outputs, vec![(a.address.clone(), 50_000), (plan.outputs[1].address.clone(), plan.change())]);
@@ -1968,6 +2070,50 @@ mod tests {
     }
 
     #[test]
+    fn a_memo_is_an_op_return_paid_for_in_the_fee_and_signed() {
+        let (env, a, unlock) = plan_account();
+        let all = vec![coin(1, 40_000, "m/1/2", 7), coin(2, 100_000, "m/0/5", 9)];
+        let memo = "=:e:0x8c479a5882246ee5dd6937f128712e7f30eeb3a5:35395306";
+        let spend = Spend::Outputs(vec![(a.address.clone(), 30_000)]);
+        let options = PlanOptions { memo: Some(memo.into()), change_to_sender: true };
+        let plan = plan_transfer_with(&a, "bitcoin", None, &spend, 4, &all, &CoinControl::default(), &options).unwrap();
+
+        // The memo's output (value, script length, OP_RETURN, push, text) is paid for.
+        let memo_size = 9 + 2 + memo.len() as u64;
+        assert_eq!(plan.fee, (11 + 62 + 68 + memo_size) * 4);
+        assert_eq!(plan.vsize, 11 + 62 + 68 + memo_size);
+        // The change returns to the address the first input came from.
+        assert_eq!(plan.inputs[0].utxo.path, "m/0/5");
+        assert_eq!(plan.outputs[1].address, plan.inputs[0].address);
+        assert_eq!(plan.outputs[1].path.as_deref(), Some("m/0/5"));
+
+        let json = plan.to_json();
+        assert_eq!(json["Memo"], memo);
+        let (chain, inputs, outputs, read) = parse_planned(&a, &json, None).unwrap();
+        assert_eq!(read.as_deref(), Some(memo));
+        let raw = sign_planned(&env, &a.id, &unlock, &chain, &inputs, &outputs, read.as_deref()).unwrap();
+        let tx = BtcTx::from_bytes(&raw).unwrap();
+        assert_eq!(tx.outputs.len(), 3);
+        assert_eq!(tx.outputs[2].amount.0, 0);
+        let mut script = vec![0x6a, memo.len() as u8];
+        script.extend_from_slice(memo.as_bytes());
+        assert_eq!(tx.outputs[2].script, script);
+
+        // 76 to 80 bytes take OP_PUSHDATA1; more is refused, as is a non-text Memo.
+        assert_eq!(memo_script(&"x".repeat(80)).unwrap()[..3], [0x6a, 0x4c, 80]);
+        let long = PlanOptions { memo: Some("x".repeat(81)), ..Default::default() };
+        assert!(plan_transfer_with(&a, "bitcoin", None, &spend, 4, &all, &CoinControl::default(), &long).is_err());
+        let mut edited = json.clone();
+        edited["Memo"] = serde_json::json!("y".repeat(81));
+        assert!(parse_planned(&a, &edited, None).is_err());
+        edited["Memo"] = serde_json::json!(7);
+        assert!(parse_planned(&a, &edited, None).is_err());
+        // No memo: the plan is what it was before.
+        let plain = plan_transfer(&a, "bitcoin", None, &spend, 4, &all, &CoinControl::default()).unwrap();
+        assert_eq!((plain.fee, plain.memo.is_none(), plain.to_json().get("Memo").is_none()), ((11 + 62 + 68) * 4, true, true));
+    }
+
+    #[test]
     fn a_max_plan_and_a_dust_change() {
         let (_env, a, _) = plan_account();
         let all = vec![coin(1, 40_000, "m/1/2", 7), coin(2, 100_000, "m/0/0", 9)];
@@ -2007,8 +2153,8 @@ mod tests {
             let control = CoinControl { inputs: vec![all[0].txo.clone(), all[1].txo.clone()], ..Default::default() };
             let plan = plan_transfer(&a, chain, None, &Spend::Outputs(vec![(to, 90_000_000)]), 3, &all, &control).unwrap();
             assert_eq!(plan.outputs.len(), 2, "{chain}");
-            let (chain_id, inputs, outputs) = parse_planned(&a, &plan.to_json(), None).unwrap();
-            let raw = sign_planned(&env, &a.id, &unlock, &chain_id, &inputs, &outputs).unwrap_or_else(|e| panic!("{chain}: {e}"));
+            let (chain_id, inputs, outputs, _) = parse_planned(&a, &plan.to_json(), None).unwrap();
+            let raw = sign_planned(&env, &a.id, &unlock, &chain_id, &inputs, &outputs, None).unwrap_or_else(|e| panic!("{chain}: {e}"));
             let parsed = BtcTx::from_bytes(&raw).expect("valid tx");
             assert_eq!(parsed.inputs.len(), 2, "{chain}");
             assert_eq!(parsed.outputs.len(), 2, "{chain}");

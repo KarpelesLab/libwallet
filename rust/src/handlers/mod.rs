@@ -16,6 +16,7 @@ mod coininfo;
 mod contact;
 #[cfg(not(target_arch = "wasm32"))]
 mod contract;
+pub(crate) mod crosschain;
 mod crash;
 mod info;
 mod lifecycle;
@@ -348,6 +349,8 @@ pub fn route(handle: &Handle, path: &str, verb: &str, params: &Value) -> ApiResu
         }
         #[cfg(not(target_arch = "wasm32"))]
         "Coin:info" => coininfo::info(&handle.env, params),
+        #[cfg(not(target_arch = "wasm32"))]
+        "Swap:crossChainAssets" => crate::rt::block_on(crosschain::assets_impl(&handle.env, params)),
         #[cfg(not(target_arch = "wasm32"))]
         "Swap:quote" => swap::quote(&handle.env, params),
         #[cfg(not(target_arch = "wasm32"))]

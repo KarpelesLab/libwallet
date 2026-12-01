@@ -140,6 +140,12 @@ async fn handle_parsed_async(handle: &Handle, req: &mut Request) -> String {
         // show the user, then sign that plan (signTransaction / signAndSend).
         ("Account:prepareTransaction", _) => crate::handlers::account::prepare_transaction_impl(&handle.env, &req.params).await,
         ("Account:listUTXOs", _) | ("Account:utxos", _) => crate::handlers::account::utxos_impl(&handle.env, &req.params).await,
+        // Swaps between chains (THORChain). Same-chain swaps are native-only.
+        ("Swap:quote", _) => crate::handlers::crosschain::quote_impl(&handle.env, &req.params).await,
+        ("Swap:quotes", _) => crate::handlers::crosschain::quotes_impl(&handle.env, &req.params).await,
+        ("Swap:execute", _) => crate::handlers::crosschain::execute_impl(&handle.env, &req.params).await,
+        ("Swap:orderStatus", _) => crate::handlers::crosschain::status_impl(&handle.env, &req.params).await,
+        ("Swap:crossChainAssets", _) => crate::handlers::crosschain::assets_impl(&handle.env, &req.params).await,
         ("Recovery:scan", _) => crate::handlers::recovery::scan(&req.params).await,
         ("Recovery:prepareSweep", _) => crate::handlers::recovery::prepare_sweep(&handle.env, &req.params).await,
         ("Recovery:broadcast", _) => crate::handlers::recovery::broadcast(&req.params).await,

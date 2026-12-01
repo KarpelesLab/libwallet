@@ -82,6 +82,21 @@ class SwapApi {
   /// - `no_liquidity` — aggregator has no route for this pair/size
   /// - `provider_unavailable` — aggregator returned 5xx or timed out
   /// - `unsupported_chain` — current network doesn't support swap
+  ///
+  /// ## Between two chains
+  ///
+  /// Pass [networkOut] to swap to an asset on **another chain** through
+  /// THORChain (BTC → ETH, DOGE → USDT, ETH → LTC, …): [network] and
+  /// [tokenIn] name what is spent, [networkOut] and [tokenOut] what is
+  /// received, and [to] the address that receives it (default: the same
+  /// wallet's account on that chain). See [crossChainAssets] for what can be
+  /// swapped. The quote then carries [SwapQuote.recipient],
+  /// [SwapQuote.estimatedSeconds] and the rest of its cross-chain fields;
+  /// `"MAX"` is not accepted, and [slippageBps] defaults to 100 (1%) — a
+  /// swap that cannot pay [SwapQuote.minAmountOut] is refunded by THORChain,
+  /// less its fees. Additional error codes: `amount_too_small`,
+  /// `quote_refused` (the node's answer failed libwallet's checks),
+  /// `trading_halted`.
   Future<SwapQuote> quote({
     required SwapTokenRef tokenIn,
     required SwapTokenRef tokenOut,
@@ -90,12 +105,16 @@ class SwapApi {
     int? slippageBps,
     String? network,
     String? provider,
+    String? networkOut,
+    String? to,
   }) async {
     final params = <String, dynamic>{
       'tokenIn': tokenIn.toJson(),
       'tokenOut': tokenOut.toJson(),
       'amountIn': amountIn,
     };
+    if (networkOut != null) params['networkOut'] = networkOut;
+    if (to != null) params['to'] = to;
     if (from != null) params['from'] = from;
     if (slippageBps != null) params['slippageBps'] = slippageBps;
     if (network != null) params['network'] = network;
@@ -247,17 +266,31 @@ class SwapApi {
   /// [closeTokenAccount] `false` to keep the account. Software wallets only;
   /// on a hardware wallet the close is skipped rather than asking the
   /// device to confirm a second transaction.
+  ///
+  /// A **cross-chain** quote sends one deposit on the source chain: on a
+  /// Bitcoin-family chain a transaction paying the THORChain vault with the
+  /// swap memo ([feeRate], sat/vB, overrides the fee rate); on an EVM chain a
+  /// call of the THORChain router. An ERC-20 whose
+  /// [SwapQuote.requiresApproval] is true is first approved for exactly the
+  /// amount ([SwapResult.approvalHashes]); pass [approve] `false` to get
+  /// `approval_required` instead. Follow the swap with
+  /// `orderStatus(result.orderId, provider: result.provider)`; a quote is
+  /// good for one deposit.
   Future<SwapResult> execute({
     required String quoteId,
     required List<SigningKey> keys,
     String? from,
     bool? mevProtection,
     bool? closeTokenAccount,
+    int? feeRate,
+    bool? approve,
   }) async {
     final params = <String, dynamic>{
       'quoteId': quoteId,
       'Keys': keys.map((k) => k.toJson()).toList(),
     };
+    if (feeRate != null) params['FeeRate'] = feeRate;
+    if (approve != null) params['approve'] = approve;
     if (from != null) params['from'] = from;
     if (mevProtection != null) params['mevProtection'] = mevProtection;
     if (closeTokenAccount != null) {
@@ -288,10 +321,34 @@ class SwapApi {
   /// [from] selects the signing account (default: current); the order is
   /// keyed by that wallet's on-chain address. Pass the same account that
   /// executed the swap.
-  Future<SwapOrderStatus> orderStatus(String orderId, {String? from}) async {
+  ///
+  /// For a cross-chain swap pass [provider] (`SwapResult.provider`,
+  /// `"thorchain"`): the status then follows the deposit through THORChain —
+  /// [SwapOrderStatus.stage] says what is being waited for — until the payout
+  /// is sent on the other chain (`success`, [SwapOrderStatus.txHash] being
+  /// the payout) or the deposit is refunded (`failed`,
+  /// [SwapOrderStatus.refunded]). That takes minutes, not seconds: poll every
+  /// 10–30 s.
+  Future<SwapOrderStatus> orderStatus(String orderId,
+      {String? from, String? provider}) async {
     final params = <String, dynamic>{'orderId': orderId};
     if (from != null) params['from'] = from;
+    if (provider != null) params['provider'] = provider;
     final data = await _conn.request('Swap:orderStatus', 'POST', params);
     return SwapOrderStatus.fromJson(data as Map<String, dynamic>);
+  }
+
+  /// The assets that can be swapped across chains (THORChain's pools, on the
+  /// chains this wallet has). Use it to build the "from" and "to" pickers:
+  /// any asset can be received, those with [CrossChainAsset.canSend] can be
+  /// spent.
+  Future<List<CrossChainAsset>> crossChainAssets() async {
+    final data = await _conn.request('Swap:crossChainAssets', 'GET');
+    final raw = (Map<String, dynamic>.from(data as Map)['assets'] as List?) ??
+        const [];
+    return raw
+        .whereType<Map>()
+        .map((e) => CrossChainAsset.fromJson(Map<String, dynamic>.from(e)))
+        .toList();
   }
 }

@@ -341,6 +341,10 @@ fn fetch_quote(env: &Env, params: &Value, req: &QuoteRequest, amount_in: &str) -
 /// `Swap:quote` {tokenIn, tokenOut, amountIn, from?, slippageBps?, network?,
 /// provider?} — an OKX DEX quote, cached for Swap:execute by its `quoteId`.
 pub fn quote(env: &Env, params: &Value) -> ApiResult {
+    // Between two chains: THORChain (see `super::crosschain`).
+    if super::crosschain::is_cross(params) {
+        return crate::rt::block_on(Box::pin(super::crosschain::quote_impl(env, params)));
+    }
     let req = quote_request(env, params)?;
     let (amount_in, max) = resolve_amount_in(env, params, &req)?;
     let mut q = fetch_quote(env, params, &req, &amount_in).map_err(quote_error)?;
@@ -352,6 +356,10 @@ pub fn quote(env: &Env, params: &Value) -> ApiResult {
 /// `swapQuotes`). One routed provider per chain today, so `attempts` has a
 /// single entry carrying either the (cached) quote or a typed error.
 pub fn quotes(env: &Env, params: &Value) -> ApiResult {
+    // Between two chains: THORChain (see `super::crosschain`).
+    if super::crosschain::is_cross(params) {
+        return crate::rt::block_on(Box::pin(super::crosschain::quotes_impl(env, params)));
+    }
     let req = quote_request(env, params)?;
     let (amount_in, max) = resolve_amount_in(env, params, &req)?;
     let mut attempt = json!({ "provider": req.provider, "providerLabel": swap::provider_label(req.provider) });
@@ -523,7 +531,18 @@ fn build_approval_direct(env: &Env, params: &Value) -> ApiResult {
 /// (or given) network, and the eligible providers (Go `swapAvailability`).
 pub fn availability(env: &Env, params: &Value) -> ApiResult {
     let net = resolve_network(env, params)?;
-    Ok(serde_json::to_value(swap::availability(&net.kind, &net.chain_id)).unwrap())
+    let mut out = serde_json::to_value(swap::availability(&net.kind, &net.chain_id)).unwrap();
+    // Swaps to another chain (THORChain): whether this network can be swapped
+    // to, and whether a swap can start from it.
+    if let Some(chain) = crate::thorchain::chain_for(&net.kind, &net.chain_id) {
+        out["crossChain"] = json!({
+            "provider": crate::thorchain::PROVIDER,
+            "chain": chain.code,
+            "canSend": crate::thorchain::can_send_from(chain.kind),
+            "canReceive": true,
+        });
+    }
+    Ok(out)
 }
 
 /// The account a cached quote executes with: `from` when given (must match the
@@ -565,6 +584,10 @@ fn execute_error(e: crate::Error) -> ApiError {
 /// Dart `SwapResult` {quoteId, provider, chain, hash, url, orderId, quote}. The
 /// quote stays cached until expiry so a failed broadcast can be retried.
 pub fn execute(env: &Env, params: &Value) -> ApiResult {
+    // Between two chains: THORChain (see `super::crosschain`).
+    if super::crosschain::is_cross_quote(params) {
+        return super::crosschain::execute(env, params);
+    }
     let Some(quote_id) = str_param(params, &["quoteId", "QuoteId"]).filter(|_| param(params, &["TokenIn"]).is_none()) else {
         return execute_direct(env, params);
     };
@@ -690,6 +713,10 @@ pub fn build_approval_data(_env: &Env, params: &Value) -> ApiResult {
 /// certainty the swap actually landed polls here until status is no longer
 /// "pending". The order is keyed by the signing account's on-chain address.
 pub fn order_status(env: &Env, params: &Value) -> ApiResult {
+    // Between two chains: THORChain (see `super::crosschain`).
+    if super::crosschain::is_cross_status(params) {
+        return crate::rt::block_on(Box::pin(super::crosschain::status_impl(env, params)));
+    }
     let order_id = str_param(params, &["orderId", "OrderId"])
         .ok_or_else(|| swap_err(400, "invalid_request", "orderId is required"))?;
     let net = resolve_network(env, params)?;

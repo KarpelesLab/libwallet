@@ -1,5 +1,18 @@
 ## Unreleased
 
+- **Cross-chain swaps through THORChain.** `Swap:quote` with a `networkOut`
+  (`swap.quote(networkOut:, to:)`) quotes a swap from one chain to another —
+  BTC, LTC, DOGE, BCH, and ETH / BNB / AVAX / Base with their listed ERC-20s as
+  sources; those plus SOL and TRX as destinations. `Swap:execute` sends the
+  deposit (a Bitcoin-family transaction with the memo, or the THORChain router
+  call, approving an ERC-20 for exactly the amount first), and
+  `Swap:orderStatus` with `provider: "thorchain"` follows it to the payout or a
+  refund. `Swap:crossChainAssets` (`swap.crossChainAssets()`) lists what can be
+  swapped. A quote is checked before it is offered: its memo, its minimum and
+  its vault address. Native and WASM. See `docs/cross-chain-swaps.md`.
+- **Bitcoin-family memo.** `Account:prepareTransaction` takes `Memo` (an
+  `OP_RETURN` output, 80 bytes at most) and `ChangeToSender`; software and
+  hardware signing include the memo output.
 - **Preview a Bitcoin-family send, then sign what was shown.**
   `Account:prepareTransaction` (`accounts.prepareTransaction`) plans a BTC,
   BCH, LTC or DOGE transfer without signing it and returns the inputs, the

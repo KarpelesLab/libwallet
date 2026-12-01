@@ -399,12 +399,17 @@ fn sign_tx_bitcoin(env: &Env, account: &crate::models::account::Account, params:
     // its own derived key, and the `Fee` the user was shown checked first.
     if is_planned_bitcoin(tx) {
         let bad = |e: crate::Error| ApiError::new(400, e.to_string());
-        let (chain_id, inputs, outputs) = crate::bitcoin::parse_planned(account, tx, None).map_err(bad)?;
-        let raw = crate::bitcoin::sign_planned(env, &account.id, &unlock, &chain_id, &inputs, &outputs).map_err(bad)?;
+        let (chain_id, inputs, outputs, memo) = crate::bitcoin::parse_planned(account, tx, None).map_err(bad)?;
+        let raw = crate::bitcoin::sign_planned(env, &account.id, &unlock, &chain_id, &inputs, &outputs, memo.as_deref()).map_err(bad)?;
         let hex: String = raw.iter().map(|b| format!("{b:02x}")).collect();
         return Ok(serde_json::json!({ "raw": format!("0x{hex}") }));
     }
 
+    // A memo is only carried by a planned transfer: dropping it here would
+    // send the payment without it.
+    if has_memo(tx) {
+        return Err(ApiError::new(400, "Transaction.Memo needs a prepared transaction (Account:prepareTransaction)"));
+    }
     // Offline signing needs explicit inputs — auto UTXO discovery is an RPC
     // concern that lives in signAndSend's bitcoin_send.
     let mut utxos = Vec::new();
@@ -446,6 +451,11 @@ fn sign_tx_bitcoin(env: &Env, account: &crate::models::account::Account, params:
 /// than the older `txid` + `vout` + raw `script` of an account-key spend.
 fn is_planned_bitcoin(tx: &Value) -> bool {
     tx.get("UTXOs").and_then(Value::as_array).is_some_and(|a| !a.is_empty() && a.iter().all(|u| u.get("txo").is_some()))
+}
+
+/// Whether a Bitcoin `Transaction` asks for a memo (`OP_RETURN`) output.
+fn has_memo(tx: &Value) -> bool {
+    tx.get("Memo").is_some_and(|m| !m.is_null() && m.as_str() != Some(""))
 }
 
 /// The coin control of a Bitcoin `Transaction`: `Inputs` (spend exactly these
@@ -498,7 +508,9 @@ fn sats(v: &Value) -> Option<u64> {
 /// `FeeRate?` (sat/vB; else the node's estimate for `Priority`
 /// low/medium/high), `ChainId?` (else the network's) and the coin control:
 /// `Inputs?` (spend exactly these `"<txid>:<vout>"`), `Exclude?`,
-/// `ConfirmedOnly?`. `UTXOs` (as `Account:utxos` lists them) replaces the
+/// `ConfirmedOnly?`; `Memo?` (text for an `OP_RETURN` output, 80 bytes at
+/// most) and `ChangeToSender?` (change returns to the first input's address).
+/// `UTXOs` (as `Account:utxos` lists them) replaces the
 /// node lookup, so with a `FeeRate` the plan is made offline.
 ///
 /// Returns `{Transaction, Chain, Amount, Fee, FeeRate, Change, Total, VSize,
@@ -588,7 +600,15 @@ pub async fn prepare_transaction_impl(env: &Env, params: &Value) -> ApiResult {
         }
     };
 
-    let plan = crate::bitcoin::plan_transfer(&account, &chain_id, script.as_deref(), &spend, fee_rate, &all, &control).map_err(bad)?;
+    let options = crate::bitcoin::PlanOptions {
+        memo: match tx.get("Memo") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(m)) => Some(m.clone()).filter(|m| !m.is_empty()),
+            Some(_) => return Err(ApiError::new(400, "Transaction.Memo must be text")),
+        },
+        change_to_sender: tx.get("ChangeToSender").and_then(Value::as_bool).unwrap_or(false),
+    };
+    let plan = crate::bitcoin::plan_transfer_with(&account, &chain_id, script.as_deref(), &spend, fee_rate, &all, &control, &options).map_err(bad)?;
     let available = all.iter().fold(0u64, |sum, u| sum.saturating_add(u.amount_sats));
     Ok(serde_json::json!({
         "Transaction": plan.to_json(),
@@ -877,6 +897,9 @@ async fn bitcoin_send_async(env: &Env, account: &crate::models::account::Account
     let unlock = unlock_keys(params);
 
     let no_utxos = tx.get("UTXOs").and_then(Value::as_array).map(|a| a.is_empty()).unwrap_or(true);
+    if no_utxos && has_memo(tx) {
+        return Err(ApiError::new(400, "Transaction.Memo needs a prepared transaction (Account:prepareTransaction)"));
+    }
     if no_utxos {
         if let (Some(to), Some(amount)) =
             (tx.get("To").and_then(Value::as_str), tx.get("Amount").and_then(Value::as_u64))

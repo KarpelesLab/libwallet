@@ -113,6 +113,33 @@ class SwapQuote {
   /// ("Jupiter: Failed to get quotes"). Empty when [status] is.
   final String statusMessage;
 
+  /// The network the swap starts from, when the quote says (a cross-chain
+  /// quote does): its id or `"<type>.<chainId>"`.
+  final String network;
+
+  /// The network the swap pays out on, for a cross-chain swap (THORChain).
+  /// Empty for a swap that stays on one chain.
+  final String networkOut;
+
+  /// Cross-chain: the address on [networkOut] that receives [amountOut].
+  /// Show it — it is where the funds end up.
+  final String recipient;
+
+  /// Cross-chain: the THORChain memo the deposit carries.
+  final String memo;
+
+  /// Cross-chain: the vault address the deposit is sent to (on EVM chains,
+  /// through [router]).
+  final String inboundAddress;
+
+  /// Cross-chain, EVM source: the THORChain router contract the deposit
+  /// calls. For a token it is also the [approvalSpender].
+  final String router;
+
+  /// Cross-chain: how long the whole swap is expected to take, in seconds,
+  /// once the deposit is sent (Bitcoin deposits wait for a confirmation).
+  final int? estimatedSeconds;
+
   const SwapQuote({
     required this.quoteId,
     required this.provider,
@@ -136,6 +163,13 @@ class SwapQuote {
     this.neededAllowance,
     this.status = '',
     this.statusMessage = '',
+    this.network = '',
+    this.networkOut = '',
+    this.recipient = '',
+    this.memo = '',
+    this.inboundAddress = '',
+    this.router = '',
+    this.estimatedSeconds,
   });
 
   factory SwapQuote.fromJson(Map<String, dynamic> json) {
@@ -174,8 +208,18 @@ class SwapQuote {
       neededAllowance: parseAmount(json['neededAllowance']),
       status: (json['status'] as String?) ?? '',
       statusMessage: (json['statusMessage'] as String?) ?? '',
+      network: (json['network'] as String?) ?? '',
+      networkOut: (json['networkOut'] as String?) ?? '',
+      recipient: (json['recipient'] as String?) ?? '',
+      memo: (json['memo'] as String?) ?? '',
+      inboundAddress: (json['inboundAddress'] as String?) ?? '',
+      router: (json['router'] as String?) ?? '',
+      estimatedSeconds: (json['estimatedSeconds'] as num?)?.toInt(),
     );
   }
+
+  /// True for a swap between two chains (see [SwapApi.quote]'s `networkOut`).
+  bool get isCrossChain => networkOut.isNotEmpty;
 
   /// True when the quote has passed its server-side TTL.
   bool get isExpired => DateTime.now().isAfter(expiresAt);
@@ -360,11 +404,21 @@ class SwapAvailability {
   /// Empty when [available] is true.
   final String reason;
 
+  /// Whether a swap **to another chain** (THORChain) can start from this
+  /// network. Independent of [available], which is about swaps that stay on
+  /// the network.
+  final bool canSendCrossChain;
+
+  /// Whether this network can be the destination of a cross-chain swap.
+  final bool canReceiveCrossChain;
+
   const SwapAvailability({
     required this.available,
     required this.network,
     this.providers = const [],
     this.reason = '',
+    this.canSendCrossChain = false,
+    this.canReceiveCrossChain = false,
   });
 
   factory SwapAvailability.fromJson(Map<String, dynamic> json) => SwapAvailability(
@@ -372,6 +426,10 @@ class SwapAvailability {
         network: (json['network'] as String?) ?? '',
         providers: (json['providers'] as List?)?.whereType<String>().toList() ?? const [],
         reason: (json['reason'] as String?) ?? '',
+        canSendCrossChain: json['crossChain'] is Map &&
+            (json['crossChain'] as Map)['canSend'] == true,
+        canReceiveCrossChain: json['crossChain'] is Map &&
+            (json['crossChain'] as Map)['canReceive'] == true,
       );
 
   /// Convenience: the chain family portion of [network] (`"evm"`,
@@ -416,6 +474,10 @@ class SwapResult {
   /// Null when no close was attempted.
   final SwapCloseAccount? closeAccount;
 
+  /// Cross-chain swap of an ERC-20: the approval transaction(s) sent before
+  /// the deposit. Empty when the router already had the allowance.
+  final List<String> approvalHashes;
+
   const SwapResult({
     required this.quoteId,
     required this.provider,
@@ -425,6 +487,7 @@ class SwapResult {
     required this.quote,
     this.orderId = '',
     this.closeAccount,
+    this.approvalHashes = const [],
   });
 
   factory SwapResult.fromJson(Map<String, dynamic> json) => SwapResult(
@@ -439,6 +502,9 @@ class SwapResult {
             ? SwapCloseAccount.fromJson(
                 Map<String, dynamic>.from(json['closeAccount'] as Map))
             : null,
+        approvalHashes:
+            (json['approvalHashes'] as List?)?.whereType<String>().toList() ??
+                const [],
       );
 }
 
@@ -512,12 +578,28 @@ class SwapOrderStatus {
   /// Provider/RPC failure reason when [status] is `failed`. Empty otherwise.
   final String failReason;
 
+  /// Cross-chain swaps: what is being waited for — `inbound` (the deposit to
+  /// be seen), `confirming` (its confirmations), `swapping`, `outbound` (the
+  /// payout to be sent) or `done`. Empty for a same-chain swap.
+  final String stage;
+
+  /// Cross-chain swaps: the deposit was sent back (the swap could not pay
+  /// the minimum). [status] is then `failed` and [txHash] is the refund.
+  final bool refunded;
+
+  /// Cross-chain swaps: seconds the current [stage] should still take, when
+  /// THORChain says.
+  final int? remainingSeconds;
+
   const SwapOrderStatus({
     required this.orderId,
     required this.chain,
     required this.status,
     this.txHash = '',
     this.failReason = '',
+    this.stage = '',
+    this.refunded = false,
+    this.remainingSeconds,
   });
 
   bool get isPending => status == 'pending';
@@ -530,6 +612,56 @@ class SwapOrderStatus {
         status: (json['status'] as String?) ?? 'pending',
         txHash: (json['txHash'] as String?) ?? '',
         failReason: (json['failReason'] as String?) ?? '',
+        stage: (json['stage'] as String?) ?? '',
+        refunded: json['refunded'] == true,
+        remainingSeconds: (json['remainingSeconds'] as num?)?.toInt(),
+      );
+}
+
+/// An asset that can be swapped across chains, from
+/// [SwapApi.crossChainAssets].
+class CrossChainAsset {
+  /// The wallet network it lives on: `"<type>.<chainId>"` (`"bitcoin.bitcoin"`,
+  /// `"evm.1"`, `"solana.mainnet"`).
+  final String network;
+
+  /// THORChain's name for that chain (`BTC`, `ETH`, `BSC`) and for the asset
+  /// (`BTC.BTC`, `ETH.USDT-0X…`).
+  final String chain;
+  final String asset;
+
+  final String symbol;
+
+  /// `"NATIVE"`, or the token contract — what [SwapTokenRef.address] takes.
+  final String address;
+
+  /// Null for a token whose decimals THORChain does not list.
+  final int? decimals;
+
+  /// False for an asset that can be swapped *to* but not *from* yet.
+  final bool canSend;
+
+  const CrossChainAsset({
+    required this.network,
+    required this.chain,
+    required this.asset,
+    required this.symbol,
+    required this.address,
+    this.decimals,
+    this.canSend = false,
+  });
+
+  bool get isNative => address == 'NATIVE';
+
+  factory CrossChainAsset.fromJson(Map<String, dynamic> json) =>
+      CrossChainAsset(
+        network: (json['network'] as String?) ?? '',
+        chain: (json['chain'] as String?) ?? '',
+        asset: (json['asset'] as String?) ?? '',
+        symbol: (json['symbol'] as String?) ?? '',
+        address: (json['address'] as String?) ?? '',
+        decimals: (json['decimals'] as num?)?.toInt(),
+        canSend: json['canSend'] == true,
       );
 }
 

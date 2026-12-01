@@ -346,6 +346,11 @@ fn build_bitcoin(env: &Env, account: &Account, info: &AccountKeyInfo, tx: &Json,
         ),
         _ => None,
     };
+    // A memo (`OP_RETURN` output, last) is only taken with explicit outputs.
+    let memo = tx.get("Memo").and_then(Json::as_str).filter(|m| !m.is_empty());
+    if tx.get("Memo").is_some_and(|m| !m.is_null() && !m.is_string()) || (memo.is_some() && explicit.is_none()) {
+        return Err(Error::Env("Transaction.Memo is text, on a prepared transaction ({UTXOs, Outputs})".into()));
+    }
     let (to, want_sats) = match &explicit {
         Some(outs) => (outs[0].0.as_str(), outs.iter().map(|o| o.1).sum::<u64>()),
         None => (
@@ -472,6 +477,10 @@ fn build_bitcoin(env: &Env, account: &Account, info: &AccountKeyInfo, tx: &Json,
         let mut p = origin.components.clone();
         p.extend([1, idx]);
         own_outputs.push((1, child, p));
+    }
+    if let Some(memo) = memo {
+        crate::bitcoin::add_memo_output(&mut btx, memo)?;
+        amounts.push(0);
     }
     let raw_ins: Vec<RawTxIn> = ins.iter().map(|i| RawTxIn { txid: i.txid, vout: i.vout, script_sig: &[], sequence: 0xffff_fffd, witness: &[] }).collect();
     let raw_outs: Vec<RawTxOut> = btx.outputs.iter().enumerate().map(|(n, o)| RawTxOut { amount: amounts[n], script: &o.script }).collect();

@@ -770,6 +770,43 @@ fn bitcoin_prepared_transaction_goes_to_the_device_as_planned() {
     LibwalletDestroy(h);
 }
 
+/// A prepared transaction with a memo (a THORChain deposit): the device is
+/// asked to sign the `OP_RETURN` output too, and the change returns to the
+/// first input's address.
+#[test]
+fn bitcoin_memo_reaches_the_device() {
+    let h = new_env();
+    let imported = import_device(h);
+    let btc = account_of(&imported, "bitcoin")["Id"].as_str().unwrap().to_owned();
+    let memo = "=:e:0x8c479a5882246ee5dd6937f128712e7f30eeb3a5:35395306";
+    let prepared = request(h, &serde_json::json!({ "path": "Account:prepareTransaction", "params": { "Id": btc, "Transaction": {
+        "ChainId": "bitcoin", "Outputs": [{ "address": "bc1q0y356csjsefu3gtqe505he6p40a8dm7kd6ayht", "amount": 30_000 }], "FeeRate": 3,
+        "UTXOs": [{ "txo": format!("{}:0", "22".repeat(32)), "amount_sats": 50_000, "path": "m/0/3" }],
+        "Memo": memo, "ChangeToSender": true,
+    } } }).to_string());
+    assert_eq!(prepared["result"], "success", "{prepared}");
+    let tx = &prepared["data"]["Transaction"];
+    assert_eq!(tx["Memo"], memo);
+    assert_eq!(tx["Outputs"][1]["path"], "m/0/3");
+    assert_eq!(tx["Outputs"][1]["address"], tx["UTXOs"][0]["address"]);
+
+    let req = sign_request(h, &btc, serde_json::json!({ "Transaction": tx }));
+    assert_eq!(req["payload"]["summary"]["outputs"], 3, "{req}");
+    assert_eq!(req["payload"]["summary"]["fee_sats"], prepared["data"]["Fee"]);
+    let psbt = base64::engine::general_purpose::STANDARD.decode(req["payload"]["psbt"].as_str().unwrap()).unwrap();
+    let mut script = vec![0x6a, memo.len() as u8];
+    script.extend_from_slice(memo.as_bytes());
+    assert!(psbt.windows(script.len()).any(|w| w == script.as_slice()), "the memo output is missing from the PSBT");
+
+    // A memo without explicit outputs would be dropped: refused instead.
+    let bare = request(h, &serde_json::json!({ "path": "Airgap:signRequest", "params": { "Account": btc, "Transaction": {
+        "To": "bc1q0y356csjsefu3gtqe505he6p40a8dm7kd6ayht", "Amount": 30_000, "Memo": memo,
+        "UTXOs": [{ "txo": format!("{}:0", "22".repeat(32)), "amount_sats": 50_000, "path": "m/0/3" }],
+    } } }).to_string());
+    assert_eq!(bare["result"], "error", "{bare}");
+    LibwalletDestroy(h);
+}
+
 /// The software path's explicit `{UTXOs, Outputs}` shape: every input is
 /// spent, the outputs are exactly the ones listed, the rest is the fee.
 #[test]

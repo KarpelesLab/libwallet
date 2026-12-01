@@ -41,6 +41,8 @@ when it is a Bitcoin-family one (the browser falls back to Bitcoin).
 | `Inputs` | Coin control: spend exactly these `"<txid>:<vout>"` outputs, all of them and no other. |
 | `Exclude` | Coin control: never spend these. |
 | `ConfirmedOnly` | Coin control: leave unconfirmed outputs alone. |
+| `Memo` | Text for an `OP_RETURN` output (80 bytes at most), placed last and paid for in the fee. The prepared transaction carries it. |
+| `ChangeToSender` | `true`: the change returns to the first input's address instead of a new change address. |
 | `UTXOs` | The account's outputs, as `Account:utxos` lists them, in place of asking the node. With a `FeeRate` the plan is then made offline. |
 
 Without `Inputs`, outputs are selected largest first until the amount and the

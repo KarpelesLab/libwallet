@@ -93,6 +93,7 @@ pub mod rest;
 pub mod quote;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod coininfo;
+pub mod thorchain;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod swap;
 #[cfg(not(target_arch = "wasm32"))]
