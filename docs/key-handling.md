@@ -367,6 +367,10 @@ restore flow above is the same in an extension or a web wallet:
 `Wallet/<id>:repairRemoteKey`. The WalletSign calls and the ceremony with the
 signing fleet travel over the Spot connection instead of HTTP.
 
+`web/tools/live-reshare/` is a page that runs this against the live signing
+fleet from a browser (a test wallet per curve: reshare with the fleet playing
+the remote share, then `repairRemoteKey`); `run.sh` there does it headless.
+
 **There is one backup format.** `Wallet:backup` produces the same entries on
 every platform and `Wallet:restore` reads them on every platform. What differs
 between a backup made by the mobile app and one made by a browser wallet is

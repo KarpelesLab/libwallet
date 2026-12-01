@@ -1,0 +1,39 @@
+<!doctype html>
+<!-- Live check of the browser build against the signing fleet: creates a test
+     wallet per curve (the WalletSign test number, code 000000), reshares it
+     with the fleet playing the remote share, then repairs the remote share.
+     Open it from a served copy of web/, or run ./run.sh for a headless pass. --><meta charset="utf-8"><title>libwallet · live reshare check</title><pre id="out">running…</pre><script type="module">
+import init, { libwallet_init, libwallet_request } from '../../pkg/libwallet.js';
+const log = [];
+// Shown on the page, and posted to /report for run.sh (ignored elsewhere).
+const report = (status) => {
+  document.getElementById('out').textContent = status + '\n' + log.join('\n');
+  return fetch('/report', { method: 'POST', body: JSON.stringify({ status, log }) }).catch(() => {});
+};
+try {
+  await init();
+  const h = libwallet_init();
+  const req = async (path, verb, params) => JSON.parse(await libwallet_request(h, JSON.stringify({ path, verb, params })));
+  const ok = (r, what) => { if (r.result !== 'success') throw new Error(what + ': ' + JSON.stringify(r)); return r.data; };
+  ok(await req('Info:setWalletInfo', 'POST', { ClientId: 'com.ellipx.walletapp', Name: 'libwallet-tests' }), 'info');
+  const fresh = async (key) => {
+    const s = ok(await req(key ? 'RemoteKey:reshare' : 'RemoteKey:new', 'POST', key ? { key } : { number: '+14045551234' }), 'session');
+    return ok(await req('RemoteKey:validate', 'POST', { session: s.session, code: '000000' }), 'validate').RemoteKey;
+  };
+  for (const curve of ['ed25519', 'secp256k1']) {
+    const rk1 = await fresh();
+    const w = ok(await req('Wallet', 'POST', { Name: 'wasm-' + curve, Curve: curve, Keys: [{ Type: 'Plain' }, { Type: 'Plain' }, { Type: 'RemoteKey', Key: rk1 }] }), 'create');
+    log.push(curve + ' created ' + w.Keys.map(k => k.Type).join(','));
+    const plain0 = w.Keys.find(k => k.Type === 'Plain').Id, rkId = w.Keys.find(k => k.Type === 'RemoteKey').Id;
+    const rk2 = await fresh(rk1);
+    const t0 = Date.now();
+    const r = ok(await req(`Wallet/${w.Id}:reshare`, 'POST', { Old: [{ Id: plain0 }, { Type: 'RemoteKey', Id: rkId, Key: rk2 }], New: [{ Type: 'Plain' }, { Type: 'Plain' }, { Type: 'RemoteKey', Key: rk2 }] }), curve + ' reshare');
+    log.push(`${curve} reshare with the fleet ok in ${Date.now() - t0}ms, same pubkey: ${r.Pubkey === w.Pubkey}, new keys: ${r.Keys.every(k => !w.Keys.some(o => o.Id === k.Id))}`);
+    // repairRemoteKey on a fresh session re-uploads the stored remote share.
+    const rk3 = await fresh(rk2);
+    const rep = ok(await req(`Wallet/${w.Id}:repairRemoteKey`, 'POST', { Key: rk3 }), curve + ' repair');
+    log.push(`${curve} repairRemoteKey ok: ${rep.Keys.find(k => k.Type === 'RemoteKey').Key === rk3}`);
+  }
+  await report('ok');
+} catch (e) { log.push(String(e && e.message || e)); await report('error'); }
+</script>
