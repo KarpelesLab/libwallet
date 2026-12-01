@@ -616,10 +616,22 @@ fn sign_and_send_bitcoin(
     let fee_rate = bitcoin_fee_rate(rpc, tx);
 
     let unlock = unlock_from_params(params)?;
-    let raw = crate::bitcoin::build_and_sign_auto(
-        env, &account.id, &unlock, rpc, &net.chain_id, to, sats, fee_rate,
+    // Manual coin selection: `utxos` names the outputs to spend (all of them,
+    // and no other); `excludeUtxos` the ones to leave alone.
+    let refs = |key: &str| -> Vec<String> {
+        tx.get(key)
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(Value::as_str).map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()).collect())
+            .unwrap_or_default()
+    };
+    let control = crate::bitcoin::CoinControl { inputs: refs("utxos"), exclude: refs("excludeUtxos"), confirmed_only: false };
+    let bad = |e: crate::Error| ApiError::new(400, e.to_string());
+    let xpub = account.xpub().map_err(bad)?;
+    let all = crate::bitcoin::list_utxos(rpc, &xpub).map_err(bad)?;
+    let raw = crate::bitcoin::build_and_sign_controlled(
+        env, &account.id, &unlock, &net.chain_id, to, sats, fee_rate, &all, &control,
     )
-    .map_err(|e| ApiError::new(400, e.to_string()))?;
+    .map_err(bad)?;
     let hex: String = raw.iter().map(|b| format!("{b:02x}")).collect();
     let hash = crate::rpc::call(rpc, "sendrawtransaction", json!([hex]))
         .map_err(ApiError::internal)?

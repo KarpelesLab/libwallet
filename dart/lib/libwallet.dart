@@ -199,8 +199,11 @@ export 'src/api/account_api.dart'
         AddressListing,
         AddressFormat,
         AddressFormatsResult,
+        BitcoinOutput,
         BitcoinUTXO,
-        BitcoinUTXOList;
+        BitcoinUTXOList,
+        PreparedBitcoinOutput,
+        PreparedBitcoinTransaction;
 export 'src/api/asset_api.dart' show AssetApi;
 export 'src/api/nft_api.dart' show NftApi;
 export 'src/api/transaction_api.dart' show TransactionApi;

@@ -374,6 +374,8 @@ pub fn route(handle: &Handle, path: &str, verb: &str, params: &Value) -> ApiResu
         "Account:maxSendable" | "Transaction:maxSendable" => account::max_sendable(&handle.env, params),
         #[cfg(not(target_arch = "wasm32"))]
         "Account:nativeAsset" => account::native_asset(&handle.env, params),
+        #[cfg(not(target_arch = "wasm32"))]
+        "Account:prepareTransaction" => account::prepare_transaction(&handle.env, params),
         "Account:xpub" => account::xpub(&handle.env, params),
         "Account:createView" => account::create_view(&handle.env, params),
         #[cfg(not(target_arch = "wasm32"))]

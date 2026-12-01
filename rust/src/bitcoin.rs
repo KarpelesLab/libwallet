@@ -108,7 +108,7 @@ pub fn parse_btc_amount(v: &serde_json::Value) -> Result<u64> {
 /// The receive/change address type + address-network name for a Bitcoin-family
 /// chain (Go `Account.bitcoinAddress`): segwit P2WPKH (bech32) for
 /// bitcoin/litecoin/monacoin, P2PKH for bitcoin-cash (cashaddr) and dogecoin.
-fn hd_address_kind(chain_id: &str) -> Result<(&'static str, &'static str)> {
+pub(crate) fn hd_address_kind(chain_id: &str) -> Result<(&'static str, &'static str)> {
     match chain_id {
         "bitcoin" => Ok(("p2wpkh", "bitcoin")),
         "litecoin" => Ok(("p2wpkh", "litecoin")),
@@ -493,21 +493,7 @@ pub(crate) fn fee_sats(ins: &[DiscoveredUtxo], outs: u64, fee_rate: u64) -> Resu
 /// Greedy largest-first coin selection (Go `selectUTXOs`): add UTXOs until the
 /// total covers `want_sats` + the size-based fee. Returns (selected, total_in).
 pub(crate) fn select_utxos(all: &[DiscoveredUtxo], want_sats: u64, fee_rate: u64) -> Result<(Vec<DiscoveredUtxo>, u64)> {
-    let mut sorted = all.to_vec();
-    sorted.sort_by(|a, b| b.amount_sats.cmp(&a.amount_sats)); // largest first
-    let mut total: u64 = 0;
-    let mut out: Vec<DiscoveredUtxo> = Vec::new();
-    for u in sorted {
-        // Amounts come from the node and the rate from the caller: no wrapping.
-        total = total.checked_add(u.amount_sats).ok_or_else(|| Error::Env("utxo total overflows".into()))?;
-        out.push(u);
-        let fee = fee_sats(&out, 2, fee_rate)?;
-        let need = want_sats.checked_add(fee).ok_or_else(|| Error::Env("amount + fee overflows".into()))?;
-        if total >= need {
-            return Ok((out, total));
-        }
-    }
-    Err(Error::Env(format!("insufficient funds: have {total} sats across {} utxos", out.len())))
+    select_utxos_for(all, want_sats, 2, fee_rate)
 }
 
 /// The next change (m/1) index (Go `nextChangeIndex`): highest used m/1 index +1.
@@ -521,6 +507,407 @@ pub(crate) fn next_change_index(all: &[DiscoveredUtxo]) -> u32 {
         }
     }
     (max + 1) as u32
+}
+
+/// Outputs below this many satoshi are dust: a change this small is left to
+/// the fee instead of being made an output.
+pub(crate) const DUST_SATS: u64 = 546;
+
+/// [`select_utxos`] for a transaction of `outs` outputs (the change included).
+pub(crate) fn select_utxos_for(all: &[DiscoveredUtxo], want_sats: u64, outs: u64, fee_rate: u64) -> Result<(Vec<DiscoveredUtxo>, u64)> {
+    let mut sorted = all.to_vec();
+    sorted.sort_by_key(|u| std::cmp::Reverse(u.amount_sats)); // largest first (stable)
+    let mut total: u64 = 0;
+    let mut out: Vec<DiscoveredUtxo> = Vec::new();
+    for u in sorted {
+        total = total.checked_add(u.amount_sats).ok_or_else(|| Error::Env("utxo total overflows".into()))?;
+        out.push(u);
+        let fee = fee_sats(&out, outs, fee_rate)?;
+        let need = want_sats.checked_add(fee).ok_or_else(|| Error::Env("amount + fee overflows".into()))?;
+        if total >= need {
+            return Ok((out, total));
+        }
+    }
+    Err(Error::Env(format!("insufficient funds: have {total} sats across {} utxos", out.len())))
+}
+
+/// What a planned transfer pays.
+pub enum Spend {
+    /// These `(address, satoshi)` outputs; what is left comes back as change.
+    Outputs(Vec<(String, u64)>),
+    /// Everything the inputs hold, less the fee, to this address (no change).
+    Max(String),
+}
+
+/// The caller's say over which coins a transfer spends ("coin control").
+#[derive(Debug, Default, Clone)]
+pub struct CoinControl {
+    /// Spend exactly these `"<txid>:<vout>"` outputs — all of them, and no
+    /// other. Empty: inputs are selected (largest first).
+    pub inputs: Vec<String>,
+    /// Never select these `"<txid>:<vout>"` outputs.
+    pub exclude: Vec<String>,
+    /// Never select an unconfirmed output.
+    pub confirmed_only: bool,
+}
+
+/// An input of a [`TransferPlan`]: the output it spends (its `script` and
+/// `path` always filled in) and the address that output is locked to.
+#[derive(Debug, Clone)]
+pub struct PlannedInput {
+    pub utxo: DiscoveredUtxo,
+    pub address: String,
+}
+
+/// An output of a [`TransferPlan`]. `path` (`"m/1/<index>"`) marks the change
+/// coming back to the account.
+#[derive(Debug, Clone)]
+pub struct PlannedOutput {
+    pub address: String,
+    pub amount: u64,
+    pub path: Option<String>,
+}
+
+/// An unsigned transfer, complete: the inputs it spends, the outputs it
+/// creates and the fee left between them. Built by [`plan_transfer`], shown to
+/// the user, then signed as it stands by [`sign_planned`] (or a hardware
+/// wallet, which takes the same `{UTXOs, Outputs}`).
+#[derive(Debug, Clone)]
+pub struct TransferPlan {
+    pub chain_id: String,
+    pub inputs: Vec<PlannedInput>,
+    pub outputs: Vec<PlannedOutput>,
+    /// Inputs less outputs, in satoshi.
+    pub fee: u64,
+    /// The rate the plan was made at (sat/vB).
+    pub fee_rate: u64,
+    /// Estimated virtual size of the signed transaction.
+    pub vsize: u64,
+}
+
+impl TransferPlan {
+    /// Total of the inputs, in satoshi.
+    pub fn total_in(&self) -> u64 {
+        self.inputs.iter().fold(0u64, |sum, i| sum.saturating_add(i.utxo.amount_sats))
+    }
+    /// What goes to someone else: every output that is not change.
+    pub fn amount(&self) -> u64 {
+        self.outputs.iter().filter(|o| o.path.is_none()).fold(0u64, |sum, o| sum.saturating_add(o.amount))
+    }
+    /// What comes back to the account.
+    pub fn change(&self) -> u64 {
+        self.outputs.iter().filter(|o| o.path.is_some()).fold(0u64, |sum, o| sum.saturating_add(o.amount))
+    }
+    /// The plan as the `Transaction` object the signing requests take
+    /// (`Account:signTransaction`, `Account:signAndSendTransaction`): the
+    /// explicit `{ChainId, UTXOs, Outputs}` shape, with the `Fee` it leaves.
+    pub fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "ChainId": self.chain_id,
+            "UTXOs": self.inputs.iter().map(|i| serde_json::json!({
+                "txo": i.utxo.txo, "amount_sats": i.utxo.amount_sats, "height": i.utxo.height,
+                "path": i.utxo.path, "script": i.utxo.script, "address": i.address,
+            })).collect::<Vec<_>>(),
+            "Outputs": self.outputs.iter().map(|o| match &o.path {
+                Some(path) => serde_json::json!({ "address": o.address, "amount": o.amount, "path": path, "change": true }),
+                None => serde_json::json!({ "address": o.address, "amount": o.amount }),
+            }).collect::<Vec<_>>(),
+            "Fee": self.fee,
+            "FeeRate": self.fee_rate,
+            "VSize": self.vsize,
+        })
+    }
+}
+
+/// The account's compressed public key and chain code (its xpub, decoded).
+pub(crate) fn account_keys(acct: &crate::models::account::Account) -> Result<([u8; 33], [u8; 32])> {
+    use base64::Engine;
+    let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    let public: [u8; 33] = b64
+        .decode(&acct.pubkey)
+        .map_err(|e| Error::Env(format!("bad account pubkey: {e}")))?
+        .try_into()
+        .map_err(|_| Error::Env("account pubkey not 33 bytes".into()))?;
+    let chain_code: [u8; 32] = b64
+        .decode(&acct.chaincode)
+        .map_err(|e| Error::Env(format!("bad chaincode: {e}")))?
+        .try_into()
+        .map_err(|_| Error::Env("chaincode not 32 bytes".into()))?;
+    Ok((public, chain_code))
+}
+
+/// The script kinds an input of this wallet can be locked with.
+fn known_script(kind: &str) -> bool {
+    matches!(kind, "p2pkh" | "p2wpkh" | "p2sh:p2wpkh" | "p2sh-p2wpkh" | "p2tr")
+}
+
+/// `all` with every UTXO's `script` and `path` filled in (an empty script is
+/// the account's own kind, `own_script` or else the chain's; an empty path is
+/// `m/0/0`), paired with the address each is locked to.
+pub fn describe_utxos(
+    acct: &crate::models::account::Account,
+    chain_id: &str,
+    own_script: Option<&str>,
+    all: &[DiscoveredUtxo],
+) -> Result<Vec<PlannedInput>> {
+    let (default_script, network) = hd_address_kind(chain_id)?;
+    let own_script = own_script.filter(|s| !s.is_empty()).unwrap_or(default_script);
+    let (account_pub, account_cc) = account_keys(acct)?;
+    all.iter()
+        .map(|u| {
+            let (chain, index) = u.hd_path()?;
+            let mut utxo = u.clone();
+            if utxo.script.is_empty() {
+                utxo.script = own_script.to_owned();
+            }
+            utxo.path = format!("m/{chain}/{index}");
+            let (child, _) = crate::hdderive::derive_pub_tweak(&account_pub, &account_cc, &[chain, index])
+                .map_err(|e| Error::Env(e.to_string()))?;
+            let kind = if utxo.script == "p2sh-p2wpkh" { "p2sh:p2wpkh" } else { utxo.script.as_str() };
+            // An address the wallet can't render is left empty, not guessed.
+            let address = address_for(&child, kind, network).unwrap_or_default();
+            Ok(PlannedInput { utxo, address })
+        })
+        .collect()
+}
+
+/// Plan a transfer without signing anything: choose the inputs (or take the
+/// caller's, see [`CoinControl`]), work out the fee at `fee_rate` sat/vB and
+/// send what is left back to the account's next change address. `all` is the
+/// account's spendable outputs (`modchain_assets`); `own_script` is the
+/// account's address kind when it isn't the chain's usual one (a hardware
+/// wallet's). The plan is deterministic for given arguments.
+///
+/// A change of [`DUST_SATS`] or less is not made an output: it is left to the
+/// fee, which is then a little above the rate.
+pub fn plan_transfer(
+    acct: &crate::models::account::Account,
+    chain_id: &str,
+    own_script: Option<&str>,
+    spend: &Spend,
+    fee_rate: u64,
+    all: &[DiscoveredUtxo],
+    control: &CoinControl,
+) -> Result<TransferPlan> {
+    if acct.kind != "bitcoin" {
+        return Err(Error::Env("account is not bitcoin".into()));
+    }
+    if all.is_empty() {
+        return Err(Error::Env("no spendable UTXOs".into()));
+    }
+    let (default_script, network) = hd_address_kind(chain_id)?;
+    let own_script = own_script.filter(|s| !s.is_empty()).unwrap_or(default_script);
+    let known = describe_utxos(acct, chain_id, Some(own_script), all)?;
+
+    // The coins this transfer may (or, pinned, must) spend.
+    let pinned = !control.inputs.is_empty();
+    let pool: Vec<PlannedInput> = if pinned {
+        let mut pool: Vec<PlannedInput> = Vec::with_capacity(control.inputs.len());
+        for wanted in &control.inputs {
+            let wanted = wanted.trim();
+            if control.exclude.iter().any(|x| x.trim() == wanted) {
+                return Err(Error::Env(format!("{wanted} is both chosen and excluded")));
+            }
+            if pool.iter().any(|i| i.utxo.txo == wanted) {
+                return Err(Error::Env(format!("{wanted} is chosen twice")));
+            }
+            let found = known
+                .iter()
+                .find(|i| i.utxo.txo == wanted)
+                .ok_or_else(|| Error::Env(format!("{wanted} is not a spendable output of this account")))?;
+            pool.push(found.clone());
+        }
+        pool
+    } else {
+        known
+            .iter()
+            .filter(|i| !control.exclude.iter().any(|x| x.trim() == i.utxo.txo))
+            .filter(|i| !control.confirmed_only || i.utxo.height > 0)
+            .cloned()
+            .collect()
+    };
+    if pool.is_empty() {
+        return Err(Error::Env("no spendable UTXOs left to choose from".into()));
+    }
+    let utxos_of = |ins: &[PlannedInput]| ins.iter().map(|i| i.utxo.clone()).collect::<Vec<_>>();
+    let total_of = |ins: &[DiscoveredUtxo]| {
+        ins.iter()
+            .try_fold(0u64, |sum, u| sum.checked_add(u.amount_sats))
+            .ok_or_else(|| Error::Env("utxo total overflows".into()))
+    };
+
+    let (selected, mut outputs): (Vec<DiscoveredUtxo>, Vec<PlannedOutput>) = match spend {
+        Spend::Max(to) => {
+            let selected = utxos_of(&pool);
+            let fee = fee_sats(&selected, 1, fee_rate)?;
+            let amount = total_of(&selected)?
+                .checked_sub(fee)
+                .filter(|a| *a > DUST_SATS)
+                .ok_or_else(|| Error::Env("the balance does not cover the network fee".into()))?;
+            (selected, vec![PlannedOutput { address: to.clone(), amount, path: None }])
+        }
+        Spend::Outputs(outs) => {
+            if outs.is_empty() {
+                return Err(Error::Env("no output to pay".into()));
+            }
+            let want = outs
+                .iter()
+                .try_fold(0u64, |sum, (_, amount)| sum.checked_add(*amount))
+                .ok_or_else(|| Error::Env("output total overflows".into()))?;
+            let n = outs.len() as u64;
+            let (selected, total) = if pinned {
+                let selected = utxos_of(&pool);
+                let total = total_of(&selected)?;
+                (selected, total)
+            } else {
+                select_utxos_for(&utxos_of(&pool), want, n + 1, fee_rate)?
+            };
+            let mut outputs: Vec<PlannedOutput> =
+                outs.iter().map(|(address, amount)| PlannedOutput { address: address.clone(), amount: *amount, path: None }).collect();
+            // With a change output if what is left is worth one; else the
+            // remainder goes to the fee, which must still cover the rate.
+            let with_change = fee_sats(&selected, n + 1, fee_rate)?;
+            let change = want.checked_add(with_change).and_then(|need| total.checked_sub(need)).filter(|c| *c > DUST_SATS);
+            match change {
+                Some(amount) => {
+                    let index = next_change_index(all);
+                    let (account_pub, account_cc) = account_keys(acct)?;
+                    let (child, _) = crate::hdderive::derive_pub_tweak(&account_pub, &account_cc, &[1, index])
+                        .map_err(|e| Error::Env(e.to_string()))?;
+                    let address = address_for(&child, own_script, network)?;
+                    outputs.push(PlannedOutput { address, amount, path: Some(format!("m/1/{index}")) });
+                }
+                None => {
+                    let fee = fee_sats(&selected, n, fee_rate)?;
+                    if want.checked_add(fee).is_none_or(|need| total < need) {
+                        return Err(Error::Env(format!("insufficient funds: {total} < {want} + fee {fee}")));
+                    }
+                }
+            }
+            (selected, outputs)
+        }
+    };
+
+    // Every output must be an address of this chain.
+    let mut scratch = BtcTx::default();
+    for o in &outputs {
+        add_chain_output(&mut scratch, chain_id, &o.address, o.amount)?;
+    }
+    let total_in = total_of(&selected)?;
+    let total_out = outputs
+        .iter()
+        .try_fold(0u64, |sum, o| sum.checked_add(o.amount))
+        .ok_or_else(|| Error::Env("output total overflows".into()))?;
+    let fee = total_in.checked_sub(total_out).ok_or_else(|| Error::Env(format!("insufficient funds: {total_in} < {total_out}")))?;
+    let vsize = estimate_vsize(&selected, outputs.len() as u64);
+    // Keep the caller's order for pinned inputs, the selection's otherwise.
+    let inputs = selected
+        .iter()
+        .map(|u| pool.iter().find(|i| i.utxo.txo == u.txo).cloned().ok_or_else(|| Error::Env("selected input vanished".into())))
+        .collect::<Result<Vec<_>>>()?;
+    outputs.shrink_to_fit();
+    Ok(TransferPlan { chain_id: chain_id.to_owned(), inputs, outputs, fee, fee_rate, vsize })
+}
+
+/// One spendable output as a host writes it: `{txo, amount_sats (or amount),
+/// path?, script?, height?}` — the shape `Account:utxos` lists. A missing path
+/// is `m/0/0` and a missing script kind is `own_script`.
+pub fn utxo_from_json(u: &serde_json::Value, own_script: &str) -> Result<DiscoveredUtxo> {
+    use serde_json::Value;
+    let bad = |m: String| Error::Env(m);
+    let txo = u.get("txo").and_then(Value::as_str).ok_or_else(|| bad("UTXO txo (\"<txid>:<vout>\") required".into()))?;
+    parse_txo_ref(txo)?;
+    let amount_sats = match u.get("amount_sats").or_else(|| u.get("amount")) {
+        Some(Value::String(s)) if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) => s.parse().ok(),
+        Some(v) => v.as_u64(),
+        None => None,
+    }
+    .ok_or_else(|| bad(format!("{txo}: amount_sats required")))?;
+    let path = u.get("path").and_then(Value::as_str).filter(|p| !p.is_empty()).unwrap_or("m/0/0");
+    parse_hd_path(path).map_err(|e| bad(format!("{txo}: {e}")))?;
+    let script = u.get("script").and_then(Value::as_str).filter(|k| !k.is_empty()).unwrap_or(own_script);
+    if !known_script(script) {
+        return Err(bad(format!("{txo}: unknown script kind {script:?}")));
+    }
+    Ok(DiscoveredUtxo {
+        txo: txo.to_owned(),
+        amount_sats,
+        height: u.get("height").and_then(Value::as_i64).unwrap_or(0),
+        path: path.to_owned(),
+        script: script.to_owned(),
+    })
+}
+
+/// A planned transfer read back: `(chain id, inputs, outputs)`.
+pub type Planned = (String, Vec<DiscoveredUtxo>, Vec<(String, u64)>);
+
+/// Read back a planned transfer — the `{ChainId, UTXOs, Outputs, Fee}` object
+/// [`TransferPlan::to_json`] writes, or one a host assembled itself — and
+/// check it before it is signed:
+///
+/// - every input is a `"<txid>:<vout>"` with an amount, a valid `m/<0|1>/<n>`
+///   path and a known script kind, and none is listed twice;
+/// - an output carrying a `path` really is this account's address there;
+/// - `Fee` is stated and is exactly the inputs less the outputs, so an amount
+///   edited after the user saw the plan is refused rather than signed.
+///
+/// Returns `(chain id, inputs, outputs)` for [`sign_planned`].
+pub fn parse_planned(
+    acct: &crate::models::account::Account,
+    tx: &serde_json::Value,
+    own_script: Option<&str>,
+) -> Result<Planned> {
+    use serde_json::Value;
+    let bad = |m: String| Error::Env(m);
+    let chain_id = tx
+        .get("ChainId")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| bad("Transaction.ChainId required".into()))?;
+    let (default_script, network) = hd_address_kind(chain_id)?;
+    let own_script = own_script.filter(|s| !s.is_empty()).unwrap_or(default_script);
+    let (account_pub, account_cc) = account_keys(acct)?;
+
+    let mut inputs: Vec<DiscoveredUtxo> = Vec::new();
+    for u in tx.get("UTXOs").and_then(Value::as_array).ok_or_else(|| bad("Transaction.UTXOs required".into()))? {
+        let utxo = utxo_from_json(u, own_script)?;
+        if inputs.iter().any(|i| i.txo == utxo.txo) {
+            return Err(bad(format!("{} is spent twice", utxo.txo)));
+        }
+        inputs.push(utxo);
+    }
+    if inputs.is_empty() {
+        return Err(bad("Transaction.UTXOs is empty".into()));
+    }
+
+    let mut outputs: Vec<(String, u64)> = Vec::new();
+    let mut scratch = BtcTx::default();
+    for o in tx.get("Outputs").and_then(Value::as_array).ok_or_else(|| bad("Transaction.Outputs required".into()))? {
+        let address = o.get("address").and_then(Value::as_str).ok_or_else(|| bad("output address required".into()))?;
+        let amount = o.get("amount").and_then(Value::as_u64).ok_or_else(|| bad(format!("output {address}: amount (satoshi) required")))?;
+        add_chain_output(&mut scratch, chain_id, address, amount)?;
+        if let Some(path) = o.get("path").and_then(Value::as_str).filter(|p| !p.is_empty()) {
+            let (chain, index) = parse_hd_path(path).map_err(|e| bad(format!("output {address}: {e}")))?;
+            let (child, _) = crate::hdderive::derive_pub_tweak(&account_pub, &account_cc, &[chain, index])
+                .map_err(|e| Error::Env(e.to_string()))?;
+            if address_for(&child, own_script, network)? != address {
+                return Err(bad(format!("output {address} is not this account's address at {path}")));
+            }
+        }
+        outputs.push((address.to_owned(), amount));
+    }
+    if outputs.is_empty() {
+        return Err(bad("Transaction.Outputs is empty".into()));
+    }
+
+    let total_in = inputs.iter().try_fold(0u64, |sum, u| sum.checked_add(u.amount_sats)).ok_or_else(|| bad("utxo total overflows".into()))?;
+    let total_out = outputs.iter().try_fold(0u64, |sum, o| sum.checked_add(o.1)).ok_or_else(|| bad("output total overflows".into()))?;
+    let left = total_in.checked_sub(total_out).ok_or_else(|| bad(format!("insufficient funds: inputs {total_in} < outputs {total_out}")))?;
+    let fee = tx.get("Fee").and_then(Value::as_u64).ok_or_else(|| bad("Transaction.Fee required (the inputs less the outputs, in satoshi)".into()))?;
+    if fee != left {
+        return Err(bad(format!("Transaction.Fee is {fee} but the inputs less the outputs leave {left}")));
+    }
+    Ok((chain_id.to_owned(), inputs, outputs))
 }
 
 /// A UTXO to spend.
@@ -849,6 +1236,8 @@ pub fn build_and_sign_auto(
 /// (TssSigner self-verifies), and return the raw signed tx. NO RPC — the browser
 /// fetches `all` via `modchain_assets`/`call_async` and calls this, so native
 /// and wasm share one Bitcoin builder. `fee_rate_sat_vb` is the pinned rate.
+/// It is [`plan_transfer`] followed by [`sign_planned`]; a caller that wants
+/// to show the transaction before it is signed runs the two itself.
 #[allow(clippy::too_many_arguments)]
 pub fn build_and_sign_from_utxos(
     env: &Env,
@@ -860,12 +1249,54 @@ pub fn build_and_sign_from_utxos(
     fee_rate_sat_vb: u64,
     all: &[DiscoveredUtxo],
 ) -> Result<Vec<u8>> {
+    build_and_sign_controlled(env, account_id, unlock, chain_id, recipient, want_sats, fee_rate_sat_vb, all, &CoinControl::default())
+}
+
+/// [`build_and_sign_from_utxos`] with the caller's coin control applied.
+#[allow(clippy::too_many_arguments)]
+pub fn build_and_sign_controlled(
+    env: &Env,
+    account_id: &str,
+    unlock: &[(String, String)],
+    chain_id: &str,
+    recipient: &str,
+    want_sats: u64,
+    fee_rate_sat_vb: u64,
+    all: &[DiscoveredUtxo],
+    control: &CoinControl,
+) -> Result<Vec<u8>> {
+    let acct = crate::models::account::fetch(env, account_id)?
+        .ok_or_else(|| Error::Env("account not found".into()))?;
+    let spend = Spend::Outputs(vec![(recipient.to_owned(), want_sats)]);
+    let plan = plan_transfer(&acct, chain_id, None, &spend, fee_rate_sat_vb, all, control)?;
+    let inputs: Vec<DiscoveredUtxo> = plan.inputs.iter().map(|i| i.utxo.clone()).collect();
+    let outputs: Vec<(String, u64)> = plan.outputs.iter().map(|o| (o.address.clone(), o.amount)).collect();
+    sign_planned(env, account_id, unlock, chain_id, &inputs, &outputs)
+}
+
+/// DKLs-sign a planned transfer: spend exactly `inputs` (each under its own
+/// HD-derived key, `m/<chain>/<index>` below the account) into exactly
+/// `outputs`, whatever is left over being the fee. Every output must be an
+/// address of `chain_id`. Nothing is selected or added here — this is what
+/// signs a transaction the user was shown (see [`plan_transfer`]).
+pub fn sign_planned(
+    env: &Env,
+    account_id: &str,
+    unlock: &[(String, String)],
+    chain_id: &str,
+    selected: &[DiscoveredUtxo],
+    outputs: &[(String, u64)],
+) -> Result<Vec<u8>> {
     use base64::Engine;
     let acct = crate::models::account::fetch(env, account_id)?
         .ok_or_else(|| Error::Env("account not found".into()))?;
     if acct.kind != "bitcoin" {
         return Err(Error::Env("account is not bitcoin".into()));
     }
+    if selected.is_empty() || outputs.is_empty() {
+        return Err(Error::Env("a transfer needs at least one input and one output".into()));
+    }
+    let (default_script, _) = hd_address_kind(chain_id)?;
     let account_pub: [u8; 33] = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .decode(&acct.pubkey)
         .map_err(|e| Error::Env(format!("bad account pubkey: {e}")))?
@@ -883,19 +1314,6 @@ pub fn build_and_sign_from_utxos(
     let wallet_id = acct.wallet.clone();
     let key_path = acct.path.clone(); // mnemonic wallets derive the account node here
 
-    // 1. Select inputs from the discovered UTXOs.
-    if all.is_empty() {
-        return Err(Error::Env("no spendable UTXOs".into()));
-    }
-    let (selected, total_in) = select_utxos(all, want_sats, fee_rate_sat_vb)?;
-
-    // 2. Fee + change (dust threshold 546 sat), 2-output size estimate.
-    let fee = fee_sats(&selected, 2, fee_rate_sat_vb)?;
-    let change = want_sats
-        .checked_add(fee)
-        .and_then(|need| total_in.checked_sub(need))
-        .ok_or_else(|| Error::Env(format!("insufficient funds: {total_in} < {want_sats} + fee {fee}")))?;
-
     // 3. Per-input signer: derive each input's key + combined tweak.
     struct InputPlan {
         txid: [u8; 32],
@@ -906,13 +1324,13 @@ pub fn build_and_sign_from_utxos(
         tweak: [u8; 32],
     }
     let mut plans = Vec::with_capacity(selected.len());
-    for u in &selected {
+    for u in selected {
         let (txid, vout) = parse_txo_ref(&u.txo)?;
         let (chain, index) = u.hd_path()?;
         let (child_pub, child_tweak) =
             crate::hdderive::derive_pub_tweak(&account_pub, &account_cc, &[chain, index])
                 .map_err(|e| Error::Env(e.to_string()))?;
-        let scheme = if u.script.is_empty() { "p2wpkh".to_owned() } else { u.script.clone() };
+        let scheme = if u.script.is_empty() { default_script.to_owned() } else { u.script.clone() };
         plans.push(InputPlan {
             txid,
             vout,
@@ -959,17 +1377,10 @@ pub fn build_and_sign_from_utxos(
             witnesses: Vec::new(),
         });
     }
-    // The recipient must be an address of the chain being spent (not merely a
-    // parseable Bitcoin-family address); the change address is our own.
-    add_chain_output(&mut tx, chain_id, recipient, want_sats)?;
-    if change > 546 {
-        let change_addr = {
-            let idx = next_change_index(all);
-            let (child, _) = crate::hdderive::derive_pub_tweak(&account_pub, &account_cc, &[1, idx])
-                .map_err(|e| Error::Env(e.to_string()))?;
-            hd_address(&child, chain_id)?
-        };
-        add_chain_output(&mut tx, chain_id, &change_addr, change)?;
+    // Every output must be an address of the chain being spent (not merely a
+    // parseable Bitcoin-family address).
+    for (address, sats) in outputs {
+        add_chain_output(&mut tx, chain_id, address, *sats)?;
     }
 
     // 5. Sign every input under its own key + scheme.
@@ -1446,4 +1857,168 @@ mod tests {
         let err = build_and_sign_auto(&env, &a.id, &unlock, &rpc, "bitcoin", &a.address, 100_000, 5);
         assert!(err.is_err(), "insufficient funds must error");
     }
+    // ── Planning a transfer (coin control) ───────────────────────────────────
+
+    fn plan_account() -> (Env, account::Account, Vec<(String, String)>) {
+        let env = Env::init_memory().unwrap();
+        wallet::init(&env).unwrap();
+        account::init(&env).unwrap();
+        let kds = vec![pw("passwordone"), pw("passwordtwo"), pw("passwordthree")];
+        let w = wallet::create(&env, "BTC", "secp256k1", &kds).unwrap();
+        let a = account::create(&env, &w.id, "", "bitcoin", 0).unwrap();
+        let unlock = w.keys.iter().zip(["passwordone", "passwordtwo", "passwordthree"]).map(|(k, p)| (k.id.clone(), p.to_string())).collect();
+        (env, a, unlock)
+    }
+
+    fn coin(n: u8, sats: u64, path: &str, height: i64) -> DiscoveredUtxo {
+        DiscoveredUtxo { txo: format!("{}:0", format!("{n:02x}").repeat(32)), amount_sats: sats, height, path: path.into(), script: "p2wpkh".into() }
+    }
+
+    #[test]
+    fn a_plan_names_its_inputs_change_and_fee_and_reads_back_unchanged() {
+        let (_env, a, _) = plan_account();
+        let all = vec![coin(1, 40_000, "m/1/2", 7), coin(2, 100_000, "m/0/0", 9), coin(3, 5_000, "m/0/4", 0)];
+        let spend = Spend::Outputs(vec![(a.address.clone(), 50_000)]);
+        let plan = plan_transfer(&a, "bitcoin", None, &spend, 5, &all, &CoinControl::default()).unwrap();
+
+        // Largest first: the 100k coin alone covers it.
+        assert_eq!(plan.inputs.len(), 1);
+        assert_eq!(plan.inputs[0].utxo.txo, all[1].txo);
+        let (account_pub, account_cc) = account_keys(&a).unwrap();
+        let (first, _) = crate::hdderive::derive_pub_tweak(&account_pub, &account_cc, &[0, 0]).unwrap();
+        assert_eq!(plan.inputs[0].address, hd_address(&first, "bitcoin").unwrap(), "the address at m/0/0");
+        let fee = (11 + 62 + 68) * 5;
+        assert_eq!((plan.fee, plan.vsize, plan.fee_rate), (fee, 141, 5));
+        assert_eq!((plan.amount(), plan.change(), plan.total_in()), (50_000, 100_000 - 50_000 - fee, 100_000));
+        // The change goes to the next unused m/1 index.
+        assert_eq!(plan.outputs[1].path.as_deref(), Some("m/1/3"));
+        assert!(plan.outputs[1].address.starts_with("bc1"));
+
+        // Same arguments, same plan.
+        let again = plan_transfer(&a, "bitcoin", None, &spend, 5, &all, &CoinControl::default()).unwrap();
+        assert_eq!(again.to_json(), plan.to_json());
+
+        // The JSON reads back as the same inputs and outputs.
+        let json = plan.to_json();
+        let (chain, inputs, outputs) = parse_planned(&a, &json, None).unwrap();
+        assert_eq!(chain, "bitcoin");
+        assert_eq!(inputs.iter().map(|u| (u.txo.clone(), u.amount_sats, u.path.clone())).collect::<Vec<_>>(), vec![(all[1].txo.clone(), 100_000, "m/0/0".to_string())]);
+        assert_eq!(outputs, vec![(a.address.clone(), 50_000), (plan.outputs[1].address.clone(), plan.change())]);
+
+        // An amount edited after the fact no longer matches the stated fee.
+        let mut edited = json.clone();
+        edited["Outputs"][0]["amount"] = serde_json::json!(50_001);
+        assert!(parse_planned(&a, &edited, None).unwrap_err().to_string().contains("Transaction.Fee"));
+        let mut edited = json.clone();
+        edited["UTXOs"][0]["amount_sats"] = serde_json::json!(900_000);
+        assert!(parse_planned(&a, &edited, None).unwrap_err().to_string().contains("Transaction.Fee"));
+        // A "change" that is not the account's address there is refused.
+        let mut edited = json.clone();
+        edited["Outputs"][1]["path"] = serde_json::json!("m/1/4");
+        assert!(parse_planned(&a, &edited, None).unwrap_err().to_string().contains("not this account's address"));
+        // An address of another chain, a missing fee, a doubled input.
+        let mut edited = json.clone();
+        edited["Outputs"][0]["address"] = serde_json::json!(address_for(&any_pubkey(), "p2wpkh", "litecoin").unwrap());
+        assert!(parse_planned(&a, &edited, None).is_err());
+        let mut edited = json.clone();
+        edited.as_object_mut().unwrap().remove("Fee");
+        assert!(parse_planned(&a, &edited, None).unwrap_err().to_string().contains("Fee required"));
+        let mut edited = json.clone();
+        let dup = edited["UTXOs"][0].clone();
+        edited["UTXOs"].as_array_mut().unwrap().push(dup);
+        assert!(parse_planned(&a, &edited, None).unwrap_err().to_string().contains("spent twice"));
+    }
+
+    #[test]
+    fn coin_control_pins_excludes_and_skips_unconfirmed_coins() {
+        let (_env, a, _) = plan_account();
+        let all = vec![coin(1, 40_000, "m/1/2", 7), coin(2, 100_000, "m/0/0", 9), coin(3, 5_000, "m/0/4", 0)];
+        let spend = Spend::Outputs(vec![(a.address.clone(), 30_000)]);
+        let refs = |plan: &TransferPlan| plan.inputs.iter().map(|i| i.utxo.txo.clone()).collect::<Vec<_>>();
+
+        // Pinned: exactly those coins, in the caller's order, even though one
+        // of them would have been enough.
+        let pinned = CoinControl { inputs: vec![all[2].txo.clone(), all[0].txo.clone()], ..Default::default() };
+        let plan = plan_transfer(&a, "bitcoin", None, &spend, 5, &all, &pinned).unwrap();
+        assert_eq!(refs(&plan), vec![all[2].txo.clone(), all[0].txo.clone()]);
+        assert_eq!(plan.total_in(), 45_000);
+        assert_eq!(plan.fee, (11 + 62 + 2 * 68) * 5);
+        assert_eq!(plan.change(), 45_000 - 30_000 - plan.fee);
+
+        // Pinned coins that don't cover the amount: refused, nothing added.
+        let short = CoinControl { inputs: vec![all[2].txo.clone()], ..Default::default() };
+        assert!(plan_transfer(&a, "bitcoin", None, &spend, 5, &all, &short).unwrap_err().to_string().contains("insufficient funds"));
+
+        // Excluded: the largest coin is left alone.
+        let exclude = CoinControl { exclude: vec![all[1].txo.clone()], ..Default::default() };
+        assert_eq!(refs(&plan_transfer(&a, "bitcoin", None, &spend, 5, &all, &exclude).unwrap()), vec![all[0].txo.clone()]);
+
+        // Confirmed only: the height-0 coin is never picked.
+        let confirmed = CoinControl { exclude: vec![all[0].txo.clone(), all[1].txo.clone()], confirmed_only: true, ..Default::default() };
+        assert!(plan_transfer(&a, "bitcoin", None, &spend, 5, &all, &confirmed).unwrap_err().to_string().contains("left to choose from"));
+
+        // A coin that isn't the account's, one named twice, one both chosen
+        // and excluded.
+        let foreign = CoinControl { inputs: vec![format!("{}:5", "ab".repeat(32))], ..Default::default() };
+        assert!(plan_transfer(&a, "bitcoin", None, &spend, 5, &all, &foreign).unwrap_err().to_string().contains("not a spendable output"));
+        let twice = CoinControl { inputs: vec![all[0].txo.clone(), all[0].txo.clone()], ..Default::default() };
+        assert!(plan_transfer(&a, "bitcoin", None, &spend, 5, &all, &twice).unwrap_err().to_string().contains("twice"));
+        let both = CoinControl { inputs: vec![all[0].txo.clone()], exclude: vec![all[0].txo.clone()], ..Default::default() };
+        assert!(plan_transfer(&a, "bitcoin", None, &spend, 5, &all, &both).unwrap_err().to_string().contains("both chosen and excluded"));
+    }
+
+    #[test]
+    fn a_max_plan_and_a_dust_change() {
+        let (_env, a, _) = plan_account();
+        let all = vec![coin(1, 40_000, "m/1/2", 7), coin(2, 100_000, "m/0/0", 9)];
+
+        // Max: every coin, one output, no change.
+        let plan = plan_transfer(&a, "bitcoin", None, &Spend::Max(a.address.clone()), 5, &all, &CoinControl::default()).unwrap();
+        let fee = (11 + 31 + 2 * 68) * 5;
+        assert_eq!((plan.inputs.len(), plan.outputs.len(), plan.fee), (2, 1, fee));
+        assert_eq!((plan.amount(), plan.change()), (140_000 - fee, 0));
+        // Max of chosen coins only.
+        let one = CoinControl { inputs: vec![all[0].txo.clone()], ..Default::default() };
+        let plan = plan_transfer(&a, "bitcoin", None, &Spend::Max(a.address.clone()), 5, &all, &one).unwrap();
+        assert_eq!(plan.amount(), 40_000 - (11 + 31 + 68) * 5);
+        // Coins worth less than their own fee.
+        let poor = vec![coin(4, 600, "m/0/1", 3)];
+        assert!(plan_transfer(&a, "bitcoin", None, &Spend::Max(a.address.clone()), 5, &poor, &CoinControl::default()).unwrap_err().to_string().contains("does not cover"));
+
+        // A change of dust is left to the fee instead of being an output.
+        let with_change = (11 + 62 + 68) * 5;
+        let want = 40_000 - with_change - 500;
+        let plan = plan_transfer(&a, "bitcoin", None, &Spend::Outputs(vec![(a.address.clone(), want)]), 5, &all, &one).unwrap();
+        assert_eq!(plan.outputs.len(), 1);
+        assert_eq!(plan.fee, with_change + 500);
+        parse_planned(&a, &plan.to_json(), None).unwrap();
+    }
+
+    // Each chain's plan signs: every input under its own derived key, BCH with
+    // its fork id, the legacy chains with a scriptSig.
+    #[test]
+    fn a_plan_signs_on_every_utxo_chain() {
+        let (env, a, unlock) = plan_account();
+        let (account_pub, _) = account_keys(&a).unwrap();
+        for (chain, script) in [("bitcoin", "p2wpkh"), ("litecoin", "p2wpkh"), ("dogecoin", "p2pkh"), ("bitcoin-cash", "p2pkh")] {
+            let mut all = vec![coin(1, 40_000_000, "m/1/2", 7), coin(2, 100_000_000, "m/0/3", 9)];
+            all.iter_mut().for_each(|u| u.script = script.into());
+            let to = hd_address(&account_pub, chain).unwrap();
+            let control = CoinControl { inputs: vec![all[0].txo.clone(), all[1].txo.clone()], ..Default::default() };
+            let plan = plan_transfer(&a, chain, None, &Spend::Outputs(vec![(to, 90_000_000)]), 3, &all, &control).unwrap();
+            assert_eq!(plan.outputs.len(), 2, "{chain}");
+            let (chain_id, inputs, outputs) = parse_planned(&a, &plan.to_json(), None).unwrap();
+            let raw = sign_planned(&env, &a.id, &unlock, &chain_id, &inputs, &outputs).unwrap_or_else(|e| panic!("{chain}: {e}"));
+            let parsed = BtcTx::from_bytes(&raw).expect("valid tx");
+            assert_eq!(parsed.inputs.len(), 2, "{chain}");
+            assert_eq!(parsed.outputs.len(), 2, "{chain}");
+            assert_eq!(parsed.inputs[0].txid, [1u8; 32], "{chain}");
+            if script == "p2wpkh" {
+                assert!(parsed.inputs.iter().all(|i| !i.witnesses.is_empty()), "{chain}");
+            } else {
+                assert!(parsed.inputs.iter().all(|i| !i.script.is_empty()), "{chain}");
+            }
+        }
+    }
+
 }

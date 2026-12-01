@@ -127,7 +127,12 @@ pub async fn prepare(env: &Env, slot: &Slot, key: SlotKey, req: &Request<'_>) ->
 /// The network's fee rate in satoshi per virtual byte. Bitcoin Cash nodes only
 /// have the older `estimatefee`, which takes no target.
 pub async fn fee_rate(url: &str) -> Result<u64, ApiError> {
-    let per_kb = match crate::rpc::call_async(url, "estimatesmartfee", json!([6])).await {
+    fee_rate_for(url, 6).await
+}
+
+/// [`fee_rate`] for a confirmation within `target` blocks.
+pub async fn fee_rate_for(url: &str, target: u32) -> Result<u64, ApiError> {
+    let per_kb = match crate::rpc::call_async(url, "estimatesmartfee", json!([target])).await {
         Ok(reply) => reply.get("feerate").cloned().unwrap_or(Value::Null),
         Err(_) => crate::rpc::call_async(url, "estimatefee", json!([])).await.map_err(ApiError::internal)?,
     };

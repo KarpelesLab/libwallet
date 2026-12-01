@@ -269,8 +269,9 @@ class AccountApi {
   /// ordered largest amount first. Powers an "advanced coin
   /// selection" picker: show the user every output (with its source
   /// address, amount, script type, and HD path) and let them choose
-  /// which to spend by passing the selected `txo` strings back via
-  /// `TransactionApi.signAndSend` in a transaction's `utxos` field.
+  /// which to spend by passing the selected `txo` strings to
+  /// [prepareTransaction] as `inputs` (or to
+  /// `TransactionApi.signAndSend` in a transaction's `utxos` field).
   ///
   /// Errors when the resolved network isn't a Bitcoin-family chain.
   /// [network] is the network XUID; defaults to the current network.
@@ -283,6 +284,203 @@ class AccountApi {
     final data = await _conn.request(
         'Account/$id:listUTXOs', 'POST', params.isNotEmpty ? params : null);
     return BitcoinUTXOList.fromJson(data as Map<String, dynamic>);
+  }
+
+  /// Plans a Bitcoin-family transfer (BTC, BCH, LTC, DOGE) without
+  /// signing it, so the user can be shown exactly what will be signed:
+  /// the inputs spent, the outputs (change included) and the fee.
+  ///
+  /// Pay [to] an [amount] in satoshi, or everything with [max], or
+  /// several [outputs]. [feeRate] is in sat/vB; without it the node's
+  /// estimate for [priority] (`low` / `medium` / `high`) is used.
+  ///
+  /// Coin control: [inputs] spends exactly those `"<txid>:<vout>"`
+  /// outputs (from [listUTXOs]) and no other; [exclude] never spends
+  /// those; [confirmedOnly] leaves unconfirmed outputs alone.
+  ///
+  /// Pass the result to [signAndSendPrepared] once the user confirms:
+  /// that signs this very transaction, selecting nothing again.
+  Future<PreparedBitcoinTransaction> prepareTransaction(
+    String id, {
+    String? to,
+    BigInt? amount,
+    bool max = false,
+    List<BitcoinOutput>? outputs,
+    int? feeRate,
+    String? priority,
+    List<String>? inputs,
+    List<String>? exclude,
+    bool confirmedOnly = false,
+    String? network,
+  }) async {
+    final tx = <String, dynamic>{};
+    if (outputs != null && outputs.isNotEmpty) {
+      tx['Outputs'] = [
+        for (final o in outputs)
+          {'address': o.address, 'amount': o.amount.toString()}
+      ];
+    } else {
+      if (to != null) tx['To'] = to;
+      if (max) {
+        tx['Amount'] = 'max';
+      } else if (amount != null) {
+        tx['Amount'] = amount.toString();
+      }
+    }
+    if (feeRate != null) tx['FeeRate'] = feeRate;
+    if (priority != null) tx['Priority'] = priority;
+    if (inputs != null && inputs.isNotEmpty) tx['Inputs'] = inputs;
+    if (exclude != null && exclude.isNotEmpty) tx['Exclude'] = exclude;
+    if (confirmedOnly) tx['ConfirmedOnly'] = true;
+    final params = <String, dynamic>{'Transaction': tx};
+    if (network != null) params['Network'] = network;
+    final data =
+        await _conn.request('Account/$id:prepareTransaction', 'POST', params);
+    return PreparedBitcoinTransaction.fromJson(data as Map<String, dynamic>);
+  }
+
+  /// Signs and broadcasts a transaction made by [prepareTransaction],
+  /// exactly as prepared. Returns the transaction id.
+  ///
+  /// The prepared transaction states its fee; if its inputs or outputs
+  /// were changed since, the request is refused and nothing is signed.
+  Future<String> signAndSendPrepared(
+    String id, {
+    required PreparedBitcoinTransaction prepared,
+    required List<Map<String, dynamic>> keys,
+    String? network,
+  }) async {
+    final params = <String, dynamic>{
+      'Transaction': prepared.transaction,
+      'Keys': keys,
+    };
+    if (network != null) params['Network'] = network;
+    final data = await _conn.request(
+        'Account/$id:signAndSendTransaction', 'POST', params);
+    return (data as Map)['txid'] as String;
+  }
+}
+
+/// One output to pay in [AccountApi.prepareTransaction].
+class BitcoinOutput {
+  /// Destination address, of the chain being spent.
+  final String address;
+
+  /// Amount in satoshi.
+  final BigInt amount;
+
+  const BitcoinOutput({required this.address, required this.amount});
+}
+
+/// An output of a [PreparedBitcoinTransaction].
+class PreparedBitcoinOutput {
+  /// Address paid.
+  final String address;
+
+  /// Amount in satoshi.
+  final BigInt amount;
+
+  /// True for the change coming back to the account.
+  final bool isChange;
+
+  /// For change, its path under the account (e.g. `"m/1/3"`).
+  final String? path;
+
+  const PreparedBitcoinOutput({
+    required this.address,
+    required this.amount,
+    required this.isChange,
+    this.path,
+  });
+}
+
+/// An unsigned Bitcoin-family transaction, complete and ready to show:
+/// the result of [AccountApi.prepareTransaction].
+class PreparedBitcoinTransaction {
+  /// The transaction as the signing requests take it. Pass it back
+  /// unchanged ([AccountApi.signAndSendPrepared]).
+  final Map<String, dynamic> transaction;
+
+  /// Chain id (`"bitcoin"`, `"litecoin"`, `"dogecoin"`, `"bitcoin-cash"`).
+  final String chain;
+
+  /// The outputs being spent.
+  final List<BitcoinUTXO> inputs;
+
+  /// The outputs being created, change included.
+  final List<PreparedBitcoinOutput> outputs;
+
+  /// Satoshi going to someone else (every output that is not change).
+  final BigInt amount;
+
+  /// The fee in satoshi: the inputs less the outputs.
+  final BigInt fee;
+
+  /// Satoshi coming back to the account.
+  final BigInt change;
+
+  /// Total of the inputs, in satoshi.
+  final BigInt total;
+
+  /// Total of every spendable output the account holds, in satoshi.
+  final BigInt available;
+
+  /// The fee rate the plan was made at, in sat/vB.
+  final int feeRate;
+
+  /// Estimated virtual size of the signed transaction.
+  final int vsize;
+
+  const PreparedBitcoinTransaction({
+    required this.transaction,
+    required this.chain,
+    required this.inputs,
+    required this.outputs,
+    required this.amount,
+    required this.fee,
+    required this.change,
+    required this.total,
+    required this.available,
+    required this.feeRate,
+    required this.vsize,
+  });
+
+  static BigInt _sats(dynamic v) =>
+      v == null ? BigInt.zero : BigInt.parse(v.toString());
+
+  factory PreparedBitcoinTransaction.fromJson(Map<String, dynamic> json) {
+    final tx = (json['Transaction'] as Map).cast<String, dynamic>();
+    return PreparedBitcoinTransaction(
+      transaction: tx,
+      chain: (json['Chain'] as String?) ?? '',
+      inputs: [
+        for (final u in (tx['UTXOs'] as List? ?? const []))
+          BitcoinUTXO(
+            txo: (u['txo'] as String?) ?? '',
+            path: (u['path'] as String?) ?? '',
+            amount: _sats(u['amount_sats']).toString(),
+            script: (u['script'] as String?) ?? '',
+            address: (u['address'] as String?) ?? '',
+            height: (u['height'] as num?)?.toInt() ?? 0,
+          )
+      ],
+      outputs: [
+        for (final o in (tx['Outputs'] as List? ?? const []))
+          PreparedBitcoinOutput(
+            address: (o['address'] as String?) ?? '',
+            amount: _sats(o['amount']),
+            isChange: o['path'] != null,
+            path: o['path'] as String?,
+          )
+      ],
+      amount: _sats(json['Amount']),
+      fee: _sats(json['Fee']),
+      change: _sats(json['Change']),
+      total: _sats(json['Total']),
+      available: _sats(json['Available']),
+      feeRate: (json['FeeRate'] as num?)?.toInt() ?? 0,
+      vsize: (json['VSize'] as num?)?.toInt() ?? 0,
+    );
   }
 }
 

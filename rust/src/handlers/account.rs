@@ -394,6 +394,17 @@ fn sign_tx_bitcoin(env: &Env, account: &crate::models::account::Account, params:
     let tx = params.get("Transaction").ok_or_else(|| ApiError::new(400, "Transaction required"))?;
     let unlock = unlock_keys(params);
 
+    // A planned transfer (`Account:prepareTransaction`, or a host's own coin
+    // control): inputs named as `txo` with their HD `path`, each signed under
+    // its own derived key, and the `Fee` the user was shown checked first.
+    if is_planned_bitcoin(tx) {
+        let bad = |e: crate::Error| ApiError::new(400, e.to_string());
+        let (chain_id, inputs, outputs) = crate::bitcoin::parse_planned(account, tx, None).map_err(bad)?;
+        let raw = crate::bitcoin::sign_planned(env, &account.id, &unlock, &chain_id, &inputs, &outputs).map_err(bad)?;
+        let hex: String = raw.iter().map(|b| format!("{b:02x}")).collect();
+        return Ok(serde_json::json!({ "raw": format!("0x{hex}") }));
+    }
+
     // Offline signing needs explicit inputs — auto UTXO discovery is an RPC
     // concern that lives in signAndSend's bitcoin_send.
     let mut utxos = Vec::new();
@@ -428,6 +439,219 @@ fn sign_tx_bitcoin(env: &Env, account: &crate::models::account::Account, params:
     };
     let hex: String = raw.iter().map(|b| format!("{b:02x}")).collect();
     Ok(serde_json::json!({ "raw": format!("0x{hex}") }))
+}
+
+/// Whether a Bitcoin `Transaction` is a planned transfer: its `UTXOs` are
+/// named by `txo` (`"<txid>:<vout>"`, as `Account:utxos` lists them) rather
+/// than the older `txid` + `vout` + raw `script` of an account-key spend.
+fn is_planned_bitcoin(tx: &Value) -> bool {
+    tx.get("UTXOs").and_then(Value::as_array).is_some_and(|a| !a.is_empty() && a.iter().all(|u| u.get("txo").is_some()))
+}
+
+/// The coin control of a Bitcoin `Transaction`: `Inputs` (spend exactly these
+/// `"<txid>:<vout>"`), `Exclude` (never these) and `ConfirmedOnly`.
+pub(crate) fn coin_control(tx: &Value) -> Result<crate::bitcoin::CoinControl, ApiError> {
+    let refs = |key: &str| -> Result<Vec<String>, ApiError> {
+        match tx.get(key) {
+            None | Some(Value::Null) => Ok(Vec::new()),
+            Some(Value::Array(a)) => a
+                .iter()
+                .map(|v| {
+                    v.as_str()
+                        .or_else(|| v.get("txo").and_then(Value::as_str))
+                        .map(|s| s.trim().to_owned())
+                        .ok_or_else(|| ApiError::new(400, format!("Transaction.{key}: each entry is a \"<txid>:<vout>\" string")))
+                })
+                .collect(),
+            Some(_) => Err(ApiError::new(400, format!("Transaction.{key} must be a list"))),
+        }
+    };
+    Ok(crate::bitcoin::CoinControl {
+        inputs: refs("Inputs")?,
+        exclude: refs("Exclude")?,
+        confirmed_only: tx.get("ConfirmedOnly").and_then(Value::as_bool).unwrap_or(false),
+    })
+}
+
+/// The address kind of a hardware wallet's account (`p2wpkh`, `p2sh:p2wpkh`,
+/// `p2pkh`, …), which decides its change address; `None` for a software
+/// account, whose kind is the chain's usual one.
+fn own_script(env: &Env, account: &crate::models::account::Account) -> Option<String> {
+    super::signer::hardware_protocol(env, account)?;
+    crate::airgap::import::account_key_info(env, &account.id).ok().flatten().map(|i| i.script).filter(|s| !s.is_empty())
+}
+
+/// A satoshi amount: a JSON number or a decimal string.
+fn sats(v: &Value) -> Option<u64> {
+    match v {
+        Value::String(s) if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) => s.parse().ok(),
+        v => v.as_u64(),
+    }
+}
+
+/// `Account:prepareTransaction` — plan a Bitcoin-family transfer (BTC, BCH,
+/// LTC, DOGE) without signing it, so the user can be shown exactly what will
+/// be signed: the inputs spent, the outputs (change included), and the fee.
+///
+/// `{Id, Network?, Transaction}` where `Transaction` is
+/// `{To, Amount | "max"}` or `{Outputs: [{address, amount}]}`, plus
+/// `FeeRate?` (sat/vB; else the node's estimate for `Priority`
+/// low/medium/high), `ChainId?` (else the network's) and the coin control:
+/// `Inputs?` (spend exactly these `"<txid>:<vout>"`), `Exclude?`,
+/// `ConfirmedOnly?`. `UTXOs` (as `Account:utxos` lists them) replaces the
+/// node lookup, so with a `FeeRate` the plan is made offline.
+///
+/// Returns `{Transaction, Chain, Amount, Fee, FeeRate, Change, Total, VSize,
+/// Available}` (satoshi). `Transaction` is complete — `{ChainId, UTXOs,
+/// Outputs, Fee, …}` — and is what `Account:signTransaction` /
+/// `Account:signAndSendTransaction` take to sign that very transaction:
+/// nothing is selected again, and a `Fee` that no longer matches the inputs
+/// and outputs is refused. One async implementation for native and wasm.
+pub async fn prepare_transaction_impl(env: &Env, params: &Value) -> ApiResult {
+    let account_id = params
+        .get("Id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| ApiError::new(400, "Id (account) required"))?;
+    let account = crate::models::account::fetch(env, account_id)
+        .map_err(ApiError::internal)?
+        .ok_or_else(|| ApiError::new(404, "account not found"))?;
+    if account.kind != "bitcoin" {
+        return Err(ApiError::new(400, format!("prepareTransaction is for Bitcoin-family accounts, not {}", account.kind)));
+    }
+    let tx = params.get("Transaction").ok_or_else(|| ApiError::new(400, "Transaction required"))?;
+    let bad = |e: crate::Error| ApiError::new(400, e.to_string());
+
+    // The chain: named by the transaction, else the network's (the `Network`
+    // param, the current network when it is a Bitcoin-family one, or Bitcoin).
+    let chain_id = match tx.get("ChainId").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+        Some(id) => id.to_owned(),
+        None => super::network_for_kind(env, params, "bitcoin")?.chain_id,
+    };
+    let script = own_script(env, &account);
+    let (default_script, _) = crate::bitcoin::hd_address_kind(&chain_id).map_err(bad)?;
+    let script_kind = script.as_deref().unwrap_or(default_script);
+
+    // What to pay.
+    let spend = match tx.get("Outputs").and_then(Value::as_array).filter(|a| !a.is_empty()) {
+        Some(outs) => crate::bitcoin::Spend::Outputs(
+            outs.iter()
+                .map(|o| {
+                    let address = o.get("address").and_then(Value::as_str).filter(|s| !s.is_empty());
+                    let amount = o.get("amount").and_then(sats).filter(|a| *a > 0);
+                    match (address, amount) {
+                        (Some(address), Some(amount)) => Ok((address.to_owned(), amount)),
+                        _ => Err(ApiError::new(400, "each output needs an address and an amount (satoshi)")),
+                    }
+                })
+                .collect::<Result<_, _>>()?,
+        ),
+        None => {
+            let to = tx
+                .get("To")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| ApiError::new(400, "Transaction.To (or Outputs) required"))?;
+            match tx.get("Amount") {
+                Some(Value::String(s)) if s.eq_ignore_ascii_case("max") => crate::bitcoin::Spend::Max(to.to_owned()),
+                Some(v) => {
+                    let amount = sats(v).filter(|a| *a > 0).ok_or_else(|| ApiError::new(400, "Transaction.Amount is satoshi (a positive integer) or \"max\""))?;
+                    crate::bitcoin::Spend::Outputs(vec![(to.to_owned(), amount)])
+                }
+                None => return Err(ApiError::new(400, "Transaction.Amount (satoshi, or \"max\") required")),
+            }
+        }
+    };
+    let control = coin_control(tx)?;
+
+    // The account's coins: supplied, or asked of the node.
+    let all: Vec<crate::bitcoin::DiscoveredUtxo> = match tx.get("UTXOs").and_then(Value::as_array).filter(|a| !a.is_empty()) {
+        Some(list) => list.iter().map(|u| crate::bitcoin::utxo_from_json(u, script_kind)).collect::<Result<_, _>>().map_err(bad)?,
+        None => {
+            let url = resolve_rpc(env, params, "bitcoin")?;
+            let xpub = account.xpub().map_err(ApiError::internal)?;
+            let assets = crate::rpc::call_async(&url, "modchain_assets", serde_json::json!([xpub]))
+                .await
+                .map_err(ApiError::internal)?;
+            crate::bitcoin::parse_native_utxos(&assets).map_err(ApiError::internal)?
+        }
+    };
+    let fee_rate = match tx.get("FeeRate").and_then(Value::as_u64).filter(|r| *r > 0) {
+        Some(r) => r,
+        None => {
+            let url = resolve_rpc(env, params, "bitcoin")?;
+            let target = match tx.get("Priority").and_then(Value::as_str) {
+                Some("low") => 144,
+                Some("high") => 2,
+                _ => 6,
+            };
+            crate::recovery::sweep::fee_rate_for(&url, target).await?
+        }
+    };
+
+    let plan = crate::bitcoin::plan_transfer(&account, &chain_id, script.as_deref(), &spend, fee_rate, &all, &control).map_err(bad)?;
+    let available = all.iter().fold(0u64, |sum, u| sum.saturating_add(u.amount_sats));
+    Ok(serde_json::json!({
+        "Transaction": plan.to_json(),
+        "Chain": chain_id,
+        "Amount": plan.amount(),
+        "Fee": plan.fee,
+        "FeeRate": fee_rate,
+        "Change": plan.change(),
+        "Total": plan.total_in(),
+        "VSize": plan.vsize,
+        "Available": available,
+    }))
+}
+
+/// `Account:prepareTransaction` (native: the async implementation, driven here).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn prepare_transaction(env: &Env, params: &Value) -> ApiResult {
+    crate::rt::block_on(prepare_transaction_impl(env, params))
+}
+
+/// The reply of `Account:utxos`: the account's spendable outputs, largest
+/// first, each with the address it is locked to.
+fn utxos_reply(env: &Env, account: &crate::models::account::Account, chain_id: &str, all: &[crate::bitcoin::DiscoveredUtxo]) -> ApiResult {
+    let script = own_script(env, account);
+    let mut list = crate::bitcoin::describe_utxos(account, chain_id, script.as_deref(), all).map_err(|e| ApiError::new(400, e.to_string()))?;
+    list.sort_by(|a, b| b.utxo.amount_sats.cmp(&a.utxo.amount_sats));
+    // The amounts are the node's claims: add them without overflowing.
+    let total: u64 = list.iter().fold(0u64, |sum, i| sum.saturating_add(i.utxo.amount_sats));
+    let utxos: Vec<Value> = list
+        .iter()
+        .map(|i| {
+            serde_json::json!({
+                "txo": i.utxo.txo, "path": i.utxo.path, "script": i.utxo.script, "address": i.address,
+                "amount": i.utxo.amount_sats.to_string(), "amount_sats": i.utxo.amount_sats, "height": i.utxo.height,
+            })
+        })
+        .collect();
+    Ok(serde_json::json!({ "chainId": chain_id, "utxos": utxos, "count": list.len(), "total_sats": total }))
+}
+
+/// `Account:utxos` in the browser: the same listing, the node asked over
+/// Fetch. The network is the `Network` param, else the current one when it is
+/// a Bitcoin-family network, else Bitcoin.
+#[cfg(target_arch = "wasm32")]
+pub async fn utxos_impl(env: &Env, params: &Value) -> ApiResult {
+    let account_id = params
+        .get("Id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| ApiError::new(400, "Id (account) required"))?;
+    let account = crate::models::account::fetch(env, account_id)
+        .map_err(ApiError::internal)?
+        .ok_or_else(|| ApiError::new(404, "account not found"))?;
+    if account.kind != "bitcoin" {
+        return Err(ApiError::new(400, "utxos is bitcoin-only"));
+    }
+    let net = super::network_for_kind(env, params, "bitcoin")?;
+    let url = resolve_rpc(env, params, "bitcoin")?;
+    let xpub = account.xpub().map_err(ApiError::internal)?;
+    let assets = crate::rpc::call_async(&url, "modchain_assets", serde_json::json!([xpub]))
+        .await
+        .map_err(ApiError::internal)?;
+    let all = crate::bitcoin::parse_native_utxos(&assets).map_err(ApiError::internal)?;
+    utxos_reply(env, &account, &net.chain_id, &all)
 }
 
 /// `Account:signAndSendTransaction` — sign the EVM transaction, then broadcast
@@ -666,8 +890,9 @@ async fn bitcoin_send_async(env: &Env, account: &crate::models::account::Account
                 .await
                 .map_err(ApiError::internal)?;
             let all = crate::bitcoin::parse_native_utxos(&assets).map_err(ApiError::internal)?;
-            let raw = crate::bitcoin::build_and_sign_from_utxos(
-                env, &account.id, &unlock, &chain_id, to, amount, fee_rate, &all,
+            let control = coin_control(tx)?;
+            let raw = crate::bitcoin::build_and_sign_controlled(
+                env, &account.id, &unlock, &chain_id, to, amount, fee_rate, &all, &control,
             )
             .map_err(ApiError::internal)?;
             let hex: String = raw.iter().map(|b| format!("{b:02x}")).collect();
@@ -1179,9 +1404,7 @@ pub fn utxos(env: &Env, params: &Value) -> ApiResult {
     let rpc = rpc_for_network(params, &net)?;
     let xpub = account.xpub().map_err(ApiError::internal)?;
     let utxos = crate::bitcoin::list_utxos(&rpc, &xpub).map_err(ApiError::internal)?;
-    // The amounts are the node's claims: add them without overflowing.
-    let total: u64 = utxos.iter().fold(0u64, |sum, u| sum.saturating_add(u.amount_sats));
-    Ok(serde_json::json!({ "utxos": utxos, "count": utxos.len(), "total_sats": total }))
+    utxos_reply(env, &account, &net.chain_id, &utxos)
 }
 
 /// `Account:nextAddress` — the next unused HD receive/change address for a
@@ -1803,4 +2026,99 @@ mod balance_tests {
         assert_eq!(out["txid"], serde_json::json!("btctxid"));
         assert!(out["raw"].as_str().unwrap().starts_with("0x"), "{out}");
     }
+    // Prepare shows the transaction; signAndSend signs that very object; an
+    // edit made in between is refused.
+    #[test]
+    fn bitcoin_prepare_then_sign_and_send_the_same_transaction() {
+        let env = Env::init_memory().unwrap();
+        crate::models::wallet::init(&env).unwrap();
+        crate::models::account::init(&env).unwrap();
+        let kds = vec![pw("passwordone"), pw("passwordtwo"), pw("passwordthree")];
+        let w = crate::models::wallet::create(&env, "BTC", "secp256k1", &kds).unwrap();
+        let a = crate::models::account::create(&env, &w.id, "", "bitcoin", 0).unwrap();
+        let url = mock_rpc_dispatch(&[
+            (
+                "modchain_assets",
+                r#"{"assets":[{"asset":"NATIVE","txo":[
+                    {"txo":"1111111111111111111111111111111111111111111111111111111111111111:0","amt":"0.00080000","path":"m/0/0","script":"p2wpkh","height":5},
+                    {"txo":"2222222222222222222222222222222222222222222222222222222222222222:1","amt":"0.00050000","path":"m/1/2","script":"p2wpkh","height":6}
+                ]}]}"#,
+            ),
+            ("estimatesmartfee", r#"{"feerate":0.00004}"#),
+            ("sendrawtransaction", r#""btctxid""#),
+        ]);
+        let keys: Vec<_> = w
+            .keys
+            .iter()
+            .zip(["passwordone", "passwordtwo", "passwordthree"])
+            .map(|(k, p)| serde_json::json!({ "Type": "Password", "Id": k.id, "Key": p }))
+            .collect();
+        let small = "2222222222222222222222222222222222222222222222222222222222222222:1";
+
+        // Nothing but the request: the node gives the coins and the fee rate.
+        let auto = prepare_transaction(
+            &env,
+            &serde_json::json!({ "Id": a.id, "RPC": url, "Transaction": { "ChainId": "bitcoin", "To": a.address, "Amount": 30000u64 } }),
+        )
+        .unwrap();
+        assert_eq!(auto["FeeRate"], 4, "{auto}");
+        assert_eq!(auto["Available"], 130_000u64);
+        assert_eq!(auto["Transaction"]["UTXOs"].as_array().unwrap().len(), 1);
+        assert_eq!(auto["Transaction"]["UTXOs"][0]["amount_sats"], 80_000u64);
+
+        // Coin control: spend the small coin instead.
+        let p = prepare_transaction(
+            &env,
+            &serde_json::json!({
+                "Id": a.id, "RPC": url,
+                "Transaction": { "ChainId": "bitcoin", "To": a.address, "Amount": "30000", "FeeRate": 2, "Inputs": [small] }
+            }),
+        )
+        .unwrap();
+        let fee = (11 + 62 + 68) * 2;
+        assert_eq!((p["Amount"].as_u64(), p["Fee"].as_u64(), p["Change"].as_u64(), p["Total"].as_u64()), (Some(30_000), Some(fee), Some(50_000 - 30_000 - fee), Some(50_000)));
+        let tx = &p["Transaction"];
+        assert_eq!(tx["UTXOs"][0]["txo"], small);
+        assert_eq!(tx["UTXOs"][0]["path"], "m/1/2");
+        assert!(tx["UTXOs"][0]["address"].as_str().unwrap().starts_with("bc1"));
+        assert_eq!(tx["Outputs"][1]["path"], "m/1/3");
+        assert_eq!(tx["Outputs"][1]["change"], true);
+
+        // Edited after the user saw it: refused, before anything is signed.
+        let mut edited = tx.clone();
+        edited["Outputs"][0]["amount"] = serde_json::json!(30_001);
+        let err = sign_and_send_transaction(&env, &serde_json::json!({ "Id": a.id, "RPC": url, "Keys": keys, "Transaction": edited })).unwrap_err();
+        assert_eq!(err.code, 400);
+        assert!(err.message.contains("Transaction.Fee"), "{}", err.message);
+
+        // As prepared: signed and broadcast, with exactly that input.
+        let out = sign_and_send_transaction(&env, &serde_json::json!({ "Id": a.id, "RPC": url, "Keys": keys, "Transaction": tx })).unwrap();
+        assert_eq!(out["txid"], serde_json::json!("btctxid"));
+        let raw = decode_hex(out["raw"].as_str().unwrap()).unwrap();
+        let parsed = outscript::btctx::BtcTx::from_bytes(&raw).expect("valid tx");
+        assert_eq!(parsed.inputs.len(), 1);
+        assert_eq!(parsed.inputs[0].txid, [0x22u8; 32]);
+        assert_eq!(parsed.inputs[0].vout, 1);
+        assert_eq!(parsed.outputs.len(), 2);
+
+        // The same object signs offline too (no broadcast).
+        let signed = sign_transaction(&env, &serde_json::json!({ "Id": a.id, "Keys": keys, "Transaction": tx })).unwrap();
+        assert!(signed["raw"].as_str().unwrap().starts_with("0x"));
+
+        // The one-shot send takes the same coin control.
+        let out = sign_and_send_transaction(
+            &env,
+            &serde_json::json!({ "Id": a.id, "RPC": url, "Keys": keys, "Transaction": { "To": a.address, "Amount": 30000u64, "FeeRate": 2, "Inputs": [small] } }),
+        )
+        .unwrap();
+        let raw = decode_hex(out["raw"].as_str().unwrap()).unwrap();
+        let parsed = outscript::btctx::BtcTx::from_bytes(&raw).expect("valid tx");
+        assert_eq!(parsed.inputs.iter().map(|i| i.txid).collect::<Vec<_>>(), vec![[0x22u8; 32]]);
+
+        // Not a Bitcoin-family account.
+        let w2 = crate::models::wallet::create(&env, "SOL", "ed25519", &kds).unwrap();
+        let sol = crate::models::account::create(&env, &w2.id, "", "solana", 0).unwrap();
+        assert_eq!(prepare_transaction(&env, &serde_json::json!({ "Id": sol.id, "Transaction": { "To": "x", "Amount": 1 } })).unwrap_err().code, 400);
+    }
+
 }

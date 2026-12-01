@@ -1,0 +1,118 @@
+# Bitcoin-family sends: preview and coin control
+
+For BTC, BCH, LTC and DOGE accounts, a send can be planned first, shown to
+the user, and then signed exactly as shown. The same requests work in the
+native library and in the WASM build.
+
+| Request | What it does |
+|---|---|
+| `Account:utxos` (alias `Account:listUTXOs`) | Lists the account's spendable outputs. |
+| `Account:prepareTransaction` | Plans a transfer. Signs nothing. |
+| `Account:signAndSendTransaction` | Signs a prepared transaction and broadcasts it. |
+| `Account:signTransaction` | Signs a prepared transaction without broadcasting. |
+
+## 1. List the coins (optional)
+
+`Account:utxos {Id, Network?}` returns:
+
+```json
+{ "chainId": "litecoin", "count": 2, "total_sats": 130000,
+  "utxos": [
+    { "txo": "<txid>:0", "address": "ltc1q…", "path": "m/0/3",
+      "script": "p2wpkh", "amount": "80000", "amount_sats": 80000, "height": 2901234 }
+  ] }
+```
+
+Largest first. `height` is 0 while the output is unconfirmed. `Network` is a
+network id or `bitcoin.<chainId>`; without it the current network is used
+when it is a Bitcoin-family one (the browser falls back to Bitcoin).
+
+## 2. Prepare
+
+`Account:prepareTransaction {Id, Network?, Transaction}`. `Transaction` takes:
+
+| Field | Meaning |
+|---|---|
+| `To`, `Amount` | Recipient and amount in satoshi (number or decimal string). `"Amount": "max"` sends everything, less the fee. |
+| `Outputs` | Instead of `To`/`Amount`: `[{address, amount}, …]` to pay several recipients. |
+| `FeeRate` | sat/vB. Without it, the node's estimate for `Priority`. |
+| `Priority` | `low` (144 blocks), `medium` (6, the default) or `high` (2). |
+| `ChainId` | `bitcoin`, `litecoin`, `dogecoin`, `bitcoin-cash`. Defaults to the network's. |
+| `Inputs` | Coin control: spend exactly these `"<txid>:<vout>"` outputs, all of them and no other. |
+| `Exclude` | Coin control: never spend these. |
+| `ConfirmedOnly` | Coin control: leave unconfirmed outputs alone. |
+| `UTXOs` | The account's outputs, as `Account:utxos` lists them, in place of asking the node. With a `FeeRate` the plan is then made offline. |
+
+Without `Inputs`, outputs are selected largest first until the amount and the
+fee are covered. What is left comes back to the account's next unused change
+address (`m/1/<n>`). A change of 546 satoshi or less is not made an output:
+it is left to the fee.
+
+The reply (amounts in satoshi):
+
+```json
+{ "Chain": "bitcoin", "Amount": 30000, "Fee": 282, "Change": 19718,
+  "Total": 50000, "Available": 130000, "FeeRate": 2, "VSize": 141,
+  "Transaction": {
+    "ChainId": "bitcoin",
+    "UTXOs":   [ { "txo": "<txid>:1", "address": "bc1q…", "path": "m/1/2",
+                   "script": "p2wpkh", "amount_sats": 50000, "height": 6 } ],
+    "Outputs": [ { "address": "bc1q…recipient", "amount": 30000 },
+                 { "address": "bc1q…change", "amount": 19718, "path": "m/1/3", "change": true } ],
+    "Fee": 282, "FeeRate": 2, "VSize": 141 } }
+```
+
+`Transaction` is the whole unsigned transaction: show its `UTXOs`, `Outputs`
+and `Fee` to the user.
+
+## 3. Sign and send what was shown
+
+Pass that `Transaction` back unchanged:
+
+```json
+{ "Id": "<account>", "Keys": [ … ], "Transaction": { …as prepared… } }
+```
+
+to `Account:signAndSendTransaction` (returns `{txid, raw}`) or
+`Account:signTransaction` (returns `{raw}`, nothing is broadcast). Nothing is
+selected again: the inputs and outputs signed are the ones listed.
+
+Before signing, the transaction is checked:
+
+- `Fee` must be present and equal the inputs less the outputs. An amount
+  changed after the user saw the plan is refused.
+- An output with a `path` must really be this account's address at that path.
+- Every output must be an address of `ChainId`.
+- No input may be listed twice.
+
+A host can also assemble such a `Transaction` itself (its own selection, its
+own change path), as long as it states the `Fee`.
+
+If an input was spent in the meantime, the node rejects the broadcast;
+prepare again.
+
+## The one-shot send
+
+`Account:signAndSendTransaction` with `Transaction: {To, Amount, FeeRate?,
+ChainId?}` still builds, signs and broadcasts in one call. It accepts the same
+`Inputs`, `Exclude` and `ConfirmedOnly`. `Transaction:signAndSend` honours a
+`bitcoin_transfer`'s `utxos` (and `excludeUtxos`) the same way.
+
+## Hardware wallets
+
+`Account:prepareTransaction` works for a hardware wallet's account too, with
+the change address in the account's own script type. The prepared
+`Transaction` is the explicit `{UTXOs, Outputs}` form the Ledger, CatCard and
+air-gapped paths already take; the device then shows and signs it.
+
+## Dart
+
+```dart
+final coins = await client.accounts.listUTXOs(account.id);
+final plan = await client.accounts.prepareTransaction(account.id,
+    to: address, amount: BigInt.from(30000), feeRate: 2,
+    inputs: [coins.utxos.last.txo]);
+// show plan.inputs, plan.outputs, plan.fee …
+final txid = await client.accounts.signAndSendPrepared(account.id,
+    prepared: plan, keys: keys);
+```

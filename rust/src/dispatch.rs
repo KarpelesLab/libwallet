@@ -136,6 +136,10 @@ async fn handle_parsed_async(handle: &Handle, req: &mut Request) -> String {
         // resolving endpoints via the Network model — the JS never names a URL.
         ("Account:balance", _) => crate::handlers::account::balance_impl(&handle.env, &req.params).await,
         ("Account:signAndSendTransaction", _) => crate::handlers::account::sign_and_send_impl(&handle.env, &req.params).await,
+        // Bitcoin-family coin control: list the coins, plan a transfer to
+        // show the user, then sign that plan (signTransaction / signAndSend).
+        ("Account:prepareTransaction", _) => crate::handlers::account::prepare_transaction_impl(&handle.env, &req.params).await,
+        ("Account:listUTXOs", _) | ("Account:utxos", _) => crate::handlers::account::utxos_impl(&handle.env, &req.params).await,
         ("Recovery:scan", _) => crate::handlers::recovery::scan(&req.params).await,
         ("Recovery:prepareSweep", _) => crate::handlers::recovery::prepare_sweep(&handle.env, &req.params).await,
         ("Recovery:broadcast", _) => crate::handlers::recovery::broadcast(&req.params).await,

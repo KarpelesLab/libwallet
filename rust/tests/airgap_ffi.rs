@@ -734,6 +734,42 @@ fn tron_transfers_and_messages_via_tron_signature() {
     LibwalletDestroy(h);
 }
 
+/// A transaction made by `Account:prepareTransaction` for a hardware wallet's
+/// account is the explicit shape the device path signs: same inputs, same
+/// outputs, the change recognised as the account's.
+#[test]
+fn bitcoin_prepared_transaction_goes_to_the_device_as_planned() {
+    let h = new_env();
+    let imported = import_device(h);
+    let btc = account_of(&imported, "bitcoin")["Id"].as_str().unwrap().to_owned();
+    let utxos = serde_json::json!([
+        { "txo": format!("{}:1", "11".repeat(32)), "amount_sats": 60_000, "path": "m/0/0" },
+        { "txo": format!("{}:0", "22".repeat(32)), "amount_sats": 50_000, "path": "m/0/3" },
+    ]);
+    let prepared = request(h, &serde_json::json!({ "path": "Account:prepareTransaction", "params": { "Id": btc, "Transaction": {
+        "ChainId": "bitcoin", "To": "bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu", "Amount": 70_000, "FeeRate": 3,
+        "UTXOs": utxos, "Inputs": [format!("{}:0", "22".repeat(32)), format!("{}:1", "11".repeat(32))],
+    } } }).to_string());
+    assert_eq!(prepared["result"], "success", "{prepared}");
+    let plan = &prepared["data"];
+    let fee = (11 + 62 + 2 * 68) * 3;
+    assert_eq!(plan["Fee"], fee, "{plan}");
+    assert_eq!(plan["Change"], 110_000 - 70_000 - fee);
+    // The change is the account's own next change address, in its script type.
+    assert_eq!(plan["Transaction"]["Outputs"][1]["address"], "bc1q8c6fshw2dlwun7ekn9qwf37cu2rn755upcp6el"); // m/84'/0'/0'/1/0
+    assert_eq!(plan["Transaction"]["Outputs"][1]["path"], "m/1/0");
+
+    let req = sign_request(h, &btc, serde_json::json!({ "Transaction": plan["Transaction"] }));
+    let summary = &req["payload"]["summary"];
+    assert_eq!(summary["inputs"], 2, "{summary}");
+    assert_eq!(summary["outputs"], 2);
+    assert_eq!(summary["fee_sats"], fee);
+    let psbt = base64::engine::general_purpose::STANDARD.decode(req["payload"]["psbt"].as_str().unwrap()).unwrap();
+    let needle = [&XFP.to_be_bytes()[..], &(84u32 | HARDENED).to_le_bytes(), &HARDENED.to_le_bytes(), &HARDENED.to_le_bytes(), &1u32.to_le_bytes(), &0u32.to_le_bytes()].concat();
+    assert!(psbt.windows(needle.len()).any(|w| w == needle.as_slice()), "change derivation missing");
+    LibwalletDestroy(h);
+}
+
 /// The software path's explicit `{UTXOs, Outputs}` shape: every input is
 /// spent, the outputs are exactly the ones listed, the rest is the fee.
 #[test]

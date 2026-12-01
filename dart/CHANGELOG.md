@@ -1,5 +1,21 @@
 ## Unreleased
 
+- **Preview a Bitcoin-family send, then sign what was shown.**
+  `Account:prepareTransaction` (`accounts.prepareTransaction`) plans a BTC,
+  BCH, LTC or DOGE transfer without signing it and returns the inputs, the
+  outputs with the change, and the fee. Passing that transaction back to
+  `Account:signAndSendTransaction` (`accounts.signAndSendPrepared`) or
+  `Account:signTransaction` signs exactly it; a transaction whose amounts no
+  longer match its stated fee is refused. Works in the WASM build too. See
+  `docs/bitcoin-coin-control.md`.
+- **Coin control.** A prepare or a one-shot send takes `Inputs` (spend exactly
+  these outputs), `Exclude` and `ConfirmedOnly`, and `"Amount": "max"`.
+  `Account:utxos` is now answered in the browser as well.
+- `Account:utxos` returns what `BitcoinUTXOList` reads: `chainId`, and for each
+  output its `address` and a string `amount` (they were missing, so the Dart
+  list showed empty addresses and zero amounts). Largest first.
+- `Transaction:signAndSend` honours a `bitcoin_transfer`'s `utxos`, as its
+  documentation said; it selected inputs on its own before.
 - **Browser passkey 2FA follows the backend.** The WASM build proxies
   `RemoteKey:passkeyBegin` / `passkeyFinish` (the discoverable flow: the
   passkey names the wallet, and the operation is bound into the challenge) in
