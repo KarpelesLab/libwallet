@@ -1,0 +1,53 @@
+<!doctype html>
+<!-- Live check of cross-chain swaps in the browser build: lists THORChain's
+     assets and asks for real quotes between the wallet's chains, each passing
+     libwallet's checks (memo, minimum, vault). Quotes only — nothing is sent.
+     Also signs a Bitcoin transaction carrying a memo, offline.
+     Open it from a served copy of web/, or run ./run.sh for a headless pass. --><meta charset="utf-8"><title>libwallet · live swap quotes</title><pre id="out">running…</pre><script type="module">
+import init, { libwallet_init, libwallet_request } from '../../pkg/libwallet.js';
+const log = [];
+// Shown on the page, and posted to /report for run.sh (ignored elsewhere).
+const report = (status) => {
+  document.getElementById('out').textContent = status + '\n' + log.join('\n');
+  return fetch('/report', { method: 'POST', body: JSON.stringify({ status, log }) }).catch(() => {});
+};
+try {
+  await init();
+  const h = libwallet_init();
+  const req = async (path, verb, params) => JSON.parse(await libwallet_request(h, JSON.stringify({ path, verb, params })));
+  const ok = (r, what) => { if (r.result !== 'success') throw new Error(what + ': ' + JSON.stringify(r)); return r.data; };
+  const secrets = ['passwordone', 'passwordtwo', 'passwordthree'];
+  const w = ok(await req('Wallet', 'POST', { Name: 'swap', Curve: 'secp256k1', Keys: secrets.map(Key => ({ Type: 'Password', Key })) }), 'wallet');
+  const keys = [0, 2].map(i => ({ Type: 'Password', Id: w.Keys[i].Id, Key: secrets[i] }));
+  const btc = ok(await req('Account', 'POST', { Wallet: w.Id, Type: 'bitcoin', Index: 0, Keys: keys }), 'bitcoin account');
+  const eth = ok(await req('Account', 'POST', { Wallet: w.Id, Type: 'ethereum', Index: 0, Keys: keys }), 'ethereum account');
+
+  const assets = ok(await req('Swap:crossChainAssets', 'GET', {}), 'assets').assets;
+  log.push(`${assets.length} assets, ${assets.filter(a => a.canSend).length} can be swapped from`);
+  if (!assets.some(a => a.asset === 'BTC.BTC')) throw new Error('BTC.BTC is not listed');
+
+  const native = { address: 'NATIVE' };
+  for (const [network, from, amountIn, networkOut, tokenOut] of [
+    ['bitcoin.bitcoin', btc.Id, '1000000', 'evm.1', native],
+    ['bitcoin.dogecoin', btc.Id, '200000000000', 'bitcoin.litecoin', native],
+    ['bitcoin.bitcoin-cash', btc.Id, '100000000', 'evm.1', { address: '0xdac17f958d2ee523a2206206994597c13d831ec7', decimals: 6 }],
+    ['evm.1', eth.Id, '100000000000000000', 'bitcoin.bitcoin', native],
+  ]) {
+    const q = ok(await req('Swap:quote', 'POST', { network, from, tokenIn: native, amountIn, networkOut, tokenOut }), `${network} -> ${networkOut}`);
+    if (q.provider !== 'thorchain' || !q.quoteId.startsWith('thor-') || !q.memo.includes(q.recipient)) throw new Error('bad quote ' + JSON.stringify(q));
+    log.push(`${network} ${q.amountIn.v} -> ${networkOut} ${q.amountOut.v} (min ${q.minAmountOut.v}) to ${q.recipient}, ~${q.estimatedSeconds}s`);
+  }
+
+  // A deposit's shape, signed offline: vault, change back to the sender, memo.
+  const memo = '=:e:' + eth.Address + ':35395306';
+  const plan = ok(await req('Account:prepareTransaction', 'POST', { Id: btc.Id, Transaction: {
+    ChainId: 'bitcoin', Outputs: [{ address: 'bc1q0y356csjsefu3gtqe505he6p40a8dm7kd6ayht', amount: 30000 }], FeeRate: 3, Memo: memo, ChangeToSender: true,
+    UTXOs: [{ txo: '22'.repeat(32) + ':0', amount_sats: 50000, path: 'm/0/3', script: 'p2wpkh' }] } }), 'prepare');
+  const signed = ok(await req('Account:signTransaction', 'POST', { Id: btc.Id, Keys: keys, Transaction: plan.Transaction }), 'sign');
+  const memoHex = [...new TextEncoder().encode(memo)].map(b => b.toString(16).padStart(2, '0')).join('');
+  if (!signed.raw.includes('6a' + memo.length.toString(16) + memoHex)) throw new Error('the signed transaction has no memo output');
+  if (plan.Transaction.Outputs[1].address !== plan.Transaction.UTXOs[0].address) throw new Error('the change does not return to the sender');
+  log.push('bitcoin deposit with memo signed: change back to the sender, fee ' + plan.Fee);
+  await report('ok');
+} catch (e) { log.push(String(e && e.message || e)); await report('error'); }
+</script>
