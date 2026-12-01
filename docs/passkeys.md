@@ -62,11 +62,9 @@ device:
 
 **As implemented** (confirm live shapes with `klbfw describe Crypto/WalletSign`):
 
-- `Crypto/WalletSign:new|sign|reshare {…, verify:'code'|'passkey'}` → `{session,
-  format}` (`format` is `'all-digits'` for a code, `'passkey'` for a WebAuthn
-  assertion). With `verify:'passkey'` no code is sent — the session is closed by
-  the passkeyAuth pair instead. Note `sign` and `reshare` are gated too, so a
-  passkey can authorize **co-sign / reshare**, not just creation.
+- `Crypto/WalletSign:new|sign|reshare` open a session closed by a one-time
+  code (`:verify`). The passkey route below replaces the session and the code
+  together.
 - `Crypto/WalletSign:passkeyRegisterBegin {key}` → `PublicKeyCredentialCreation
   Options` (binary fields base64url; `pubKeyCredParams` ES256 `-7` / EdDSA `-8`
   only — the COSE algs the server verifies; `extensions.prf` requested so the
@@ -78,21 +76,29 @@ device:
 - `Crypto/WalletSign:passkeyRegisterFinish {key, id, clientDataJSON,
   attestationObject, transports?, name?}` → `{credential_id,
   Crypto_WalletSign_Webauthn__, status}`.
-- `Crypto/WalletSign:passkeyAuthBegin {session}` → `PublicKeyCredentialRequest
-  Options` (binary base64url); challenge single-use and **bound to `$session`**,
-  so an assertion for one operation can't approve another.
-- `Crypto/WalletSign:passkeyAuthFinish {session, id, clientDataJSON,
-  authenticatorData, signature, userHandle?}` → returns exactly what `:verify`
-  returns — `{RemoteKey:'crws-…:crwsv-…'}` — so `:pull` / `:setGeneratedKey` /
+- `Crypto/WalletSign:passkeyBegin {op, key?, hash?, il?, curve?, threshold?,
+  count?}` → `PublicKeyCredentialRequestOptions` (binary base64url), with an
+  empty `allowCredentials`: the credential is discoverable and **identifies the
+  wallet**, so no phone or email is sent. `op` is `create` (a new RemoteKey for
+  the passkey's identity), `sign` (`key`, `hash`) or `reshare` (`key`,
+  `threshold`, `count`). The operation and its parameters are bound into the
+  single-use challenge, so an assertion for one operation can't approve
+  another; for `sign` / `reshare` the target must belong to the passkey's
+  identity.
+- `Crypto/WalletSign:passkeyFinish {id, clientDataJSON, authenticatorData,
+  signature, userHandle?}` → returns exactly what `:verify` returns —
+  `{RemoteKey:'crws-…:crwsv-…'}` — so `:pull` / `:setGeneratedKey` /
   `:checkKey` downstream are unchanged.
 - `Crypto/WalletSign/Webauthn` (GET/DELETE) — list / revoke enrolled credentials.
 
 **Browser wiring (libwallet):** WebAuthn is orchestrated in JS; the browser
-reaches these over Spot through thin libwallet proxies: `RemoteKey:new` forwards
-`verify`, and `RemoteKey:passkeyRegisterBegin/Finish` + `passkeyAuthBegin/Finish`
-pass through to `Crypto/WalletSign:passkey*` (clientId merged by `spot_do`). The
-web RemoteKey panel offers "Use passkey" (verify) and "Enroll a passkey" (after a
-first code verification).
+reaches these over Spot through thin libwallet proxies:
+`RemoteKey:passkeyRegisterBegin/Finish` and `RemoteKey:passkeyBegin/Finish` pass
+through to `Crypto/WalletSign:passkey*` (clientId merged by `spot_do`). The web
+RemoteKey panel offers "Use passkey" (`op: 'create'`) and "Enroll a passkey"
+(after a first code verification); `passkeyAuthorize(op)` in `web/app.js` is the
+whole exchange. For a reshare, `passkeyBegin {op:'reshare', key, threshold: 1,
+count: 3}` stands in for `RemoteKey:reshare` + `RemoteKey:validate`.
 
 > The passkey path is a drop-in alternative to the code: bootstrap once with a
 > code (which yields the `crws-…:crwsv-…` needed to enroll), then verify with the

@@ -52,8 +52,8 @@ pub async fn new_async(env: &Env, params: &Value) -> ApiResult {
     if target.is_empty() {
         return Err(ApiError::new(400, "number or email is required"));
     }
-    // `verify` selects the 2FA method: 'code' (default) or 'passkey' (closed by
-    // the passkeyAuthBegin/Finish pair instead of a one-time code).
+    // `verify` is forwarded for backends that take it; the passkey route is
+    // RemoteKey:passkeyBegin / passkeyFinish, which needs no session from here.
     let mut body = json!({ "number": target });
     if let Some(v) = params.get("verify").and_then(Value::as_str) {
         body["verify"] = json!(v);
@@ -67,7 +67,7 @@ pub async fn new_async(env: &Env, params: &Value) -> ApiResult {
 
 /// Thin passthrough to a `Crypto/WalletSign:<method>` endpoint over the Spot
 /// connection — used by the browser passkey enroll/auth dance
-/// (`passkeyRegisterBegin`/`Finish`, `passkeyAuthBegin`/`Finish`), which is
+/// (`passkeyRegisterBegin`/`Finish`, `passkeyBegin`/`passkeyFinish`), which is
 /// orchestrated in JS (WebAuthn is a browser API). The whole `params` object is
 /// forwarded verbatim; the clientId is merged in by `spot_do`. Restricted to the
 /// WalletSign object.

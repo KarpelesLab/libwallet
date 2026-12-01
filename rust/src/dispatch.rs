@@ -118,8 +118,11 @@ async fn handle_parsed_async(handle: &Handle, req: &mut Request) -> String {
         // Crypto/WalletSign:passkey* (WebAuthn is orchestrated in JS).
         ("RemoteKey:passkeyRegisterBegin", _) => crate::handlers::remotekey::wallet_sign_proxy(&handle.env, "passkeyRegisterBegin", &req.params).await,
         ("RemoteKey:passkeyRegisterFinish", _) => crate::handlers::remotekey::wallet_sign_proxy(&handle.env, "passkeyRegisterFinish", &req.params).await,
-        ("RemoteKey:passkeyAuthBegin", _) => crate::handlers::remotekey::wallet_sign_proxy(&handle.env, "passkeyAuthBegin", &req.params).await,
-        ("RemoteKey:passkeyAuthFinish", _) => crate::handlers::remotekey::wallet_sign_proxy(&handle.env, "passkeyAuthFinish", &req.params).await,
+        // The discoverable passkey authorization: the passkey names the
+        // wallet, and the operation (create / sign / reshare) is bound into
+        // the challenge. Finish answers what `RemoteKey:validate` does.
+        ("RemoteKey:passkeyBegin", _) => crate::handlers::remotekey::wallet_sign_proxy(&handle.env, "passkeyBegin", &req.params).await,
+        ("RemoteKey:passkeyFinish", _) => crate::handlers::remotekey::wallet_sign_proxy(&handle.env, "passkeyFinish", &req.params).await,
         ("Wallet:initiateKeygen", _) => crate::handlers::spot_wasm::initiate_keygen_async(&handle.env, &req.params).await,
         ("Wallet:joinSign", _) => crate::handlers::spot_wasm::join_sign_async(&handle.env, &req.params).await,
         // Addressed as `Wallet:reshare` {WalletId} or `Wallet/<id>:reshare`.

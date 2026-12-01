@@ -1707,39 +1707,23 @@ async function backendRkCreatePasskey() {
   }
 }
 
-// Passkey verify — a drop-in for the code path (steps 1+2) at the SAME target.
-// RemoteKey:new{verify:'passkey'} → passkeyAuthBegin → credentials.get →
-// passkeyAuthFinish → the same {RemoteKey:"crws-…:crwsv-…"} resource. All the
-// WebAuthn calls run directly in this click task (user activation, no setTimeout).
+// Passkey verify — replaces the code path (steps 1+2). The passkey itself
+// names the wallet identity (a discoverable credential), so no email or phone
+// is sent: RemoteKey:passkeyBegin{op:'create'} → credentials.get →
+// RemoteKey:passkeyFinish → the same {RemoteKey:"crws-…:crwsv-…"} resource a
+// code gives. The WebAuthn call runs directly in this click task (user
+// activation, no setTimeout).
 async function backendRkPasskeyVerify() {
   const err = $('#bkRkErr');
   err.textContent = '';
   if (!passkeyAvailable()) { err.textContent = 'Passkeys are unavailable in this browser.'; return; }
   if (!backend.clientId) { err.textContent = 'Set a Client ID above first.'; return; }
-  const target = $('#bkRkTarget').value.trim();
-  if (!target) { err.textContent = 'Enter an email or phone number.'; return; }
   const btn = $('#bkRkPasskeyVerify');
   btn.disabled = true; btn.textContent = 'Waiting for passkey…';
   bkStatus('busy', 'passkey verify…');
   try {
-    const params = target.includes('@') ? { email: target } : { number: target };
-    params.verify = 'passkey';
-    const s = await backendRequest('RemoteKey:new', 'POST', params);
-    const session = (s && (s.session ?? s.Session)) ?? s;
-    backend.rk.session = session;
-
-    const beginData = await backendRequest('RemoteKey:passkeyAuthBegin', 'POST', { session });
-    const asr = await navigator.credentials.get({ publicKey: decodeRequestOptions(beginData.publicKey ?? beginData) });
-
-    const fin = await backendRequest('RemoteKey:passkeyAuthFinish', 'POST', {
-      session, id: asr.id,
-      clientDataJSON: bufToB64url(asr.response.clientDataJSON),
-      authenticatorData: bufToB64url(asr.response.authenticatorData),
-      signature: bufToB64url(asr.response.signature),
-      userHandle: asr.response.userHandle ? bufToB64url(asr.response.userHandle) : undefined
-    });
-    const resource = (fin && (fin.RemoteKey ?? fin.remoteKey)) ?? fin;
-    if (!resource) throw new Error('No RemoteKey in response.');
+    const resource = await passkeyAuthorize({ op: 'create' });
+    backend.rk.session = null;
     backend.rk.resource = resource;
 
     $('#bkRkStep3').classList.remove('hidden');   // skip the code step
@@ -1751,6 +1735,26 @@ async function backendRkPasskeyVerify() {
   } finally {
     btn.disabled = false; btn.textContent = 'Use passkey';
   }
+}
+
+// One passkey authorization against the WalletSign backend. `op` is
+// {op:'create'}, {op:'sign', key, hash, il?, curve?} or
+// {op:'reshare', key, threshold, count, curve?}: the operation is bound into
+// the challenge, so the assertion can approve nothing else. Resolves to the
+// RemoteKey ("crws-…:crwsv-…"). Must be called from a user gesture.
+async function passkeyAuthorize(op) {
+  const beginData = await backendRequest('RemoteKey:passkeyBegin', 'POST', op);
+  const asr = await navigator.credentials.get({ publicKey: decodeRequestOptions(beginData.publicKey ?? beginData) });
+  const fin = await backendRequest('RemoteKey:passkeyFinish', 'POST', {
+    id: bufToB64url(asr.rawId),
+    clientDataJSON: bufToB64url(asr.response.clientDataJSON),
+    authenticatorData: bufToB64url(asr.response.authenticatorData),
+    signature: bufToB64url(asr.response.signature),
+    userHandle: asr.response.userHandle ? bufToB64url(asr.response.userHandle) : undefined
+  });
+  const resource = (fin && (fin.RemoteKey ?? fin.remoteKey)) ?? fin;
+  if (!resource || typeof resource !== 'string') throw new Error('No RemoteKey in response.');
+  return resource;
 }
 
 // Enroll a passkey for a just-verified RemoteKey (crwsv from a code verify), so

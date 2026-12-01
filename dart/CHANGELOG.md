@@ -1,5 +1,10 @@
 ## Unreleased
 
+- **Browser passkey 2FA follows the backend.** The WASM build proxies
+  `RemoteKey:passkeyBegin` / `passkeyFinish` (the discoverable flow: the
+  passkey names the wallet, and the operation is bound into the challenge) in
+  place of `passkeyAuthBegin` / `passkeyAuthFinish`, which the backend no
+  longer has. See `docs/passkeys.md`.
 - **Agent-wallet keygen names its TSS wire.** `Wallet:initiateKeygen` tells
   the signing fleet which FROST wire revision it speaks, as reshare does. The
   fleet now speaks libwallet's keygen and signing wires too (it ran the older
