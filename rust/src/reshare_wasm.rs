@@ -189,7 +189,7 @@ pub async fn initiate_keygen(env: &Env, remote_key: &str, peers: &[JoinPeer], na
     // InitPayload (verbatim peer list) sent to each distinct peer FIRST (before
     // round1 — the FIFO queue preserves this order).
     let peers_json = Value::Array(peers.iter().map(|p| json!({"id": p.spot_id, "moniker": p.moniker, "key": p.key})).collect());
-    let info = json!({"sid": sid, "type": "keygen", "curve": "ed25519", "protocol": "frost", "threshold": 1, "peers": peers_json});
+    let info = json!({"sid": sid, "type": "keygen", "curve": "ed25519", "protocol": "frost", "threshold": 1, "wire": crate::reshare_common::TSS_WIRE, "peers": peers_json});
     let info_body = serde_json::to_vec(&info).map_err(|e| Error::Env(e.to_string()))?;
     for peer in broker.distinct_peers() {
         broker.enqueue_raw(OutMsg { target: format!("{peer}/walletsign/{}/init", sid), sender: format!("/{}/{}", sid, me.id), body: info_body.clone() });

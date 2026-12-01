@@ -620,6 +620,7 @@ pub fn initiate_keygen(
         "curve": "ed25519",
         "protocol": "frost",
         "threshold": 1,
+        "wire": crate::reshare_common::TSS_WIRE,
         "peers": peers_json_val,
     });
     for rp in &remotes {

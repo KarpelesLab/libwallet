@@ -409,16 +409,18 @@ impl MessageBroker for LocalBroker {
 /// the ceremony forever (Go `reshareRoundsTimeout`).
 pub const RESHARE_ROUNDS_TIMEOUT_SECS: u64 = 120;
 
-/// The revision of the TSS resharing wire this build speaks, sent to the wdrone
-/// in the `walletsign/<sid>/init` body so it starts the matching party.
+/// The revision of the FROST wires this build speaks, sent to the wdrone in
+/// the `walletsign/<sid>/init` body (reshare, keygen) so it starts the
+/// matching party.
 ///
-/// 2 is tsslib ≥ 0.2.17: FROST reshare messages are `frost:ed25519:reshare:v2:*`
-/// (sealed round-3 sub-shares, a view digest in the round-4 ACK) and the DKLs23
-/// round-1 broadcast carries the dealer's constant-term proof. It follows
-/// tsslib's wire, not libwallet's version: raise it when a tsslib upgrade
-/// changes the resharing messages again, and not otherwise. A wdrone that is
-/// told nothing assumes it may be talking to either revision.
-pub const RESHARE_WIRE: u32 = 2;
+/// 2 is tsslib ≥ 0.2.17: the FROST messages are `frost:ed25519:*:v2:*` (keygen
+/// binds the round-1 transcript, signing hashes the group key into the binding
+/// factors, reshare seals its sub-shares and exchanges view digests). It
+/// follows tsslib's wire, not libwallet's version: raise it when a tsslib
+/// upgrade changes those messages again, and not otherwise. A wdrone that is
+/// told nothing runs both revisions. DKLs23 has a single wire (`dkls:sign2:*`
+/// since the choice-bit padding fix); the field does not apply to it.
+pub const TSS_WIRE: u32 = 2;
 
 /// tss `PartyId` for a WalletKey id (party key = its UUID bytes), matching Go
 /// `tss.NewPartyID(id, id, big.Int(UUID))`.
@@ -506,7 +508,7 @@ impl ResharePlan {
             "new_threshold": threshold,
             "curve": curve,
             "protocol": protocol,
-            "wire": RESHARE_WIRE,
+            "wire": TSS_WIRE,
         })
     }
 }
@@ -834,7 +836,7 @@ mod driver_tests {
     }
 
     /// The same reshare, with the Go implementation (tss-lib's
-    /// `cmd/reshare-peer`, which builds its party the way a wdrone does)
+    /// `cmd/tss-peer`, which builds its party the way a wdrone does)
     /// playing the RemoteKey share: the two implementations must agree on
     /// every byte of the wire. Runs when `TSS_GO_PEER` names the built binary.
     ///
@@ -865,7 +867,7 @@ mod driver_tests {
         let stdin = Arc::new(Mutex::new(child.stdin.take().unwrap()));
         let mut init = plan.init_info(&me, threshold, curve, protocol);
         init["share"] = json!(remote_share);
-        assert_eq!(init["wire"], RESHARE_WIRE);
+        assert_eq!(init["wire"], TSS_WIRE);
         if !announce_wire {
             init.as_object_mut().unwrap().remove("wire");
         }
@@ -904,8 +906,8 @@ mod driver_tests {
                     let line = rx.recv_timeout(std::time::Duration::from_secs(60)).unwrap_or_else(|_| panic!("the Go peer went quiet at {:?}, unclaimed {:?}", parties.progress(), plan.hub.unclaimed_types()));
                     let v: Value = serde_json::from_str(&line).unwrap();
                     match v["type"].as_str() {
-                        Some("reshare-peer:done") => peer_done = true,
-                        Some("reshare-peer:error") => panic!("the Go peer failed: {}", v["data"]),
+                        Some("tss-peer:done") => peer_done = true,
+                        Some("tss-peer:error") => panic!("the Go peer failed: {}", v["data"]),
                         _ => plan.hub.deliver_inbound_bytes(line.as_bytes()),
                     }
                 }
@@ -927,6 +929,211 @@ mod driver_tests {
         assert!(after.keys.iter().all(|k| created.keys.iter().all(|o| o.id != k.id)));
         drop(stdin);
         let _ = child.wait();
+    }
+
+    /// A Go `tss-peer` process playing one party: frames for it go to its
+    /// stdin, and what it sends comes back line by line.
+    struct GoPeer {
+        child: std::process::Child,
+        stdin: Arc<Mutex<std::process::ChildStdin>>,
+        lines: std::sync::mpsc::Receiver<String>,
+    }
+
+    struct GoPeerIn(Arc<Mutex<std::process::ChildStdin>>);
+    impl RemoteParty for GoPeerIn {
+        fn send(&self, msg: &JsonMessage) -> BrokerResult {
+            use std::io::Write;
+            let mut line = serde_json::to_vec(msg)?;
+            line.push(b'\n');
+            if std::env::var("TSS_GO_PEER_TRACE").is_ok() {
+                eprintln!("rust -> {} to={:?}", msg.typ, msg.to.as_ref().map(|t| &t.id));
+            }
+            // A peer that has quit says why on its stdout: let that be read.
+            let _ = self.0.lock().unwrap().write_all(&line);
+            Ok(())
+        }
+    }
+
+    impl GoPeer {
+        /// `None` unless `TSS_GO_PEER` names the built binary.
+        fn start(init: Value) -> Option<GoPeer> {
+            use std::io::{BufRead, BufReader, Write};
+            use std::process::{Command, Stdio};
+            let bin = std::env::var("TSS_GO_PEER").ok()?;
+            let mut child = Command::new(bin).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().expect("start the Go peer");
+            let stdin = Arc::new(Mutex::new(child.stdin.take().unwrap()));
+            writeln!(stdin.lock().unwrap(), "{init}").unwrap();
+            let (tx, lines) = std::sync::mpsc::channel::<String>();
+            let stdout = child.stdout.take().unwrap();
+            std::thread::spawn(move || {
+                for line in BufReader::new(stdout).lines().map_while(|l| l.ok()) {
+                    if tx.send(line).is_err() {
+                        break;
+                    }
+                }
+            });
+            Some(GoPeer { child, stdin, lines })
+        }
+
+        fn remote(&self) -> Arc<dyn RemoteParty> {
+            Arc::new(GoPeerIn(self.stdin.clone()))
+        }
+
+        /// Feed the peer's frames to `hub` until `local_done` says the local
+        /// parties finished and the peer reported its own result, which is
+        /// returned.
+        fn drive(mut self, hub: &Hub, mut local_done: impl FnMut() -> bool) -> Value {
+            let mut peer: Option<Value> = None;
+            loop {
+                if local_done() {
+                    if let Some(data) = peer.take() {
+                        let _ = self.child.wait();
+                        return data;
+                    }
+                }
+                let line = self.lines.recv_timeout(std::time::Duration::from_secs(60)).unwrap_or_else(|_| panic!("the Go peer went quiet; unclaimed {:?}", hub.unclaimed_types()));
+                let v: Value = serde_json::from_str(&line).unwrap();
+                if std::env::var("TSS_GO_PEER_TRACE").is_ok() {
+                    eprintln!("go -> {} to={}", v["type"], v["to"]["id"]);
+                }
+                match v["type"].as_str() {
+                    Some("tss-peer:done") => peer = Some(v["data"].clone()),
+                    Some("tss-peer:error") => panic!("the Go peer failed: {}", v["data"]),
+                    _ => hub.deliver_inbound_bytes(line.as_bytes()),
+                }
+            }
+        }
+    }
+
+    fn hex(b: &[u8]) -> String {
+        b.iter().map(|x| format!("{x:02x}")).collect()
+    }
+
+    fn test_parties(n: u8) -> Vec<PartyId> {
+        PartyId::sort((1..=n).map(|i| PartyId::new(format!("p{i}"), format!("p{i}"), vec![0x40 + i; 16])).collect(), 0)
+    }
+
+    /// A 2-of-3 keygen with two parties here and the third in Go: all three
+    /// must end with the same group key.
+    fn keygen_with_go_peer(protocol: &str, wire: Option<u32>) {
+        let ids = test_parties(3);
+        let go = ids[1].clone();
+        let mut init = json!({"op": "keygen", "protocol": protocol, "peers": peers_json(&ids), "name": go, "threshold": 1});
+        if let Some(w) = wire {
+            init["wire"] = json!(w);
+        }
+        let Some(peer) = GoPeer::start(init) else { return };
+        let hub = Hub::new();
+        hub.add_remote(&go.id, peer.remote());
+        let locals: Vec<&PartyId> = ids.iter().filter(|p| p.id != go.id).collect();
+        // Every local party is on the hub before the first one speaks.
+        for me in &locals {
+            hub.add_local(me);
+        }
+        let params = |me: &PartyId| tsslib::tss::Parameters::new(ids.clone(), me, 1, hub.local_broker(&me.id).unwrap() as Arc<dyn MessageBroker + Send + Sync>);
+        let mut pubs: Vec<Option<String>> = vec![None; locals.len()];
+        let go_pub = if protocol == "frost" {
+            let kgs: Vec<_> = locals.iter().map(|me| tsslib::frosttss::Keygen::new(params(me)).unwrap()).collect();
+            peer.drive(&hub, || {
+                for (slot, kg) in pubs.iter_mut().zip(&kgs) {
+                    if let Some(r) = kg.try_result() {
+                        *slot = Some(hex(&crate::tss::frost_group_pubkey(&r.unwrap())));
+                    }
+                }
+                pubs.iter().all(Option::is_some)
+            })
+        } else {
+            let kgs: Vec<_> = locals.iter().map(|me| tsslib::dklstss::KeygenParty::new(params(me)).unwrap()).collect();
+            peer.drive(&hub, || {
+                for (slot, kg) in pubs.iter_mut().zip(&kgs) {
+                    if let Some(r) = kg.try_result() {
+                        *slot = Some(hex(&crate::tss::dkls_group_pubkey(&r.unwrap()).unwrap()));
+                    }
+                }
+                pubs.iter().all(Option::is_some)
+            })
+        };
+        assert_eq!(pubs[0], pubs[1]);
+        assert_eq!(go_pub["pubkey"].as_str(), pubs[0].as_deref(), "Go and Rust disagree on the group key");
+    }
+
+    /// A signature by two holders of a 2-of-3 key, one here and one in Go.
+    fn sign_with_go_peer(protocol: &str, wire: Option<u32>) {
+        if std::env::var("TSS_GO_PEER").is_err() {
+            return;
+        }
+        let party_keys: Vec<Vec<u8>> = (1..=3u8).map(|i| vec![0x40 + i; 16]).collect();
+        let digest = [0x5au8; 32];
+        let init = |go: &PartyId, committee: &[PartyId], share: String| {
+            let mut v = json!({"op": "sign", "protocol": protocol, "peers": peers_json(committee), "name": go, "threshold": 1, "digest": hex(&digest), "share": share});
+            if let Some(w) = wire {
+                v["wire"] = json!(w);
+            }
+            v
+        };
+        if protocol == "frost" {
+            let keys = crate::tss::frost_keygen_with_parties(party_keys, 1).unwrap();
+            let committee = PartyId::sort(vec![keys[0].0.clone(), keys[2].0.clone()], 0);
+            // As listed in the committee: a party's index is its place there.
+            let in_committee = |id: &str| committee.iter().find(|p| p.id == id).unwrap().clone();
+            let (me, go) = (in_committee(&keys[0].0.id), in_committee(&keys[2].0.id));
+            let peer = GoPeer::start(init(&go, &committee, keys[2].1.to_json().unwrap())).unwrap();
+            let hub = Hub::new();
+            hub.add_remote(&go.id, peer.remote());
+            let params = tsslib::tss::Parameters::new(committee.clone(), &me, 1, hub.add_local(&me) as Arc<dyn MessageBroker + Send + Sync>);
+            let signing = keys[0].1.new_signing(digest.to_vec(), params).unwrap();
+            let mut sig = None;
+            let theirs = peer.drive(&hub, || {
+                if let Some(r) = signing.try_result() {
+                    sig = Some(hex(&r.unwrap().signature));
+                }
+                sig.is_some()
+            });
+            assert_eq!(theirs["signature"].as_str(), sig.as_deref());
+        } else {
+            let keys = crate::tss::dkls_keygen_local(party_keys, 1).unwrap();
+            let committee = PartyId::sort(vec![keys[0].0.clone(), keys[2].0.clone()], 0);
+            // As listed in the committee: a party's index is its place there.
+            let in_committee = |id: &str| committee.iter().find(|p| p.id == id).unwrap().clone();
+            let (me, go) = (in_committee(&keys[0].0.id), in_committee(&keys[2].0.id));
+            let peer = GoPeer::start(init(&go, &committee, keys[2].1.to_json().unwrap())).unwrap();
+            let hub = Hub::new();
+            hub.add_remote(&go.id, peer.remote());
+            let params = tsslib::tss::Parameters::new(committee.clone(), &me, 1, hub.add_local(&me) as Arc<dyn MessageBroker + Send + Sync>);
+            let signing = tsslib::dklstss::SigningParty::new(params, keys[0].1.clone(), digest.to_vec(), committee.clone(), None).unwrap();
+            let mut sig = None;
+            let theirs = peer.drive(&hub, || {
+                if let Some(r) = signing.try_result() {
+                    let s = r.unwrap();
+                    sig = Some(format!("{}{}", hex(&s.r), hex(&s.s)));
+                }
+                sig.is_some()
+            });
+            assert_eq!(theirs["signature"].as_str(), sig.as_deref());
+        }
+    }
+
+    #[test]
+    fn frost_keygen_against_the_go_implementation() {
+        keygen_with_go_peer("frost", Some(TSS_WIRE));
+        // A leader that does not say which wire it speaks: the peer runs both.
+        keygen_with_go_peer("frost", None);
+    }
+
+    #[test]
+    fn dkls_keygen_against_the_go_implementation() {
+        keygen_with_go_peer("dkls23", None);
+    }
+
+    #[test]
+    fn frost_signing_against_the_go_implementation() {
+        sign_with_go_peer("frost", Some(TSS_WIRE));
+        sign_with_go_peer("frost", None);
+    }
+
+    #[test]
+    fn dkls_signing_against_the_go_implementation() {
+        sign_with_go_peer("dkls23", None);
     }
 
     #[test]

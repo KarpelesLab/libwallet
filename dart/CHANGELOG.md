@@ -1,3 +1,10 @@
+## Unreleased
+
+- **Agent-wallet keygen names its TSS wire.** `Wallet:initiateKeygen` tells
+  the signing fleet which FROST wire revision it speaks, as reshare does. The
+  fleet now speaks libwallet's keygen and signing wires too (it ran the older
+  ones, so keygen and co-signing with a fleet member could not complete).
+
 ## 0.5.14
 
 - **Reshare in the browser.** The WASM build answers `Wallet:reshare` and
