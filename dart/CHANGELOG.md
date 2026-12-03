@@ -1,4 +1,4 @@
-## Unreleased
+## 0.5.15
 
 - **`Transaction:simulate` reports the fee on every chain.**
   `TransactionSimulation.fee` is now set for EVM, the Bitcoin family and
