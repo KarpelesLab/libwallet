@@ -266,7 +266,12 @@ pub extern "C" fn LibwalletRequest(
         };
 
         let worker = handle.clone();
-        std::thread::spawn(move || {
+        // Each request runs on its own thread with room for the dispatcher's
+        // async state: the routes nest chain builders, device flows and node
+        // round trips, which a debug build lays out on the stack, and Rust's
+        // default 2 MiB is too tight for them. The stack is reserved address
+        // space, committed only as it is used.
+        let run = move || {
             let _guard = guard; // decrements in-flight count on return/panic
 
             // Progress sink: long-running handlers (e.g. Wallet create keygen)
@@ -293,9 +298,16 @@ pub extern "C" fn LibwalletRequest(
                 return; // don't call back after shutdown
             }
             respond(cb, user_data, &out);
-        });
+        };
+        if let Err(e) = std::thread::Builder::new().name("libwallet-request".into()).stack_size(REQUEST_STACK).spawn(run) {
+            // The closure (and its guard) went with the failed spawn.
+            respond(cb, user_data, &response::error(&format!("cannot start the request: {e}"), 503));
+        }
     }));
 }
+
+/// The request worker's stack (see `LibwalletRequest`).
+const REQUEST_STACK: usize = 8 << 20;
 
 /// Register (or, with a null `cb`, clear) the host event callback.
 #[no_mangle]
