@@ -1,5 +1,21 @@
 ## Unreleased
 
+- **`Transaction:simulate` reports the fee on every chain.**
+  `TransactionSimulation.fee` is now set for EVM, the Bitcoin family and
+  Tron as well as Solana, in the chain's native coin and priced the way
+  `signAndSend` signs:
+  - **EVM:** the gas limit the signer sets times its gas price
+    (`gasLimit`, `gasPrice`, `maxPriorityFeePerGas`).
+  - **Bitcoin, Litecoin, Bitcoin Cash, Dogecoin and Monacoin:** an unsigned
+    transfer is now dry-run against the `from` account's coins with the
+    signer's own plan, `utxos` / `excludeUtxos` coin control included. It
+    returns the planned inputs, the recipient and change outputs,
+    `bitcoinFee`, `bitcoinFeeRate` and `bitcoinChange`, or `willRevert` when
+    the coins can't fund it. For a built `raw` tx, the fee is its inputs less
+    its outputs.
+  - **Tron (new):** TRX and TRC-20 transfers. The fee covers bandwidth,
+    the 1 TRX that activates a new recipient, and the energy a TRC-20 call
+    needs (`energyEstimate`). `maxFee` is the most the transfer can burn.
 - **Cross-chain swaps through THORChain.** `Swap:quote` with a `networkOut`
   (`swap.quote(networkOut:, to:)`) quotes a swap from one chain to another —
   BTC, LTC, DOGE, BCH, and ETH / BNB / AVAX / Base with their listed ERC-20s as

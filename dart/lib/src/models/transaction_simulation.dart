@@ -2,11 +2,13 @@ import 'amount.dart';
 
 /// Result of `TransactionApi.simulate(...)`.
 ///
-/// A flat per-tx view suitable for rendering an approval sheet. Per-chain
-/// fields ([gasEstimate], [logs], [bitcoinInputs] etc.) are optional and
-/// only populated for the matching chain family.
+/// A flat per-tx view suitable for rendering an approval sheet. [fee] is
+/// set on every chain whenever it can be priced; per-chain fields
+/// ([gasEstimate], [logs], [bitcoinInputs] etc.) are optional and only
+/// populated for the matching chain family.
 class TransactionSimulation {
-  /// Which chain this was simulated on: `evm`, `solana`, or `bitcoin`.
+  /// Which chain this was simulated on: `evm`, `solana`, `bitcoin` (the
+  /// whole Bitcoin family: BTC, LTC, BCH, DOGE, MONA), or `tron`.
   final String chain;
 
   /// True when the simulation failed — either the chain rejected the
@@ -59,14 +61,52 @@ class TransactionSimulation {
   /// confirmation steps. See [Warning] for the code table.
   final List<Warning> warnings;
 
+  /// The network fee, in the chain's native coin (ETH 18 decimals, SOL 9,
+  /// BTC/LTC/BCH/DOGE 8, TRX 6), priced the way `signAndSend` will sign:
+  ///
+  /// - **EVM**: [gasLimit] × [gasPrice] — the gas limit and price the
+  ///   signer sets (pinned `gas` / `gasPrice` / `maxFeePerGas`, else the
+  ///   node's). An upper bound: EIP-1559 pays base fee + tip ≤
+  ///   `maxFeePerGas`, and only the gas actually used is charged.
+  /// - **Solana**: the signature fee of a transfer libwallet built from
+  ///   the tx fields.
+  /// - **Bitcoin family**: [bitcoinFee] (the dry run's coin selection, or
+  ///   a raw tx's inputs less its outputs).
+  /// - **Tron**: the bandwidth, activation and energy the transfer burns;
+  ///   see [maxFee].
+  ///
+  /// Null when it can't be priced (e.g. a raw tx that isn't the account's,
+  /// or a transaction that will revert).
+  final Amount? fee;
+
+  /// Tron: the most the transaction can burn (a TRC-20 transfer's
+  /// `feeLimit` plus bandwidth). Equals [fee] for TRX transfers, and is
+  /// what [fee] falls back to when the node can't estimate the energy.
+  final Amount? maxFee;
+
   // ── EVM ────────────────────────────────────────────────────
-  /// EVM gas estimate via `eth_estimateGas` (only set on success).
+  /// Gas the call used in the simulation (trace), or `eth_estimateGas`.
   final int? gasEstimate;
 
+  /// The gas limit the signer would set: the pinned `gas`, else
+  /// `eth_estimateGas`.
+  final int? gasLimit;
+
+  /// Wei per gas the signer would sign with, decimal: `maxFeePerGas`
+  /// (EIP-1559) or `gasPrice` (legacy).
+  final String? gasPrice;
+
+  /// EIP-1559 priority fee (wei per gas, decimal). Null for legacy txs.
+  final String? maxPriorityFeePerGas;
+
+  // ── Tron ───────────────────────────────────────────────────
+  /// Energy a TRC-20 call needs, from `triggerconstantcontract`.
+  final int? energyEstimate;
+
+  /// The TRC-20 transfer's energy cap, in sun.
+  final int? feeLimit;
+
   // ── Solana ─────────────────────────────────────────────────
-  /// Solana network fee (lamports, 9 decimals) of a transfer libwallet
-  /// built from the tx fields. Null when the caller passed built bytes.
-  final Amount? fee;
 
   /// Solana simulation logs (program output lines).
   final List<String>? logs;
@@ -90,10 +130,15 @@ class TransactionSimulation {
   /// the raw hex script in `script` and leave `address` empty.
   final List<BitcoinIO>? bitcoinOutputs;
 
-  /// Fee in satoshi. Always populated in dry-run previews;
-  /// post-build sims only carry it when libwallet itself
-  /// constructed the tx (`tx.fee` is known).
+  /// Fee in satoshi. Always populated in a dry-run preview that can be
+  /// funded. Post-build sims compute it when every input is one of the
+  /// `from` account's coins (inputs less outputs), else use the
+  /// caller's `tx.fee`.
   final int? bitcoinFee;
+
+  /// The fee rate (sat/vB) a dry-run preview priced at — the pinned
+  /// `bitcoinFeeRate`, else the node's estimate for `priorityLevel`.
+  final int? bitcoinFeeRate;
 
   /// Change amount returned to the account in a dry-run preview
   /// (satoshis). Zero when the spend has no change output —
@@ -102,9 +147,9 @@ class TransactionSimulation {
   final int? bitcoinChange;
 
   /// Estimated transaction vsize in vbytes. Dry-run previews
-  /// compute it from the planned inputs / outputs; post-build
-  /// sims report `len(raw)` so the UI can show "fee X sat × Y
-  /// vbytes = Z sat" without reverse-math.
+  /// compute it from the planned inputs / outputs (so [bitcoinFee] is
+  /// [bitcoinFeeRate] × this, plus any dust change); post-build sims
+  /// report `len(raw)`.
   final int? bitcoinVSize;
 
   const TransactionSimulation({
@@ -117,12 +162,19 @@ class TransactionSimulation {
     this.balanceChanges = const [],
     this.warnings = const [],
     this.gasEstimate,
+    this.gasLimit,
+    this.gasPrice,
+    this.maxPriorityFeePerGas,
     this.fee,
+    this.maxFee,
+    this.energyEstimate,
+    this.feeLimit,
     this.logs,
     this.unitsConsumed,
     this.bitcoinInputs,
     this.bitcoinOutputs,
     this.bitcoinFee,
+    this.bitcoinFeeRate,
     this.bitcoinChange,
     this.bitcoinVSize,
   });
@@ -172,12 +224,19 @@ class TransactionSimulation {
       balanceChanges: parseBalanceChanges(json['balanceChanges']),
       warnings: parseWarnings(json['warnings']),
       gasEstimate: (json['gasEstimate'] as num?)?.toInt(),
+      gasLimit: (json['gasLimit'] as num?)?.toInt(),
+      gasPrice: json['gasPrice'] as String?,
+      maxPriorityFeePerGas: json['maxPriorityFeePerGas'] as String?,
       fee: json['fee'] != null ? Amount.fromJson(json['fee']) : null,
+      maxFee: json['maxFee'] != null ? Amount.fromJson(json['maxFee']) : null,
+      energyEstimate: (json['energyEstimate'] as num?)?.toInt(),
+      feeLimit: (json['feeLimit'] as num?)?.toInt(),
       logs: (json['logs'] as List?)?.whereType<String>().toList(),
       unitsConsumed: (json['unitsConsumed'] as num?)?.toInt(),
       bitcoinInputs: parseIOs(json['bitcoinInputs']),
       bitcoinOutputs: parseIOs(json['bitcoinOutputs']),
       bitcoinFee: (json['bitcoinFee'] as num?)?.toInt(),
+      bitcoinFeeRate: (json['bitcoinFeeRate'] as num?)?.toInt(),
       bitcoinChange: (json['bitcoinChange'] as num?)?.toInt(),
       bitcoinVSize: (json['bitcoinVSize'] as num?)?.toInt(),
     );
@@ -186,6 +245,7 @@ class TransactionSimulation {
   bool get isEvm => chain == 'evm';
   bool get isSolana => chain == 'solana';
   bool get isBitcoin => chain == 'bitcoin';
+  bool get isTron => chain == 'tron';
 }
 
 /// One observable transfer the simulated tx will cause. Sourced from
@@ -193,7 +253,7 @@ class TransactionSimulation {
 /// Approval event and every value-carrying CALL / CREATE at any depth.
 class Effect {
   /// `native_transfer` | `erc20_transfer` | `erc20_approve` |
-  /// `spl_transfer`.
+  /// `spl_transfer` | `trc20_transfer`.
   final String type;
 
   /// ERC-20 token contract address, or the SPL mint. Empty for native
@@ -315,8 +375,9 @@ class WarningSeverity {
 /// - `recipient_is_contract` (severity `warn`) — EVM: sending native
 ///   currency to a contract address. Funds can be permanently lost
 ///   if the contract has no payable fallback.
-/// - `recipient_new_account` (severity `info`) — Solana: recipient
-///   account doesn't exist yet and will be created by this transfer.
+/// - `recipient_new_account` (severity `info`) — Solana / Tron: recipient
+///   account doesn't exist yet and will be created by this transfer
+///   (on Tron that costs an extra 1 TRX, included in the fee).
 /// - `erc20_approve_unlimited` (severity `warn`) — EVM: approve call
 ///   grants effectively unlimited allowance (top bit set). Classic
 ///   drainer vector.

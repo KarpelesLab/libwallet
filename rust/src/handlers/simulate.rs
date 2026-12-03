@@ -36,13 +36,13 @@ pub async fn simulate_impl(env: &Env, params: &Value) -> ApiResult {
     let tx = params.get("Transaction").unwrap_or(params);
     let np = with_tx_network(env, params, tx);
     match tx_chain(env, &np, tx)? {
-        // Decode-from-raw only (no RPC); the UTXO dry-run preview follows.
-        "bitcoin" => Ok(simulate_bitcoin(tx)),
+        "bitcoin" => simulate_bitcoin(env, &np, tx).await,
         "evm" => {
             let rpc = super::resolve_rpc_for_kind(env, &np, "evm")?;
             Ok(simulate_evm(&rpc, tx).await)
         }
         "solana" => simulate_solana(env, &np, tx).await,
+        "tron" => simulate_tron(env, &np, tx).await,
         other => Err(ApiError::new(400, format!("Transaction:simulate is not supported for {other}"))),
     }
 }
@@ -118,68 +118,403 @@ pub(crate) fn tx_account(env: &Env, tx: &Value) -> Result<crate::models::account
     }
 }
 
-/// Bitcoin simulate: decode the built `raw` tx into its inputs/outputs (Go
-/// `simulateBitcoin`, decode-from-raw path). The UTXO dry-run preview (no raw)
-/// needs the build machinery and is deferred; here we surface the native
-/// transfer decode or, when `raw` is present, the on-wire shape.
+/// Bitcoin-family simulate (bitcoin, litecoin, bitcoin-cash, dogecoin,
+/// monacoin: the chain is the network's).
 ///
-/// The two are exclusive. `to`/`amount` describe a transfer still to be built;
-/// once `raw` is given, the bytes are what would be signed and nothing ties
-/// them to those fields — echoing them as `decodedMethod: native_transfer`
-/// would label whatever the raw tx does as that benign transfer. With `raw`
-/// only what is read from it (inputs, outputs, size) is reported.
-fn simulate_bitcoin(tx: &Value) -> Value {
+/// Without `raw`, a dry run of the transfer `to`/`amount` describes: the
+/// account's UTXOs are selected, priced and given change by the same planner
+/// `Transaction:signAndSend` signs with, at the same fee rate (`bitcoinFeeRate`,
+/// else the node's estimate for `priorityLevel`). Returns the planned inputs
+/// and outputs, `bitcoinFee`/`bitcoinChange`/`bitcoinVSize`/`bitcoinFeeRate`,
+/// and `fee` as an Amount. A spend the wallet can't fund comes back with
+/// `willRevert` and the reason.
+///
+/// With `raw`, only what is read from the bytes is reported — nothing ties them
+/// to `to`/`amount`, and echoing those as `decodedMethod: native_transfer` would
+/// label whatever the raw tx does as that benign transfer. The fee is the
+/// inputs' value (looked up among the `from` account's UTXOs) less the
+/// outputs', when every input is found there; else the caller's `fee`.
+async fn simulate_bitcoin(env: &Env, params: &Value, tx: &Value) -> ApiResult {
     let mut out = json!({ "chain": "bitcoin" });
     let Some(raw) = tx.get("raw").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
         let to = tx.get("to").and_then(Value::as_str).unwrap_or("");
-        if !to.is_empty() {
-            if let Some(amt) = amount_bigint(tx.get("amount")) {
-                out["decodedMethod"] = json!("native_transfer");
-                out["decodedArgs"] = json!({ "to": to, "amount": amount_string(tx.get("amount"), &amt) });
-            }
-        }
-        return out;
+        let Some(amt) = amount_bigint(tx.get("amount")).filter(|_| !to.is_empty()) else {
+            return Ok(out);
+        };
+        out["decodedMethod"] = json!("native_transfer");
+        out["decodedArgs"] = json!({ "to": to, "amount": amount_string(tx.get("amount"), &amt) });
+        bitcoin_dry_run(env, params, tx, to, &amt, &mut out).await?;
+        return Ok(out);
     };
     let Some(raw) = decode_tx_bytes(raw) else {
         out["willRevert"] = json!(true);
         out["revertReason"] = json!("bitcoin tx raw is not base64 or 0x-hex");
-        return out;
+        return Ok(out);
     };
 
-    match outscript::btctx::BtcTx::from_bytes(&raw) {
-        Ok(btx) => {
-            let outputs: Vec<Value> = btx
-                .outputs
-                .iter()
-                .map(|o| json!({ "amount": o.amount.0, "script": hex_lower(&o.script) }))
-                .collect();
-            let inputs: Vec<Value> = btx
-                .inputs
-                .iter()
-                .map(|i| json!({ "txid": hex_lower(&i.txid), "vout": i.vout }))
-                .collect();
-            if !outputs.is_empty() {
-                out["bitcoinOutputs"] = json!(outputs);
-            }
-            if !inputs.is_empty() {
-                out["bitcoinInputs"] = json!(inputs);
-            }
-            // Fee is only known when the caller carried it (per-input amounts
-            // need a prev-tx lookup we don't do here — matches Go).
-            if let Some(fee) = amount_bigint(tx.get("fee")) {
-                if let Ok(f) = (&fee).try_into() {
-                    let f: i64 = f;
-                    out["bitcoinFee"] = json!(f);
-                }
-            }
-            out["bitcoinVSize"] = json!(raw.len());
-        }
+    let btx = match outscript::btctx::BtcTx::from_bytes(&raw) {
+        Ok(btx) => btx,
         Err(e) => {
             out["willRevert"] = json!(true);
             out["revertReason"] = json!(format!("decode btc tx: {e}"));
+            return Ok(out);
+        }
+    };
+    let outputs: Vec<Value> = btx.outputs.iter().map(|o| json!({ "amount": o.amount.0, "script": hex_lower(&o.script) })).collect();
+    let inputs: Vec<Value> = btx.inputs.iter().map(|i| json!({ "txid": hex_lower(&i.txid), "vout": i.vout })).collect();
+    if !outputs.is_empty() {
+        out["bitcoinOutputs"] = json!(outputs);
+    }
+    if !inputs.is_empty() {
+        out["bitcoinInputs"] = json!(inputs);
+    }
+    out["bitcoinVSize"] = json!(raw.len());
+    let looked_up = match raw_bitcoin_inputs_value(env, params, tx, &btx).await {
+        Some(total_in) => {
+            let total_out = btx.outputs.iter().try_fold(0u64, |acc, o| acc.checked_add(o.amount.0));
+            total_out.and_then(|o| total_in.checked_sub(o))
+        }
+        None => None,
+    };
+    let fee = looked_up.or_else(|| amount_bigint(tx.get("fee")).and_then(|f| u64::try_from(&f).ok()));
+    if let Some(fee) = fee {
+        out["bitcoinFee"] = json!(fee);
+        out["fee"] = json!(crate::Amount::new_raw(BigInt::from(fee), BTC_DECIMALS));
+    }
+    Ok(out)
+}
+
+/// Every Bitcoin-family coin libwallet sends has 8 decimals.
+const BTC_DECIMALS: i64 = 8;
+
+/// The account, network, RPC and spendable UTXOs a Bitcoin-family preview
+/// works from.
+async fn bitcoin_utxos(
+    env: &Env,
+    params: &Value,
+    tx: &Value,
+) -> Result<(crate::models::account::Account, crate::models::network::Network, String, Result<Vec<crate::bitcoin::DiscoveredUtxo>, String>), ApiError> {
+    let account = tx_account(env, tx)?;
+    if account.kind != "bitcoin" {
+        return Err(ApiError::new(400, format!("from account is {}, not bitcoin", account.kind)));
+    }
+    let net = super::network_for_kind(env, params, "bitcoin")?;
+    let rpc = super::resolve_rpc_for_kind(env, params, "bitcoin")?;
+    let xpub = account.xpub().map_err(ApiError::internal)?;
+    let utxos = match crate::rpc::call_async(&rpc, "modchain_assets", json!([xpub])).await {
+        Ok(raw) => crate::bitcoin::parse_native_utxos(&raw).map_err(|e| e.to_string()),
+        Err(e) => Err(format!("cannot list the account's coins: {e}")),
+    };
+    Ok((account, net, rpc, utxos))
+}
+
+/// The dry run of a Bitcoin-family transfer of `amount` satoshi to `to`.
+async fn bitcoin_dry_run(env: &Env, params: &Value, tx: &Value, to: &str, amount: &BigInt, out: &mut Value) -> Result<(), ApiError> {
+    let (account, net, rpc, utxos) = bitcoin_utxos(env, params, tx).await?;
+    let chain = net.chain_id.as_str();
+    let fail = |out: &mut Value, reason: String| {
+        out["willRevert"] = json!(true);
+        out["revertReason"] = json!(reason);
+    };
+    // The recipient must be an address of this chain, as the signer requires.
+    let mut probe = outscript::btctx::BtcTx::default();
+    if let Err(e) = crate::bitcoin::add_chain_output(&mut probe, chain, to, 0) {
+        fail(out, e.to_string());
+        return Ok(());
+    }
+    let Ok(want) = u64::try_from(amount) else {
+        fail(out, "amount exceeds representable u64 satoshis".into());
+        return Ok(());
+    };
+    let utxos = match utxos {
+        Ok(u) => u,
+        Err(e) => {
+            fail(out, e);
+            return Ok(());
+        }
+    };
+    let fee_rate = bitcoin_fee_rate(&rpc, tx).await;
+    out["bitcoinFeeRate"] = json!(fee_rate);
+    // The plan Transaction:signAndSend signs: the same outputs, coin control
+    // and fee rate.
+    let spend = crate::bitcoin::Spend::Outputs(vec![(to.to_owned(), want)]);
+    let plan = match crate::bitcoin::plan_transfer(&account, chain, None, &spend, fee_rate, &utxos, &coin_control(tx)) {
+        Ok(p) => p,
+        Err(e) => {
+            fail(out, e.to_string());
+            return Ok(());
+        }
+    };
+    let inputs: Vec<Value> = plan
+        .inputs
+        .iter()
+        .map(|i| {
+            let (txid, vout) = i.utxo.txo.rsplit_once(':').map(|(t, v)| (t, v.parse::<u32>().unwrap_or(0))).unwrap_or((i.utxo.txo.as_str(), 0));
+            json!({ "txid": txid, "vout": vout, "amount": i.utxo.amount_sats, "path": i.utxo.path, "address": i.address })
+        })
+        .collect();
+    let outputs: Vec<Value> = plan
+        .outputs
+        .iter()
+        .map(|o| match &o.path {
+            Some(path) => json!({ "address": o.address, "amount": o.amount, "path": path }),
+            None => json!({ "address": o.address, "amount": o.amount }),
+        })
+        .collect();
+    out["willRevert"] = json!(false);
+    out["bitcoinInputs"] = json!(inputs);
+    out["bitcoinOutputs"] = json!(outputs);
+    out["bitcoinFee"] = json!(plan.fee);
+    out["bitcoinChange"] = json!(plan.change());
+    out["bitcoinVSize"] = json!(plan.vsize);
+    out["fee"] = json!(crate::Amount::new_raw(BigInt::from(plan.fee), BTC_DECIMALS));
+    Ok(())
+}
+
+/// The coin control a Bitcoin-family `Transaction` asks for: `utxos` names
+/// the outputs to spend (all of them, and no other), `excludeUtxos` the ones
+/// to leave alone. Shared with `Transaction:signAndSend`.
+pub(crate) fn coin_control(tx: &Value) -> crate::bitcoin::CoinControl {
+    let refs = |key: &str| -> Vec<String> {
+        tx.get(key)
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(Value::as_str).map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()).collect())
+            .unwrap_or_default()
+    };
+    crate::bitcoin::CoinControl { inputs: refs("utxos"), exclude: refs("excludeUtxos"), confirmed_only: false }
+}
+
+/// The total value of a raw tx's inputs, when every one is a UTXO of the
+/// `from` account (None otherwise, or when there's no account to look in).
+async fn raw_bitcoin_inputs_value(env: &Env, params: &Value, tx: &Value, btx: &outscript::btctx::BtcTx) -> Option<u64> {
+    if btx.inputs.is_empty() {
+        return None;
+    }
+    let (_, _, _, utxos) = bitcoin_utxos(env, params, tx).await.ok()?;
+    let utxos = utxos.ok()?;
+    btx.inputs.iter().try_fold(0u64, |acc, i| {
+        let u = utxos.iter().find(|u| crate::bitcoin::parse_txo_ref(&u.txo).ok() == Some((i.txid, i.vout)))?;
+        acc.checked_add(u.amount_sats)
+    })
+}
+
+/// The fee rate a Bitcoin-family send pays, in sat/vB (shared with
+/// `Transaction:signAndSend`): the pinned `bitcoinFeeRate` when > 0, else the
+/// node's `estimatesmartfee` for a `priorityLevel`-derived confirmation target
+/// (high 1, medium 3, else 6 blocks), else 10 sat/vB.
+pub(crate) async fn bitcoin_fee_rate(rpc: &str, tx: &Value) -> u64 {
+    if let Some(r) = tx.get("bitcoinFeeRate").and_then(Value::as_u64).filter(|r| *r > 0) {
+        return r;
+    }
+    let target = match tx.get("priorityLevel").and_then(Value::as_str).unwrap_or("") {
+        "high" => 1,
+        "medium" => 3,
+        _ => 6,
+    };
+    if let Ok(v) = crate::rpc::call_async(rpc, "estimatesmartfee", json!([target])).await {
+        // feerate is in coin/kvB: sat/vB = feerate × 1e8 / 1000.
+        if let Some(fr) = v.get("feerate").and_then(Value::as_f64) {
+            let sat_vb = (fr * 100_000.0).ceil() as u64;
+            if sat_vb > 0 {
+                return sat_vb;
+            }
         }
     }
-    out
+    10
+}
+
+/// The gas price an EVM send signs with (shared with `Transaction:signAndSend`).
+pub(crate) struct EvmFees {
+    /// Wei per gas, decimal: `maxFeePerGas` (EIP-1559) or `gasPrice` (legacy).
+    pub max_fee: String,
+    /// The EIP-1559 tip, decimal wei ("0" for legacy).
+    pub max_priority: String,
+    pub eip1559: bool,
+}
+
+/// The tx's pinned fee fields, else the node's: EIP-1559 when `format` is
+/// `eip1559` or `maxFeePerGas` is set (max fee `eth_gasPrice`, tip
+/// `eth_maxPriorityFeePerGas` or 1.5 gwei), legacy `gasPrice` otherwise.
+pub(crate) async fn evm_fees(rpc: &str, tx: &Value) -> Result<EvmFees, ApiError> {
+    let pinned = |k: &str| tx.get(k).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned);
+    let eip1559 = tx.get("format").and_then(Value::as_str) == Some("eip1559") || tx.get("maxFeePerGas").is_some();
+    if eip1559 {
+        let max_fee = match pinned("maxFeePerGas") {
+            Some(f) => f,
+            None => rpc_hex_dec(rpc, "eth_gasPrice").await?,
+        };
+        let max_priority = match pinned("maxPriorityFeePerGas") {
+            Some(t) => t,
+            None => rpc_hex_dec(rpc, "eth_maxPriorityFeePerGas").await.unwrap_or_else(|_| "1500000000".into()),
+        };
+        return Ok(EvmFees { max_fee, max_priority, eip1559 });
+    }
+    let max_fee = match pinned("gasPrice") {
+        Some(p) => p,
+        None => rpc_hex_dec(rpc, "eth_gasPrice").await?,
+    };
+    Ok(EvmFees { max_fee, max_priority: "0".into(), eip1559 })
+}
+
+/// A no-argument RPC returning a 0x-hex quantity, as a decimal string.
+async fn rpc_hex_dec(rpc: &str, method: &str) -> Result<String, ApiError> {
+    let out = crate::rpc::call_async(rpc, method, json!([])).await.map_err(ApiError::internal)?;
+    let hex = out.as_str().ok_or_else(|| ApiError::new(502, format!("{method}: not a string")))?;
+    hex_bigint(hex).map(|n| n.to_string()).ok_or_else(|| ApiError::new(502, format!("{method}: bad hex {hex}")))
+}
+
+/// Tron simulate: the TRX or TRC-20 transfer `Transaction:signAndSend` would
+/// make (same asset resolution), priced without signing. TRX: the bandwidth
+/// fee when the account has no free bandwidth left, plus the account-creation
+/// fee when the recipient has never been seen. TRC-20: the call is run with
+/// `triggerconstantcontract`, its energy beyond the account's own priced at the
+/// chain's `getEnergyFee`, plus bandwidth. `fee` is that estimate; `maxFee` is
+/// what the transaction may burn at most (TRC-20: its `feeLimit` plus
+/// bandwidth). When the node can't run the call, `fee` is `maxFee`.
+async fn simulate_tron(env: &Env, params: &Value, tx: &Value) -> ApiResult {
+    use crate::tron;
+    let rpc = super::resolve_rpc_for_kind(env, params, "tron")?;
+    let net = super::network_for_kind(env, params, "tron")?;
+    let account = tx_account(env, tx)?;
+    let mut out = json!({ "chain": "tron", "willRevert": false });
+    let to = tx.get("to").and_then(Value::as_str).filter(|s| !s.is_empty()).ok_or_else(|| ApiError::new(400, "to is required"))?;
+    let to = match tron::normalize_address(to) {
+        Ok(t) => t,
+        Err(e) => {
+            out["willRevert"] = json!(true);
+            out["revertReason"] = json!(e.to_string());
+            return Ok(out);
+        }
+    };
+    let post = |method: &'static str, body: Value| {
+        let rpc = rpc.clone();
+        async move { tron::post_async(&rpc, method, &body).await }
+    };
+    let resource = post("getaccountresource", tron::account_body(&account.address)).await.unwrap_or(Value::Null);
+    let params_reply = post("getchainparameters", json!({})).await.unwrap_or(Value::Null);
+    let per_byte = tron::chain_parameter(&params_reply, "getTransactionFee").unwrap_or(tron::BANDWIDTH_SUN_PER_BYTE);
+    let sun = |n: u64| crate::Amount::new_raw(BigInt::from(n), tron::TRX_DECIMALS);
+
+    let asset = tx.get("asset").and_then(Value::as_str).unwrap_or("");
+    match resolve_token_asset(env, &net, asset)? {
+        None => {
+            let is_max = tx.get("amount").and_then(|v| serde_json::from_value::<crate::Amount>(v.clone()).ok()).is_some_and(|a| a.is_max());
+            let amount = if is_max { None } else { Some(amount_bigint(tx.get("amount")).ok_or_else(|| ApiError::new(400, "amount is required"))?) };
+            let mut fee = 0;
+            if tron::free_bandwidth(&resource) < 300 {
+                fee += tron::TRANSFER_BANDWIDTH_SUN;
+            }
+            let exists = post("getaccount", tron::account_body(&to)).await.map(|v| tron::account_exists(&v)).unwrap_or(true);
+            if !exists {
+                fee += tron::NEW_ACCOUNT_SUN;
+                out["warnings"] = json!([{
+                    "code": "recipient_new_account",
+                    "severity": "info",
+                    "message": "The recipient account does not exist yet; this transfer activates it, which costs an extra 1 TRX.",
+                    "field": "to",
+                }]);
+            }
+            out["fee"] = json!(sun(fee));
+            out["maxFee"] = json!(sun(fee));
+            let balance = post("getaccount", tron::account_body(&account.address)).await.ok().map(|a| tron::parse_balance(&a));
+            // MAX sends the balance less the fee, as the signer resolves it.
+            let amount = match (amount, balance) {
+                (Some(a), _) => a,
+                (None, Some(b)) => BigInt::from(b.saturating_sub(fee)),
+                (None, None) => {
+                    out["willRevert"] = json!(true);
+                    out["revertReason"] = json!("cannot resolve MAX amount: the account balance is unavailable");
+                    return Ok(out);
+                }
+            };
+            if balance.is_some_and(|b| amount.sign() != num_bigint::Sign::Plus || amount.clone() + BigInt::from(fee) > BigInt::from(b)) {
+                out["willRevert"] = json!(true);
+                out["revertReason"] = json!("insufficient TRX balance for the amount plus the network fee");
+            }
+            let shown = if is_max { crate::Amount::new_raw(amount.clone(), tron::TRX_DECIMALS).to_string() } else { amount_string(tx.get("amount"), &amount) };
+            out["decodedMethod"] = json!("native_transfer");
+            out["decodedArgs"] = json!({ "to": to, "amount": shown });
+            out["effects"] = json!([{ "type": "native_transfer", "from": account.address, "to": to, "amount": amount.to_string() }]);
+        }
+        Some(token) => {
+            if token.kind != "trc20" {
+                return Err(ApiError::new(400, format!("token type {} cannot be sent on tron", token.kind)));
+            }
+            let units = amount_bigint(tx.get("amount")).ok_or_else(|| ApiError::new(400, "amount is required"))?;
+            let amount = u128::try_from(&units).map_err(|_| ApiError::new(400, "amount out of range"))?;
+            let fee_limit = tx.get("feeLimit").and_then(Value::as_u64).unwrap_or(tron::DEFAULT_TRC20_FEE_LIMIT);
+            let bandwidth = if tron::free_bandwidth(&resource) < tron::TRC20_TRANSFER_BYTES { tron::TRC20_TRANSFER_BYTES * per_byte } else { 0 };
+            let contract = token.address.clone();
+            out["decodedMethod"] = json!("trc20_transfer");
+            out["decodedArgs"] = json!({ "token": contract, "to": to, "amount": units.to_string() });
+            out["effects"] = json!([{ "type": "trc20_transfer", "token": contract, "from": account.address, "to": to, "amount": units.to_string() }]);
+            out["feeLimit"] = json!(fee_limit);
+            let max_fee = fee_limit.saturating_add(bandwidth);
+            out["maxFee"] = json!(sun(max_fee));
+            let param = tron::trc20_transfer_param(&to, amount).map_err(|e| ApiError::new(400, e.to_string()))?;
+            let body = tron::constant_call_body(&account.address, &contract, "transfer(address,uint256)", &param);
+            let estimate = match post("triggerconstantcontract", body).await {
+                Ok(reply) => match tron::parse_constant_result(&reply) {
+                    Ok(_) => reply.get("energy_used").and_then(Value::as_u64),
+                    Err(e) => {
+                        out["willRevert"] = json!(true);
+                        out["revertReason"] = json!(e.to_string());
+                        None
+                    }
+                },
+                Err(_) => None,
+            };
+            let energy_fee = tron::chain_parameter(&params_reply, "getEnergyFee");
+            match (estimate, energy_fee) {
+                (Some(energy), Some(price)) => {
+                    out["energyEstimate"] = json!(energy);
+                    let burn = energy.saturating_sub(tron::free_energy(&resource)).saturating_mul(price);
+                    out["fee"] = json!(sun(burn.min(fee_limit).saturating_add(bandwidth)));
+                    if burn > fee_limit {
+                        out["willRevert"] = json!(true);
+                        out["revertReason"] = json!(format!("the transfer needs about {burn} sun of energy, above its feeLimit of {fee_limit}"));
+                    }
+                }
+                _ => out["fee"] = json!(sun(max_fee)),
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Resolve `asset` against the local Token table for a Tron send (port of Go
+/// `resolveTokenAsset`). Returns `None` for a native asset (empty / NATIVE /
+/// "*.NATIVE"); the token row for a `tok-…` XUID or a canonical
+/// "<type>.<chainId>.<contract>" key; and a 400 error when the asset is
+/// non-native but not resolvable (a caller mistake we surface at send time).
+pub(crate) fn resolve_token_asset(
+    env: &Env,
+    net: &crate::models::network::Network,
+    asset: &str,
+) -> Result<Option<crate::models::token::Token>, ApiError> {
+    if super::solana_build::is_native_asset(asset) {
+        return Ok(None);
+    }
+    // XUID shape ("tok-…") — look up by id.
+    if xuid::Xuid::parse_prefix(asset, "tok").is_ok() {
+        return crate::models::token::fetch(env, asset)
+            .map_err(ApiError::internal)?
+            .map(Some)
+            .ok_or_else(|| ApiError::new(400, format!("token {asset} not found")));
+    }
+    // Canonical "<type>.<chainId>.<addr>" — the part after the second dot is the
+    // on-chain contract address.
+    let parts: Vec<&str> = asset.splitn(3, '.').collect();
+    if parts.len() != 3 || parts[2].is_empty() {
+        return Err(ApiError::new(
+            400,
+            format!("asset {asset:?} is not a recognised key (expected a tok-… XUID or \"<type>.<chainId>.<addr>\")"),
+        ));
+    }
+    crate::models::token::lookup_by_mint(env, &net.id, parts[2])
+        .map_err(ApiError::internal)?
+        .map(Some)
+        .ok_or_else(|| ApiError::new(400, format!("token {} not registered on network {}", parts[2], net.id)))
 }
 
 /// Solana simulate (Go `simulateSolana`). A tx carrying built `raw` bytes is
@@ -322,6 +657,8 @@ async fn simulate_evm(rpc: &str, tx: &Value) -> Value {
     let mut will_revert = false;
     let mut revert_reason = String::new();
     let mut gas_estimate: u64 = 0;
+    // What eth_estimateGas answered: the gas limit the signer would use.
+    let mut gas_limit_estimate: Option<u64> = None;
     let mut effects: Vec<Value> = Vec::new();
 
     // Prefer callTracer for the full effect tree + revert.
@@ -348,6 +685,7 @@ async fn simulate_evm(rpc: &str, tx: &Value) -> Value {
                 if let Ok(g) = crate::rpc::call_async(rpc, "eth_estimateGas", json!([call])).await {
                     if let Some(g) = g.as_str().and_then(hex_u64) {
                         gas_estimate = g;
+                        gas_limit_estimate = Some(g);
                     }
                 }
                 if let Some(eff) = effect_from_decoded(from, &decoded_method, &decoded_args) {
@@ -369,6 +707,40 @@ async fn simulate_evm(rpc: &str, tx: &Value) -> Value {
     }
 
     let warnings = evm_warnings(rpc, tx, &evm_call, &data_hex).await;
+
+    // The fee: the gas limit the signer would set (the pinned `gas`, else
+    // eth_estimateGas) at the gas price it would sign with. EIP-1559 txs pay
+    // at most this (base fee + tip ≤ maxFeePerGas); legacy pay it per gas used.
+    let pinned_gas = tx.get("gas").and_then(Value::as_u64).filter(|g| *g > 0);
+    let gas_limit = match pinned_gas.or(gas_limit_estimate) {
+        Some(g) => Some(g),
+        None if will_revert => None,
+        None => {
+            let mut est = json!({ "to": to, "data": format!("0x{data_hex}") });
+            for k in ["from", "value"] {
+                if let Some(v) = call.get(k) {
+                    est[k] = v.clone();
+                }
+            }
+            match crate::rpc::call_async(rpc, "eth_estimateGas", json!([est])).await {
+                Ok(g) => g.as_str().and_then(hex_u64),
+                Err(_) => (gas_estimate > 0).then_some(gas_estimate),
+            }
+        }
+    };
+    let mut fee_fields = serde_json::Map::new();
+    if let Some(limit) = gas_limit {
+        if let Ok(fees) = evm_fees(rpc, tx).await {
+            if let Some(price) = BigInt::parse_bytes(fees.max_fee.as_bytes(), 10) {
+                fee_fields.insert("gasLimit".into(), json!(limit));
+                fee_fields.insert("gasPrice".into(), json!(fees.max_fee));
+                if fees.eip1559 {
+                    fee_fields.insert("maxPriorityFeePerGas".into(), json!(fees.max_priority));
+                }
+                fee_fields.insert("fee".into(), json!(crate::Amount::new_raw(price * BigInt::from(limit), 18)));
+            }
+        }
+    }
 
     // Assemble the SimulationResult with Go's omitempty semantics.
     let mut out = json!({ "chain": "evm", "willRevert": will_revert });
@@ -392,6 +764,9 @@ async fn simulate_evm(rpc: &str, tx: &Value) -> Value {
     }
     if gas_estimate > 0 {
         out["gasEstimate"] = json!(gas_estimate);
+    }
+    for (k, v) in fee_fields {
+        out[k] = v;
     }
     out
 }
@@ -1064,9 +1439,10 @@ mod tests {
         assert_eq!(out["bitcoinFee"], 1234);
         assert_eq!(out["bitcoinVSize"], 60);
 
-        // Without `raw` the fields describe the transfer to build.
-        let out = simulate(&env, &json!({ "to": "1BvBMSEYstWetqTFn5Au4m4GFg7xJaNVN2", "amount": { "v": "100000000", "e": 0 } })).unwrap();
-        assert_eq!(out["decodedMethod"], "native_transfer");
+        // Without `raw` the transfer is dry-run from an account: none here.
+        crate::models::account::init(&env).unwrap();
+        let err = simulate(&env, &json!({ "to": "1BvBMSEYstWetqTFn5Au4m4GFg7xJaNVN2", "amount": { "v": "100000000", "e": 0 } })).unwrap_err();
+        assert_eq!(err.code, 400);
         // A `raw` that can't be read is a failure, not a fallback to the fields.
         let out = simulate(&env, &json!({ "to": "1BvBMSEYstWetqTFn5Au4m4GFg7xJaNVN2", "amount": "1", "raw": "0xzz" })).unwrap();
         assert!(out.get("decodedMethod").is_none(), "{out}");
@@ -1101,5 +1477,236 @@ mod tests {
         env.set_current("network", "net-sol").unwrap();
         let err = simulate(&env, &json!({ "to": "x", "amount": { "v": "1", "e": 0 } })).unwrap_err();
         assert_eq!(err.code, 400);
+    }
+
+    /// A node answering by route: JSON-RPC methods (`"method":"<m>"` in the
+    /// body; the reply wraps `result`) or Tron REST paths (`/wallet/<m> `, the
+    /// reply is the body as-is). Unrouted calls get a JSON-RPC error.
+    fn mock_routes(routes: Vec<(&'static str, String)>) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for conn in listener.incoming() {
+                let Ok(mut s) = conn else { break };
+                let mut req = Vec::new();
+                let mut buf = [0u8; 8192];
+                // Read the head and the whole body (Content-Length).
+                loop {
+                    let n = s.read(&mut buf).unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    req.extend_from_slice(&buf[..n]);
+                    let text = String::from_utf8_lossy(&req).into_owned();
+                    if let Some(head_end) = text.find("\r\n\r\n") {
+                        let len = text[..head_end]
+                            .lines()
+                            .find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap_or(0)))
+                            .unwrap_or(0);
+                        if req.len() >= head_end + 4 + len {
+                            break;
+                        }
+                    }
+                }
+                let text = String::from_utf8_lossy(&req).into_owned();
+                let body = routes
+                    .iter()
+                    .find_map(|(m, reply)| {
+                        if text.contains(&format!("/wallet/{m} ")) {
+                            Some(reply.clone())
+                        } else if text.contains(&format!(r#""method":"{m}""#)) {
+                            Some(format!(r#"{{"jsonrpc":"2.0","id":1,"result":{reply}}}"#))
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or_else(|| r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"no route"}}"#.to_owned());
+                let resp = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
+                let _ = s.write_all(resp.as_bytes());
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    // The fee is the gas limit the signer would set at the price it would sign
+    // with: eth_estimateGas × eth_gasPrice (or the pinned fields), in ETH.
+    #[test]
+    fn simulate_evm_reports_the_fee() {
+        let env = Env::init_memory().unwrap();
+        let to = "0x00000000000000000000000000000000000000bb";
+        let rpc = mock_routes(vec![
+            ("eth_call", r#""0x""#.into()),
+            ("eth_estimateGas", r#""0x5208""#.into()),
+            ("eth_gasPrice", r#""0x4a817c800""#.into()), // 20 gwei
+        ]);
+        let out = simulate(&env, &json!({ "type": "evm", "to": to, "value": "1", "RPC": rpc })).unwrap();
+        assert_eq!(out["willRevert"], false, "{out}");
+        assert_eq!(out["gasLimit"], 21000);
+        assert_eq!(out["gasPrice"], "20000000000");
+        assert_eq!((&out["fee"]["v"], &out["fee"]["e"]), (&json!("420000000000000"), &json!(18)), "{out}");
+
+        // Pinned gas and EIP-1559 fields are what gets signed, so what's priced.
+        let out = simulate(&env, &json!({ "type": "evm", "to": to, "value": "1", "gas": 30000, "maxFeePerGas": "1000000000", "maxPriorityFeePerGas": "1", "RPC": rpc })).unwrap();
+        assert_eq!(out["gasLimit"], 30000);
+        assert_eq!(out["gasPrice"], "1000000000");
+        assert_eq!(out["maxPriorityFeePerGas"], "1");
+        assert_eq!((&out["fee"]["v"], &out["fee"]["e"]), (&json!("30000000000000"), &json!(18)), "{out}");
+    }
+
+    fn bitcoin_account(env: &Env) -> crate::models::account::Account {
+        crate::models::account::init(env).unwrap();
+        let g: [u8; 33] = hex_bytes("0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798").unwrap().try_into().unwrap();
+        let xpub = crate::bitcoin::build_xpub(&g, &[7u8; 32]);
+        let a = crate::models::account::create_view_xpub(env, "btc", "bitcoin", &xpub).unwrap();
+        env.set_current("account", &a.id).unwrap();
+        a
+    }
+
+    // An unsigned Bitcoin-family transfer is dry-run with the signer's own
+    // planner: inputs, recipient + change outputs, fee and change.
+    #[test]
+    fn simulate_bitcoin_dry_run_plans_the_spend() {
+        let env = Env::init_memory().unwrap();
+        crate::models::network::init(&env).unwrap();
+        bitcoin_account(&env);
+        let big = format!("{}:0", "ab".repeat(32));
+        let small = format!("{}:3", "cd".repeat(32));
+        let assets = format!(
+            r#"{{"assets":[{{"asset":"NATIVE","txo":[
+                {{"txo":"{big}","amt":"0.0005","path":"m/0/0","script":"p2wpkh"}},
+                {{"txo":"{small}","amt":"0.0003","path":"m/1/2","script":"p2wpkh"}}]}}]}}"#
+        );
+        let rpc = mock_routes(vec![("modchain_assets", assets), ("estimatesmartfee", r#"{"feerate":0.00002}"#.into())]);
+        let to = "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4";
+        let sim = |amount: &str| simulate(&env, &json!({ "type": "bitcoin_transfer", "to": to, "amount": { "v": amount, "e": 0 }, "RPC": rpc })).unwrap();
+
+        let out = sim("60000");
+        assert_eq!(out["willRevert"], false, "{out}");
+        assert_eq!(out["decodedMethod"], "native_transfer");
+        assert_eq!(out["bitcoinFeeRate"], 2);
+        // Both coins (largest first): 11 + 2×31 + 2×68 = 209 vB at 2 sat/vB.
+        assert_eq!(out["bitcoinVSize"], 209);
+        assert_eq!(out["bitcoinFee"], 418);
+        assert_eq!(out["bitcoinChange"], 80_000 - 60_000 - 418);
+        assert_eq!((&out["fee"]["v"], &out["fee"]["e"]), (&json!("418"), &json!(8)), "{out}");
+        assert_eq!(out["bitcoinInputs"][0]["txid"], "ab".repeat(32));
+        assert_eq!(out["bitcoinInputs"][0]["amount"], 50_000);
+        assert_eq!(out["bitcoinInputs"][1]["path"], "m/1/2");
+        assert!(out["bitcoinInputs"][0]["address"].as_str().unwrap().starts_with("bc1q"), "{out}");
+        assert_eq!(out["bitcoinOutputs"][0]["address"], to);
+        assert_eq!(out["bitcoinOutputs"][0]["amount"], 60_000);
+        // Change goes to the next unused change index.
+        assert_eq!(out["bitcoinOutputs"][1]["path"], "m/1/3");
+        assert_eq!(out["bitcoinOutputs"][1]["amount"], 19_582);
+
+        // Change at or below dust is the miner's: one output, a bigger fee.
+        let out = sim("79300");
+        assert_eq!(out["bitcoinChange"], 0, "{out}");
+        assert_eq!(out["bitcoinFee"], 700);
+        assert_eq!(out["bitcoinOutputs"].as_array().unwrap().len(), 1);
+
+        // Coin control is honoured as the signer honours it.
+        let pinned = simulate(&env, &json!({ "type": "bitcoin_transfer", "to": to, "amount": "20000", "utxos": [small], "RPC": rpc })).unwrap();
+        assert_eq!(pinned["bitcoinInputs"].as_array().unwrap().len(), 1, "{pinned}");
+        assert_eq!(pinned["bitcoinInputs"][0]["txid"], "cd".repeat(32));
+        let excluded = simulate(&env, &json!({ "type": "bitcoin_transfer", "to": to, "amount": "20000", "excludeUtxos": [big], "RPC": rpc })).unwrap();
+        assert_eq!(excluded["bitcoinInputs"][0]["txid"], "cd".repeat(32), "{excluded}");
+
+        // What can't be funded, or goes to another chain's address, fails.
+        let out = sim("100000000");
+        assert_eq!(out["willRevert"], true);
+        assert!(out["revertReason"].as_str().unwrap().contains("insufficient funds"), "{out}");
+        let out = simulate(&env, &json!({ "type": "bitcoin_transfer", "to": "ltc1qg42tkwuuxefutzxezdkdel39gfstuap288mfea", "amount": "1000", "RPC": rpc })).unwrap();
+        assert_eq!(out["willRevert"], true, "{out}");
+        assert!(out.get("fee").is_none());
+    }
+
+    // A built raw tx's fee is its inputs (the account's coins) less its outputs.
+    #[test]
+    fn simulate_bitcoin_raw_fee_from_the_accounts_coins() {
+        let env = Env::init_memory().unwrap();
+        crate::models::network::init(&env).unwrap();
+        bitcoin_account(&env);
+        let mut txid = [0u8; 32];
+        txid[0] = 0x12;
+        txid[31] = 0x34;
+        let txid_hex = hex_lower(&txid);
+        let assets = format!(r#"{{"assets":[{{"asset":"NATIVE","txo":[{{"txo":"{txid_hex}:1","amt":"0.001","path":"m/0/0","script":"p2wpkh"}}]}}]}}"#);
+        let rpc = mock_routes(vec![("modchain_assets", assets)]);
+        let mut btx = outscript::btctx::BtcTx { version: 2, ..Default::default() };
+        btx.inputs.push(outscript::btctx::BtcTxInput { txid, vout: 1, sequence: 0xffff_fffd, ..Default::default() });
+        btx.outputs.push(outscript::btctx::BtcTxOutput { amount: outscript::BtcAmount(99_000), n: 0, script: vec![0x51] });
+        let raw = format!("0x{}", hex_lower(&btx.to_bytes()));
+        let out = simulate(&env, &json!({ "type": "bitcoin_transfer", "raw": raw, "RPC": rpc })).unwrap();
+        assert_eq!(out["bitcoinInputs"][0]["txid"], txid_hex, "{out}");
+        assert_eq!(out["bitcoinFee"], 1_000, "{out}");
+
+        // An input that isn't the account's: no fee rather than a wrong one.
+        btx.inputs[0].vout = 0;
+        let raw = format!("0x{}", hex_lower(&btx.to_bytes()));
+        let out = simulate(&env, &json!({ "type": "bitcoin_transfer", "raw": raw, "RPC": rpc })).unwrap();
+        assert!(out.get("bitcoinFee").is_none() && out.get("fee").is_none(), "{out}");
+    }
+
+    fn tron_account(env: &Env) -> crate::models::account::Account {
+        crate::models::account::init(env).unwrap();
+        let a = crate::models::account::create_view(env, "trx", "tron", "TJCnKsPa7y5okkXvQAidZBzqx3QyQ6sxMW").unwrap();
+        env.set_current("account", &a.id).unwrap();
+        a
+    }
+
+    // Tron: TRX pays bandwidth (none free) and the activation of a new
+    // recipient; TRC-20 pays the energy the call needs beyond the account's.
+    #[test]
+    fn simulate_tron_reports_the_fee() {
+        let env = Env::init_memory().unwrap();
+        crate::models::network::init(&env).unwrap();
+        crate::models::token::init(&env).unwrap();
+        tron_account(&env);
+        let to = crate::tron::normalize_address(&format!("41{}", "11".repeat(20))).unwrap();
+        let to = to.as_str();
+        let usdt = "TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t";
+        let net = crate::models::network::network_id_for("tron", "mainnet");
+        env.exec(
+            r#"INSERT INTO "Token" ("Id","Name","Symbol","Address","Decimals","Type","Network","Logo","Memo","Created","Updated") VALUES ('tok-usdt','Tether','USDT',?1,6,'trc20',?2,'','','','')"#,
+            vec![SqlValue::Text(usdt.into()), SqlValue::Text(net)],
+        )
+        .unwrap();
+        let routes = |recipient: &str| {
+            mock_routes(vec![
+                ("getaccountresource", r#"{"freeNetLimit":600,"freeNetUsed":600,"EnergyLimit":10000,"EnergyUsed":0}"#.into()),
+                ("getchainparameters", r#"{"chainParameter":[{"key":"getTransactionFee","value":1000},{"key":"getEnergyFee","value":100}]}"#.into()),
+                ("triggerconstantcontract", r#"{"result":{"result":true},"energy_used":65000,"constant_result":["0000000000000000000000000000000000000000000000000000000000000001"]}"#.into()),
+                // Both the sender (balance) and the recipient read through getaccount.
+                ("getaccount", recipient.to_owned()),
+            ])
+        };
+        let sun = |v: &Value| {
+            assert_eq!(v["e"], 6, "fee {v}");
+            v["v"].as_str().unwrap_or_default().to_owned()
+        };
+
+        // An unseen recipient (`{}`): 0.3 TRX bandwidth + 1.1 TRX activation.
+        let rpc = routes("{}");
+        let out = simulate(&env, &json!({ "type": "tron_transfer", "network": "tron.mainnet", "to": to, "amount": "1000000", "RPC": rpc })).unwrap();
+        assert_eq!(out["chain"], "tron", "{out}");
+        assert!(out["fee"].is_object(), "{out}");
+        assert_eq!(sun(&out["fee"]), "1400000", "{out}");
+        assert_eq!(out["warnings"][0]["code"], "recipient_new_account");
+        // The sender's balance read the same `{}`: zero, so it can't be paid.
+        assert_eq!(out["willRevert"], true);
+
+        let rpc = routes(r#"{"address":"x","balance":5000000}"#);
+        let out = simulate(&env, &json!({ "type": "tron_transfer", "network": "tron.mainnet", "to": to, "amount": "1000000", "RPC": rpc })).unwrap();
+        assert_eq!(sun(&out["fee"]), "300000", "{out}");
+        assert_eq!(out["willRevert"], false);
+
+        // USDT: (65000 − 10000 own energy) × 100 sun + 350 bytes × 1000 sun.
+        let out = simulate(&env, &json!({ "type": "trc20_transfer", "network": "tron.mainnet", "asset": format!("tron.mainnet.{usdt}"), "to": to, "amount": "1000000", "RPC": rpc })).unwrap();
+        assert_eq!(out["decodedMethod"], "trc20_transfer", "{out}");
+        assert_eq!(out["energyEstimate"], 65000);
+        assert_eq!(sun(&out["fee"]), "5850000", "{out}");
+        assert_eq!(sun(&out["maxFee"]), "100350000");
+        assert_eq!(out["willRevert"], false);
     }
 }

@@ -136,6 +136,36 @@ pub fn account_exists(v: &Value) -> bool {
     v.get("address").is_some() || v.get("create_time").is_some()
 }
 
+/// The energy left from a `getaccountresource` reply (staked or delegated).
+pub fn free_energy(v: &Value) -> u64 {
+    let get = |k: &str| v.get(k).and_then(Value::as_u64).unwrap_or(0);
+    get("EnergyLimit").saturating_sub(get("EnergyUsed"))
+}
+
+/// A numeric chain parameter (`getEnergyFee`, `getTransactionFee`, …) from a
+/// `getchainparameters` reply.
+pub fn chain_parameter(v: &Value, key: &str) -> Option<u64> {
+    v.get("chainParameter")?
+        .as_array()?
+        .iter()
+        .find(|p| p.get("key").and_then(Value::as_str) == Some(key))?
+        .get("value")
+        .and_then(Value::as_u64)
+}
+
+/// Bandwidth (bytes) a TRC-20 `transfer` transaction takes, with margin.
+pub const TRC20_TRANSFER_BYTES: u64 = 350;
+
+/// Sun per bandwidth byte when the account has none left, unless the chain
+/// says otherwise (`getTransactionFee`).
+pub const BANDWIDTH_SUN_PER_BYTE: u64 = 1_000;
+
+/// The `transfer(address,uint256)` ABI parameters (calldata without the
+/// selector), for a `triggerconstantcontract` energy estimate.
+pub fn trc20_transfer_param(to: &str, amount: u128) -> Result<Vec<u8>> {
+    Ok(trc20_transfer_data(&parse_address(to)?, amount)[4..].to_vec())
+}
+
 /// The free bandwidth left today from a `getaccountresource` reply.
 pub fn free_bandwidth(v: &Value) -> u64 {
     let get = |k: &str| v.get(k).and_then(Value::as_u64).unwrap_or(0);

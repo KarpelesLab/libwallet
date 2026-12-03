@@ -75,12 +75,15 @@ class TransactionApi {
   }
 
   /// Simulate a transaction — returns a structured preview the approval
-  /// UI can show before the user signs. Per chain:
+  /// UI can show before the user signs. Every chain reports the network
+  /// [TransactionSimulation.fee] it can price, the way `signAndSend` will
+  /// sign. Per chain:
   ///
   /// - **EVM**: runs `eth_call` against the current network. On revert,
   ///   decodes the standard `Error(string)` payload into
-  ///   [TransactionSimulation.revertReason]. On success, attaches an
-  ///   `eth_estimateGas` result in [TransactionSimulation.gasEstimate].
+  ///   [TransactionSimulation.revertReason]. On success, reports the gas
+  ///   used ([TransactionSimulation.gasEstimate]) and the fee: the gas
+  ///   limit the signer sets × its gas price.
   ///   Call data is ABI-decoded for common shapes (ERC-20
   ///   transfer/approve) and surfaced as [decodedMethod] + [decodedArgs].
   /// - **Solana**: wraps `simulateTransaction`. Returns the program
@@ -91,9 +94,14 @@ class TransactionApi {
   ///   a mint asset — creating the recipient's token account when
   ///   needed) and also reports its [TransactionSimulation.fee],
   ///   `effects` and a `recipient_new_account` warning.
-  /// - **Bitcoin**: parses `tx.Raw` via outscript and returns decoded
-  ///   inputs / outputs so the UI can render "send X BTC to addr,
-  ///   change Y BTC back to self".
+  /// - **Bitcoin family** (BTC, LTC, BCH, DOGE, MONA — the `network`):
+  ///   an unsigned `to`/`amount` transfer is dry-run — the `from`
+  ///   account's coins are selected by the same planner the signer uses
+  ///   — returning inputs, the recipient and change outputs, the fee and
+  ///   fee rate, so the UI can render "send X BTC to addr, change Y BTC
+  ///   back to self, fee Z". A built `raw` tx is decoded instead.
+  /// - **Tron**: TRX and TRC-20 transfers, priced from bandwidth,
+  ///   recipient activation and (TRC-20) the energy the call needs.
   Future<TransactionSimulation> simulate(UnsignedTransaction tx) async {
     final data = await _conn.request('Transaction:simulate', 'POST', tx.toJson());
     return TransactionSimulation.fromJson(data as Map<String, dynamic>);

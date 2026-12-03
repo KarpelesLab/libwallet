@@ -12,7 +12,7 @@ use crate::Env;
 
 #[cfg(test)]
 use super::simulate::hex_bytes_strict as decode_hex;
-use super::simulate::{evm_call, EvmCall};
+use super::simulate::{evm_call, resolve_token_asset, EvmCall};
 use super::{ApiError, ApiResult};
 
 pub fn route(env: &Env, verb: &str, params: &Value) -> ApiResult {
@@ -278,26 +278,10 @@ pub fn sign_and_send(env: &Env, params: &Value) -> ApiResult {
         _ => rpc_hex_u64(&rpc, "eth_getTransactionCount", json!([account.address, "pending"]))?,
     };
 
-    let eip1559 = tx.get("format").and_then(Value::as_str) == Some("eip1559")
-        || tx.get("maxFeePerGas").is_some();
-    let (max_fee, max_priority, format) = if eip1559 {
-        let max_fee = tx.get("maxFeePerGas").and_then(Value::as_str).map(str::to_owned);
-        let max_fee = match max_fee {
-            Some(f) => f,
-            None => rpc_hex_bigint_dec(&rpc, "eth_gasPrice", json!([]))?,
-        };
-        let tip = match tx.get("maxPriorityFeePerGas").and_then(Value::as_str) {
-            Some(t) => t.to_owned(),
-            None => rpc_hex_bigint_dec(&rpc, "eth_maxPriorityFeePerGas", json!([])).unwrap_or_else(|_| "1500000000".into()),
-        };
-        (max_fee, tip, "eip1559")
-    } else {
-        let gp = match tx.get("gasPrice").and_then(Value::as_str) {
-            Some(p) if !p.is_empty() => p.to_owned(),
-            _ => rpc_hex_bigint_dec(&rpc, "eth_gasPrice", json!([]))?,
-        };
-        (gp, "0".to_string(), "legacy")
-    };
+    // The same fee resolution Transaction:simulate prices its preview with.
+    let super::simulate::EvmFees { max_fee, max_priority, eip1559 } =
+        crate::rt::block_on(super::simulate::evm_fees(&rpc, tx))?;
+    let format = if eip1559 { "eip1559" } else { "legacy" };
 
     let value_hex = format!("0x{:x}", value);
     let data_hex = format!("0x{}", data.iter().map(|b| format!("{b:02x}")).collect::<String>());
@@ -554,41 +538,6 @@ fn sign_and_send_solana(
     Ok(serde_json::to_value(&record).unwrap())
 }
 
-/// Resolve `asset` against the local Token table for a Tron send (port of Go
-/// `resolveTokenAsset`). Returns `None` for a native asset (empty / NATIVE /
-/// "*.NATIVE"); the token row for a `tok-…` XUID or a canonical
-/// "<type>.<chainId>.<contract>" key; and a 400 error when the asset is
-/// non-native but not resolvable (a caller mistake we surface at send time).
-fn resolve_token_asset(
-    env: &Env,
-    net: &crate::models::network::Network,
-    asset: &str,
-) -> Result<Option<crate::models::token::Token>, ApiError> {
-    if super::solana_build::is_native_asset(asset) {
-        return Ok(None);
-    }
-    // XUID shape ("tok-…") — look up by id.
-    if xuid::Xuid::parse_prefix(asset, "tok").is_ok() {
-        return crate::models::token::fetch(env, asset)
-            .map_err(ApiError::internal)?
-            .map(Some)
-            .ok_or_else(|| ApiError::new(400, format!("token {asset} not found")));
-    }
-    // Canonical "<type>.<chainId>.<addr>" — the part after the second dot is the
-    // on-chain contract address.
-    let parts: Vec<&str> = asset.splitn(3, '.').collect();
-    if parts.len() != 3 || parts[2].is_empty() {
-        return Err(ApiError::new(
-            400,
-            format!("asset {asset:?} is not a recognised key (expected a tok-… XUID or \"<type>.<chainId>.<addr>\")"),
-        ));
-    }
-    crate::models::token::lookup_by_mint(env, &net.id, parts[2])
-        .map_err(ApiError::internal)?
-        .map(Some)
-        .ok_or_else(|| ApiError::new(400, format!("token {} not registered on network {}", parts[2], net.id)))
-}
-
 /// Bitcoin `Transaction:signAndSend` (Go `buildBitcoinTx` + `broadcastBitcoinTx`,
 /// native transfer): auto-discover + select UTXOs for the account xpub, build and
 /// DKLs-sign each input, broadcast via `sendrawtransaction`, persist, and return
@@ -616,15 +565,7 @@ fn sign_and_send_bitcoin(
     let fee_rate = bitcoin_fee_rate(rpc, tx);
 
     let unlock = unlock_from_params(params)?;
-    // Manual coin selection: `utxos` names the outputs to spend (all of them,
-    // and no other); `excludeUtxos` the ones to leave alone.
-    let refs = |key: &str| -> Vec<String> {
-        tx.get(key)
-            .and_then(Value::as_array)
-            .map(|a| a.iter().filter_map(Value::as_str).map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()).collect())
-            .unwrap_or_default()
-    };
-    let control = crate::bitcoin::CoinControl { inputs: refs("utxos"), exclude: refs("excludeUtxos"), confirmed_only: false };
+    let control = super::simulate::coin_control(tx);
     let bad = |e: crate::Error| ApiError::new(400, e.to_string());
     let xpub = account.xpub().map_err(bad)?;
     let all = crate::bitcoin::list_utxos(rpc, &xpub).map_err(bad)?;
@@ -811,30 +752,9 @@ fn tx_amount_field(v: Option<&Value>) -> Option<crate::Amount> {
     amount_significand(Some(v)).map(|b| crate::Amount::new_raw(b, 0))
 }
 
-/// The bitcoin fee rate in sat/vB: the pinned `bitcoinFeeRate` when > 0, else an
-/// `estimatesmartfee` lookup against a `priorityLevel`-derived confirmation
-/// target, falling back to 10 sat/vB when the node can't estimate.
+/// The bitcoin fee rate in sat/vB (see [`super::simulate::bitcoin_fee_rate`]).
 fn bitcoin_fee_rate(rpc: &str, tx: &Value) -> u64 {
-    if let Some(r) = tx.get("bitcoinFeeRate").and_then(Value::as_u64) {
-        if r > 0 {
-            return r;
-        }
-    }
-    let target = match tx.get("priorityLevel").and_then(Value::as_str).unwrap_or("") {
-        "high" => 1,
-        "medium" => 3,
-        _ => 6,
-    };
-    if let Ok(v) = crate::rpc::call(rpc, "estimatesmartfee", json!([target])) {
-        // estimatesmartfee returns feerate in BTC/kvB; sat/vB = feerate * 1e8 / 1000.
-        if let Some(fr) = v.get("feerate").and_then(Value::as_f64) {
-            let sat_vb = (fr * 100_000.0).ceil() as u64;
-            if sat_vb > 0 {
-                return sat_vb;
-            }
-        }
-    }
-    10
+    crate::rt::block_on(super::simulate::bitcoin_fee_rate(rpc, tx))
 }
 
 /// Parse a `BigInt` into `u64`, `None` when negative or out of range.
@@ -866,15 +786,6 @@ fn rpc_hex_u64(rpc: &str, method: &str, params: Value) -> Result<u64, ApiError> 
     let hex = out.as_str().ok_or_else(|| ApiError::new(502, format!("{method}: not a string")))?;
     let hex = hex.strip_prefix("0x").unwrap_or(hex);
     u64::from_str_radix(hex, 16).map_err(|_| ApiError::new(502, format!("{method}: bad hex {hex}")))
-}
-
-/// Call an RPC returning a 0x-hex quantity and parse it as a decimal string.
-fn rpc_hex_bigint_dec(rpc: &str, method: &str, params: Value) -> Result<String, ApiError> {
-    let out = crate::rpc::call(rpc, method, params).map_err(ApiError::internal)?;
-    let hex = out.as_str().ok_or_else(|| ApiError::new(502, format!("{method}: not a string")))?;
-    let hex = hex.strip_prefix("0x").unwrap_or(hex);
-    let n = BigInt::parse_bytes(hex.as_bytes(), 16).ok_or_else(|| ApiError::new(502, format!("{method}: bad hex {hex}")))?;
-    Ok(n.to_string())
 }
 
 #[cfg(test)]

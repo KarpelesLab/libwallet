@@ -139,7 +139,7 @@ pub(crate) fn output_network(chain_id: &str) -> Result<&'static str> {
 }
 
 /// Add an output paying `address`, which must be an address of `chain_id`.
-fn add_chain_output(tx: &mut BtcTx, chain_id: &str, address: &str, sats: u64) -> Result<()> {
+pub(crate) fn add_chain_output(tx: &mut BtcTx, chain_id: &str, address: &str, sats: u64) -> Result<()> {
     let network = output_network(chain_id)?;
     tx.add_net_output(network, address, sats)
         .map_err(|e| Error::Env(format!("invalid {chain_id} address {address:?}: {e}")))
