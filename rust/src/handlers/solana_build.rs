@@ -165,10 +165,19 @@ pub(crate) async fn build_unsigned(
         .unwrap_or(false);
 
     let Some(token) = token else {
-        // Native SOL. A MAX send resolves to balance − fee − rent reserve, the
-        // same math as Transaction:maxSendable (Go `preflightSolanaNativeSend`).
+        // Native SOL, with the priority fee the caller set (computeUnitPrice,
+        // else priorityLevel). A MAX send resolves to balance − fee − rent
+        // reserve, the same math as Transaction:maxSendable (Go
+        // `preflightSolanaNativeSend`).
+        let cu_price = priority_price(rpc, tx, &[from, to]).await;
+        let cu_limit = match pinned_cu_limit(tx) {
+            Some(l) => l,
+            None if cu_price > 0 => NATIVE_TRANSFER_CU_LIMIT,
+            None => 0,
+        };
+        let fee = crate::solana_spl::fee_lamports(cu_limit, cu_price);
         let lamports = if amount_was_max {
-            crate::solana::resolve_max_lamports(rpc, &account.address, to_b58, native_fee_lamports(tx))
+            crate::solana::resolve_max_lamports(rpc, &account.address, to_b58, native_fee_lamports(tx).max(fee))
                 .await
                 .map_err(|e| ApiError::new(400, e.to_string()))?
         } else {
@@ -176,8 +185,8 @@ pub(crate) async fn build_unsigned(
         };
         let (blockhash, bh_b58) = recent_blockhash(rpc).await?;
         return Ok(UnsignedSolana {
-            message: crate::solana::build_transfer_message(&from, &to, lamports, &blockhash),
-            fee_lamports: crate::solana::SOLANA_BASE_FEE_LAMPORTS,
+            message: crate::solana::build_transfer_message_with_budget(&from, &to, lamports, &blockhash, cu_limit, cu_price),
+            fee_lamports: fee,
             amount: lamports,
             decimals: 9,
             amount_was_max,
@@ -219,15 +228,11 @@ pub(crate) async fn build_unsigned(
         .ok_or_else(|| ApiError::new(500, "failed to derive sender ATA"))?;
     let recipient_ata = crate::solana_spl::derive_ata(&to, &token.mint, &token.program)
         .ok_or_else(|| ApiError::new(500, "failed to derive recipient ATA"))?;
-    // A caller may pin computeUnitLimit / computeUnitPrice; otherwise the fixed
-    // SPL default limit (covers the ATA-create prelude) and no priority price.
-    let cu_limit = tx
-        .get("computeUnitLimit")
-        .and_then(Value::as_u64)
-        .map(|v| v as u32)
-        .filter(|v| *v > 0)
-        .unwrap_or(crate::solana_spl::SPL_DEFAULT_CU_LIMIT);
-    let cu_price = tx.get("computeUnitPrice").and_then(Value::as_u64).unwrap_or(0);
+    // A caller may pin computeUnitLimit / computeUnitPrice (or ask for a
+    // priorityLevel); otherwise the fixed SPL default limit (covers the
+    // ATA-create prelude) and no priority price.
+    let cu_limit = pinned_cu_limit(tx).unwrap_or(crate::solana_spl::SPL_DEFAULT_CU_LIMIT);
+    let cu_price = priority_price(rpc, tx, &[from, sender_ata, recipient_ata]).await;
     let (blockhash, bh_b58) = recent_blockhash(rpc).await?;
     let message = crate::solana_spl::build_spl_transfer_message(
         &from,
@@ -253,6 +258,56 @@ pub(crate) async fn build_unsigned(
         recipient_ata: Some(recipient_ata),
         blockhash: bh_b58,
     })
+}
+
+/// Compute units a native SOL transfer is given when it carries a priority
+/// fee and the caller set no limit: the transfer (~150 CU) and the two
+/// ComputeBudget instructions (~150 CU each), with room to spare. The priority
+/// fee is paid on the limit, so it is kept tight.
+pub(crate) const NATIVE_TRANSFER_CU_LIMIT: u32 = 1_000;
+
+/// The caller's `computeUnitLimit`, when set (> 0).
+fn pinned_cu_limit(tx: &Value) -> Option<u32> {
+    tx.get("computeUnitLimit").and_then(Value::as_u64).filter(|v| *v > 0).map(|v| v.min(u64::from(MAX_CU_LIMIT)) as u32)
+}
+
+/// The most compute units a transaction can ask for.
+const MAX_CU_LIMIT: u32 = 1_400_000;
+
+/// The priority fee (microlamports per CU) the caller set: `computeUnitPrice`
+/// when > 0; else `priorityLevel` `low` / `medium` / `high`, the 25th / 50th
+/// / 75th percentile of the fees recently paid to write the accounts this
+/// transaction writes (`getRecentPrioritizationFees`); else (`none`, unset,
+/// or a node that can't say) none.
+pub(crate) async fn priority_price(rpc: &str, tx: &Value, writable: &[[u8; 32]]) -> u64 {
+    if let Some(p) = tx.get("computeUnitPrice").and_then(Value::as_u64).filter(|p| *p > 0) {
+        return p;
+    }
+    let pct = match tx.get("priorityLevel").and_then(Value::as_str).unwrap_or("") {
+        "low" => 25,
+        "medium" => 50,
+        "high" => 75,
+        _ => return 0,
+    };
+    let accounts: Vec<String> = writable.iter().map(|a| bs58::encode(a).into_string()).collect();
+    let Ok(reply) = crate::rpc::call_async(rpc, "getRecentPrioritizationFees", json!([accounts])).await else {
+        return 0;
+    };
+    let mut fees: Vec<u64> = reply
+        .as_array()
+        .map(|a| a.iter().filter_map(|f| f.get("prioritizationFee").and_then(Value::as_u64)).collect())
+        .unwrap_or_default();
+    percentile(&mut fees, pct)
+}
+
+/// The `pct`th percentile (nearest rank) of `values`; 0 when empty.
+fn percentile(values: &mut [u64], pct: usize) -> u64 {
+    if values.is_empty() {
+        return 0;
+    }
+    values.sort_unstable();
+    let rank = (pct * values.len()).div_ceil(100).max(1);
+    values[rank - 1]
 }
 
 /// Whether a Solana account exists (`getAccountInfo` value non-null). `None`

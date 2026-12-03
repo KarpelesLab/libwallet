@@ -644,7 +644,7 @@ fn tron_transfer_of(
             }
             let units = amount_significand(tx.get("amount")).ok_or_else(|| ApiError::new(400, "amount is required"))?;
             let amount: u128 = units.to_string().parse().map_err(|_| ApiError::new(400, "amount out of range"))?;
-            let fee_limit = tx.get("feeLimit").and_then(Value::as_u64).unwrap_or(crate::tron::DEFAULT_TRC20_FEE_LIMIT);
+            let fee_limit = tx.get("feeLimit").and_then(Value::as_u64).filter(|l| *l > 0).unwrap_or(crate::tron::DEFAULT_TRC20_FEE_LIMIT);
             let transfer = crate::tron::Transfer::Trc20 { contract: token.address.clone(), to: to.to_owned(), amount, fee_limit };
             (transfer, crate::Amount::new_raw(units, token.decimals))
         }

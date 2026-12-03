@@ -41,13 +41,18 @@ class UnsignedTransaction {
   /// Gas limit override. Leave null for auto-estimation.
   final int? gas;
 
-  /// Legacy gas price (decimal string). Mutually exclusive with EIP-1559 fees.
+  /// Legacy gas price, wei per gas (decimal string). Signed as given.
+  /// With `format: 'eip1559'` it is taken as the max fee per gas.
   final String? gasPrice;
 
-  /// EIP-1559 max fee per gas (decimal string).
+  /// EIP-1559 max fee per gas, wei (decimal string). Signed as given; when
+  /// only this is set the tip comes from the node, capped at this value.
   final String? maxFeePerGas;
 
-  /// EIP-1559 max priority (tip) fee per gas (decimal string).
+  /// EIP-1559 max priority (tip) fee per gas, wei (decimal string). Signed
+  /// as given; when only this is set the max fee is the node's price plus
+  /// this tip, so the tip can be paid. A tip above [maxFeePerGas] is
+  /// refused.
   final String? maxPriorityFeePerGas;
 
   /// Nonce override. Leave null for auto.
@@ -56,8 +61,9 @@ class UnsignedTransaction {
   /// Transaction format override: `legacy` or `eip1559`. Normally auto-selected.
   final String? format;
 
-  /// Solana only — compute-unit limit. Leave null for the default
-  /// (~1000 CU for a simple transfer). Ignored on other chains.
+  /// Solana only — compute-unit limit. Leave null for the default (no
+  /// limit instruction on a plain SOL transfer, 1000 CU when it carries a
+  /// priority fee; 30000 CU for an SPL transfer). Ignored on other chains.
   final int? computeUnitLimit;
 
   /// Solana only — compute-unit price in microlamports per CU.
@@ -65,18 +71,18 @@ class UnsignedTransaction {
   final int? computeUnitPrice;
 
   /// Per-chain priority hint. Names are uniform across chains:
-  /// `none`, `low`, `medium`, `high` (default = medium when
-  /// unset).
+  /// `none`, `low`, `medium`, `high`.
   ///
-  /// - **Solana**: drives ComputeBudget priority fee (`low` =
-  ///   25th percentile of recent network fees, `medium` = 50th,
-  ///   `high` = 75th, `none` = no ComputeBudget instructions).
-  ///   When [computeUnitPrice] is set, that wins.
-  /// - **Bitcoin-family**: drives the `estimatesmartfee`
-  ///   confirmation target (`low` = 144 blocks, `medium` = 6,
-  ///   `high` = 2). When [bitcoinFeeRate] is set, that wins.
-  /// - **EVM**: ignored in v1 — gas pricing comes from
-  ///   [maxFeePerGas] / [maxPriorityFeePerGas] / [gasPrice].
+  /// - **Solana**: the ComputeBudget priority fee (`low` = 25th
+  ///   percentile of the fees recently paid for the accounts the
+  ///   transfer writes, `medium` = 50th, `high` = 75th). Unset or
+  ///   `none`: no priority fee. When [computeUnitPrice] is set, that
+  ///   wins.
+  /// - **Bitcoin-family**: the `estimatesmartfee` confirmation target
+  ///   (`low` / `none` = 144 blocks, `medium` or unset = 6, `high` = 2).
+  ///   When [bitcoinFeeRate] is set, that wins.
+  /// - **EVM**: ignored — gas pricing comes from [maxFeePerGas] /
+  ///   [maxPriorityFeePerGas] / [gasPrice].
   final String? priorityLevel;
 
   /// Bitcoin-family only — manual coin selection. When set on a
@@ -98,6 +104,11 @@ class UnsignedTransaction {
   /// calls will sometimes make the build reject with
   /// insufficient-funds. Zero / null preserves the auto behaviour.
   final int? bitcoinFeeRate;
+
+  /// Tron only — the most a TRC-20 transfer may burn for energy, in sun
+  /// (1 TRX = 1,000,000 sun). Null: 100 TRX. Only the energy actually
+  /// used is charged; a transfer needing more fails on chain.
+  final int? feeLimit;
 
   /// Signing keys — required only for `signAndSend`, ignored by `validate`.
   final List<SigningKey>? keys;
@@ -122,6 +133,7 @@ class UnsignedTransaction {
     this.priorityLevel,
     this.utxos,
     this.bitcoinFeeRate,
+    this.feeLimit,
     this.keys,
   });
 
@@ -219,6 +231,7 @@ class UnsignedTransaction {
         priorityLevel: priorityLevel,
         utxos: utxos,
         bitcoinFeeRate: bitcoinFeeRate,
+        feeLimit: feeLimit,
         keys: k,
       );
 
@@ -245,6 +258,7 @@ class UnsignedTransaction {
     if (bitcoinFeeRate != null && bitcoinFeeRate! > 0) {
       m['bitcoinFeeRate'] = bitcoinFeeRate;
     }
+    if (feeLimit != null && feeLimit! > 0) m['feeLimit'] = feeLimit;
     if (keys != null) m['Keys'] = keys!.map((k) => k.toJson()).toList();
     return m;
   }

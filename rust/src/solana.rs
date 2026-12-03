@@ -189,6 +189,65 @@ pub fn build_transfer_message(
     lamports: u64,
     recent_blockhash: &[u8; 32],
 ) -> Vec<u8> {
+    build_transfer_message_with_budget(from, to, lamports, recent_blockhash, 0, 0)
+}
+
+/// [`build_transfer_message`] preceded by ComputeBudget instructions:
+/// `SetComputeUnitLimit(cu_limit)` when `cu_limit > 0` and
+/// `SetComputeUnitPrice(cu_price)` (microlamports per CU, the priority fee)
+/// when `cu_price > 0`. With neither it is the plain transfer, byte for byte.
+pub fn build_transfer_message_with_budget(
+    from: &[u8; 32],
+    to: &[u8; 32],
+    lamports: u64,
+    recent_blockhash: &[u8; 32],
+    cu_limit: u32,
+    cu_price: u64,
+) -> Vec<u8> {
+    let budget: Vec<Vec<u8>> = [
+        (cu_limit > 0).then(|| crate::solana_spl::compute_budget_set_limit(cu_limit)),
+        (cu_price > 0).then(|| crate::solana_spl::compute_budget_set_price(cu_price)),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    if budget.is_empty() {
+        return plain_transfer_message(from, to, lamports, recent_blockhash);
+    }
+    let mut m = Vec::new();
+    m.push(1); // numRequiredSignatures
+    m.push(0); // numReadonlySignedAccounts
+    m.push(2); // numReadonlyUnsignedAccounts (SystemProgram, ComputeBudget)
+    shortvec(4, &mut m);
+    m.extend_from_slice(from);
+    m.extend_from_slice(to);
+    m.extend_from_slice(&SYSTEM_PROGRAM);
+    m.extend_from_slice(&crate::solana_spl::program_id(crate::solana_spl::COMPUTE_BUDGET_PROGRAM_B58));
+    m.extend_from_slice(recent_blockhash);
+    shortvec(budget.len() + 1, &mut m);
+    for data in &budget {
+        m.push(3); // ComputeBudget
+        shortvec(0, &mut m); // no accounts
+        shortvec(data.len(), &mut m);
+        m.extend_from_slice(data);
+    }
+    m.push(2); // SystemProgram
+    shortvec(2, &mut m);
+    m.push(0);
+    m.push(1);
+    let mut data = vec![2u8, 0, 0, 0];
+    data.extend_from_slice(&lamports.to_le_bytes());
+    shortvec(data.len(), &mut m);
+    m.extend_from_slice(&data);
+    m
+}
+
+fn plain_transfer_message(
+    from: &[u8; 32],
+    to: &[u8; 32],
+    lamports: u64,
+    recent_blockhash: &[u8; 32],
+) -> Vec<u8> {
     let mut m = Vec::new();
     // Message header.
     m.push(1); // numRequiredSignatures
@@ -342,6 +401,30 @@ pub async fn resolve_max_lamports(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // A priority fee adds ComputeBudget instructions ahead of the transfer;
+    // without one the message is the plain transfer, byte for byte.
+    #[test]
+    fn transfer_with_budget_carries_the_priority_fee() {
+        let (from, to, bh) = ([1u8; 32], [2u8; 32], [3u8; 32]);
+        assert_eq!(build_transfer_message_with_budget(&from, &to, 7, &bh, 0, 0), build_transfer_message(&from, &to, 7, &bh));
+        let m = build_transfer_message_with_budget(&from, &to, 7, &bh, 1_000, 5_000);
+        assert_eq!(&m[..3], &[1, 0, 2]); // 1 signer, SystemProgram + ComputeBudget read-only
+        assert_eq!(m[3], 4); // from, to, System, ComputeBudget
+        let cb = crate::solana_spl::program_id(crate::solana_spl::COMPUTE_BUDGET_PROGRAM_B58);
+        assert_eq!(&m[4 + 96..4 + 128], &cb);
+        let ix = &m[4 + 128 + 32..];
+        assert_eq!(ix[0], 3); // SetLimit, SetPrice, Transfer
+        // SetComputeUnitLimit(1000): program 3, no accounts, 5 data bytes.
+        assert_eq!(&ix[1..9], &[3, 0, 5, 0x02, 0xe8, 0x03, 0, 0]);
+        // SetComputeUnitPrice(5000): program 3, no accounts, 9 data bytes.
+        assert_eq!(&ix[9..21], &[3, 0, 9, 0x03, 0x88, 0x13, 0, 0, 0, 0, 0, 0]);
+        // The transfer: SystemProgram (2), accounts 0 → 1, 7 lamports.
+        assert_eq!(&ix[21..], &[2, 2, 0, 1, 12, 2, 0, 0, 0, 7, 0, 0, 0, 0, 0, 0, 0]);
+        // A price alone: just SetComputeUnitPrice.
+        let m = build_transfer_message_with_budget(&from, &to, 7, &bh, 0, 5_000);
+        assert_eq!(m[4 + 128 + 32], 2);
+    }
 
     #[test]
     fn max_sendable_reserve_saturates() {

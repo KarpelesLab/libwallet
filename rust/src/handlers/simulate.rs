@@ -299,16 +299,16 @@ async fn raw_bitcoin_inputs_value(env: &Env, params: &Value, tx: &Value, btx: &o
 }
 
 /// The fee rate a Bitcoin-family send pays, in sat/vB (shared with
-/// `Transaction:signAndSend`): the pinned `bitcoinFeeRate` when > 0, else the
-/// node's `estimatesmartfee` for a `priorityLevel`-derived confirmation target
-/// (high 1, medium 3, else 6 blocks), else 10 sat/vB.
+/// `Transaction:signAndSend`): the caller's `bitcoinFeeRate` when > 0, else the
+/// node's `estimatesmartfee` for the `priorityLevel`'s confirmation target
+/// (`high` 2 blocks, `medium` or unset 6, `low` / `none` 144), else 10 sat/vB.
 pub(crate) async fn bitcoin_fee_rate(rpc: &str, tx: &Value) -> u64 {
     if let Some(r) = tx.get("bitcoinFeeRate").and_then(Value::as_u64).filter(|r| *r > 0) {
         return r;
     }
     let target = match tx.get("priorityLevel").and_then(Value::as_str).unwrap_or("") {
-        "high" => 1,
-        "medium" => 3,
+        "high" => 2,
+        "low" | "none" => 144,
         _ => 6,
     };
     if let Ok(v) = crate::rpc::call_async(rpc, "estimatesmartfee", json!([target])).await {
@@ -324,6 +324,7 @@ pub(crate) async fn bitcoin_fee_rate(rpc: &str, tx: &Value) -> u64 {
 }
 
 /// The gas price an EVM send signs with (shared with `Transaction:signAndSend`).
+#[derive(Debug)]
 pub(crate) struct EvmFees {
     /// Wei per gas, decimal: `maxFeePerGas` (EIP-1559) or `gasPrice` (legacy).
     pub max_fee: String,
@@ -332,28 +333,62 @@ pub(crate) struct EvmFees {
     pub eip1559: bool,
 }
 
-/// The tx's pinned fee fields, else the node's: EIP-1559 when `format` is
-/// `eip1559` or `maxFeePerGas` is set (max fee `eth_gasPrice`, tip
-/// `eth_maxPriorityFeePerGas` or 1.5 gwei), legacy `gasPrice` otherwise.
+/// The fee the caller set, filled in from the node where they didn't.
+///
+/// EIP-1559 when `format` is `eip1559` or either EIP-1559 field is set; legacy
+/// otherwise. Legacy: `gasPrice`, else `eth_gasPrice`. EIP-1559: the tip is
+/// `maxPriorityFeePerGas`, else `eth_maxPriorityFeePerGas` (1.5 gwei when the
+/// node can't say); the max fee is `maxFeePerGas` (or a `gasPrice` given with
+/// `format: eip1559`), else `eth_gasPrice` — plus the tip when the caller chose
+/// the tip, so the tip they asked for can actually be paid. A tip above the
+/// max fee is invalid: the caller's own is refused, the node's is capped.
 pub(crate) async fn evm_fees(rpc: &str, tx: &Value) -> Result<EvmFees, ApiError> {
-    let pinned = |k: &str| tx.get(k).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned);
-    let eip1559 = tx.get("format").and_then(Value::as_str) == Some("eip1559") || tx.get("maxFeePerGas").is_some();
-    if eip1559 {
-        let max_fee = match pinned("maxFeePerGas") {
-            Some(f) => f,
+    let pinned = |k: &str| -> Result<Option<BigInt>, ApiError> {
+        match tx.get(k) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(s)) if s.is_empty() => Ok(None),
+            Some(Value::String(s)) => {
+                let n = match s.strip_prefix("0x") {
+                    Some(h) => BigInt::parse_bytes(h.as_bytes(), 16),
+                    None => BigInt::parse_bytes(s.as_bytes(), 10),
+                };
+                n.filter(|n| n.sign() != num_bigint::Sign::Minus).map(Some).ok_or_else(|| ApiError::new(400, format!("{k} must be a wei amount")))
+            }
+            Some(Value::Number(n)) => n.as_u64().map(|n| Some(BigInt::from(n))).ok_or_else(|| ApiError::new(400, format!("{k} must be a wei amount"))),
+            Some(_) => Err(ApiError::new(400, format!("{k} must be a wei amount"))),
+        }
+    };
+    let gas_price = pinned("gasPrice")?;
+    let max_fee = pinned("maxFeePerGas")?;
+    let tip = pinned("maxPriorityFeePerGas")?;
+    let eip1559 = tx.get("format").and_then(Value::as_str) == Some("eip1559") || max_fee.is_some() || tip.is_some();
+    if !eip1559 {
+        let max_fee = match gas_price {
+            Some(p) => p.to_string(),
             None => rpc_hex_dec(rpc, "eth_gasPrice").await?,
         };
-        let max_priority = match pinned("maxPriorityFeePerGas") {
-            Some(t) => t,
-            None => rpc_hex_dec(rpc, "eth_maxPriorityFeePerGas").await.unwrap_or_else(|_| "1500000000".into()),
-        };
-        return Ok(EvmFees { max_fee, max_priority, eip1559 });
+        return Ok(EvmFees { max_fee, max_priority: "0".into(), eip1559 });
     }
-    let max_fee = match pinned("gasPrice") {
-        Some(p) => p,
-        None => rpc_hex_dec(rpc, "eth_gasPrice").await?,
+    let node_price = || async { rpc_hex_dec(rpc, "eth_gasPrice").await.map(|p| BigInt::parse_bytes(p.as_bytes(), 10).unwrap_or_default()) };
+    let (max_fee, tip) = match (max_fee.or(gas_price), tip) {
+        (Some(max), Some(tip)) => (max, tip),
+        (Some(max), None) => {
+            let node_tip = rpc_hex_dec(rpc, "eth_maxPriorityFeePerGas").await.ok().and_then(|t| BigInt::parse_bytes(t.as_bytes(), 10)).unwrap_or_else(|| BigInt::from(1_500_000_000u64));
+            let tip = node_tip.min(max.clone());
+            (max, tip)
+        }
+        (None, Some(tip)) => (node_price().await? + &tip, tip),
+        (None, None) => {
+            let max = node_price().await?;
+            let node_tip = rpc_hex_dec(rpc, "eth_maxPriorityFeePerGas").await.ok().and_then(|t| BigInt::parse_bytes(t.as_bytes(), 10)).unwrap_or_else(|| BigInt::from(1_500_000_000u64));
+            let tip = node_tip.min(max.clone());
+            (max, tip)
+        }
     };
-    Ok(EvmFees { max_fee, max_priority: "0".into(), eip1559 })
+    if tip > max_fee {
+        return Err(ApiError::new(400, format!("maxPriorityFeePerGas ({tip}) is above maxFeePerGas ({max_fee})")));
+    }
+    Ok(EvmFees { max_fee: max_fee.to_string(), max_priority: tip.to_string(), eip1559 })
 }
 
 /// A no-argument RPC returning a 0x-hex quantity, as a decimal string.
@@ -442,7 +477,7 @@ async fn simulate_tron(env: &Env, params: &Value, tx: &Value) -> ApiResult {
             }
             let units = amount_bigint(tx.get("amount")).ok_or_else(|| ApiError::new(400, "amount is required"))?;
             let amount = u128::try_from(&units).map_err(|_| ApiError::new(400, "amount out of range"))?;
-            let fee_limit = tx.get("feeLimit").and_then(Value::as_u64).unwrap_or(tron::DEFAULT_TRC20_FEE_LIMIT);
+            let fee_limit = tx.get("feeLimit").and_then(Value::as_u64).filter(|l| *l > 0).unwrap_or(tron::DEFAULT_TRC20_FEE_LIMIT);
             let bandwidth = if tron::free_bandwidth(&resource) < tron::TRC20_TRANSFER_BYTES { tron::TRC20_TRANSFER_BYTES * per_byte } else { 0 };
             let contract = token.address.clone();
             out["decodedMethod"] = json!("trc20_transfer");
@@ -1708,5 +1743,85 @@ mod tests {
         assert_eq!(sun(&out["fee"]), "5850000", "{out}");
         assert_eq!(sun(&out["maxFee"]), "100350000");
         assert_eq!(out["willRevert"], false);
+    }
+
+    // The fee fields a caller sets are signed as given; the node fills only
+    // what is missing (Transaction:signAndSend and simulate share this).
+    #[test]
+    fn evm_fees_keep_what_the_caller_set() {
+        let rpc = mock_routes(vec![
+            ("eth_gasPrice", r#""0x4a817c800""#.into()),           // 20 gwei
+            ("eth_maxPriorityFeePerGas", r#""0x77359400""#.into()), // 2 gwei
+        ]);
+        let fees = |tx: Value| crate::rt::block_on(evm_fees(&rpc, &tx));
+        let got = |tx: Value| {
+            let f = fees(tx).unwrap();
+            (f.max_fee, f.max_priority, f.eip1559)
+        };
+        // Nothing set: legacy at the node's price, as before.
+        assert_eq!(got(json!({})), ("20000000000".into(), "0".into(), false));
+        // A legacy price is signed as given.
+        assert_eq!(got(json!({ "gasPrice": "7" })), ("7".into(), "0".into(), false));
+        // Both EIP-1559 fields: as given.
+        assert_eq!(got(json!({ "maxFeePerGas": "30", "maxPriorityFeePerGas": "3" })), ("30".into(), "3".into(), true));
+        // A tip alone is EIP-1559, and the max fee leaves room to pay it.
+        assert_eq!(got(json!({ "maxPriorityFeePerGas": "5000000000" })), ("25000000000".into(), "5000000000".into(), true));
+        // A max fee alone takes the node's tip, capped at that max.
+        assert_eq!(got(json!({ "maxFeePerGas": "30000000000" })), ("30000000000".into(), "2000000000".into(), true));
+        assert_eq!(got(json!({ "maxFeePerGas": "1000000000" })), ("1000000000".into(), "1000000000".into(), true));
+        // gasPrice with format eip1559 is the max fee.
+        assert_eq!(got(json!({ "format": "eip1559", "gasPrice": "40000000000" })), ("40000000000".into(), "2000000000".into(), true));
+        // Numbers and 0x-hex are read too.
+        assert_eq!(got(json!({ "maxFeePerGas": 30, "maxPriorityFeePerGas": "0x3" })), ("30".into(), "3".into(), true));
+        // The caller's own tip above their max fee is refused, not adjusted.
+        assert_eq!(fees(json!({ "maxFeePerGas": "3", "maxPriorityFeePerGas": "30" })).unwrap_err().code, 400);
+        assert_eq!(fees(json!({ "gasPrice": "lots" })).unwrap_err().code, 400);
+    }
+
+    // Account:signAndSendTransaction's filler keeps the caller's fee fields.
+    #[test]
+    fn evm_fill_keeps_the_callers_fee() {
+        let rpc = mock_routes(vec![
+            ("eth_getBlockByNumber", r#"{"baseFeePerGas":"0x3b9aca00"}"#.into()), // 1 gwei
+            ("eth_maxPriorityFeePerGas", r#""0x77359400""#.into()),               // 2 gwei
+            ("eth_gasPrice", r#""0x4a817c800""#.into()),
+        ]);
+        let fill = |fields: Value| {
+            let mut tx = json!({ "to": "0x00000000000000000000000000000000000000bb", "nonce": 1, "gas": 21000 });
+            for (k, v) in fields.as_object().unwrap() {
+                tx[k] = v.clone();
+            }
+            crate::rt::block_on(super::super::account::evm_fill("0x00000000000000000000000000000000000000aa", &rpc, &json!({ "Transaction": tx })))
+        };
+        let t = fill(json!({})).unwrap()["Transaction"].clone();
+        assert_eq!((t["maxFeePerGas"].as_str(), t["maxPriorityFeePerGas"].as_str()), (Some("4000000000"), Some("2000000000")));
+        // A tip alone stays, with a max fee that can pay it.
+        let t = fill(json!({ "maxPriorityFeePerGas": "5000000000" })).unwrap()["Transaction"].clone();
+        assert_eq!((t["maxFeePerGas"].as_str(), t["maxPriorityFeePerGas"].as_str()), (Some("7000000000"), Some("5000000000")));
+        // A max fee alone gets the node's tip, capped at it.
+        let t = fill(json!({ "maxFeePerGas": "1500000000" })).unwrap()["Transaction"].clone();
+        assert_eq!((t["maxFeePerGas"].as_str(), t["maxPriorityFeePerGas"].as_str()), (Some("1500000000"), Some("1500000000")));
+        // A legacy price stays legacy.
+        let t = fill(json!({ "gasPrice": "9" })).unwrap()["Transaction"].clone();
+        assert_eq!(t["gasPrice"], "9");
+        assert!(t.get("maxFeePerGas").is_none());
+        assert_eq!(fill(json!({ "maxFeePerGas": "1", "maxPriorityFeePerGas": "2" })).unwrap_err().code, 400);
+    }
+
+    // priorityLevel picks a percentile of recent priority fees; a set
+    // computeUnitPrice wins; unset / none adds none.
+    #[test]
+    fn solana_priority_level_prices_from_recent_fees() {
+        let rpc = mock_routes(vec![(
+            "getRecentPrioritizationFees",
+            r#"[{"slot":1,"prioritizationFee":0},{"slot":2,"prioritizationFee":100},{"slot":3,"prioritizationFee":200},{"slot":4,"prioritizationFee":5000}]"#.into(),
+        )]);
+        let price = |tx: Value| crate::rt::block_on(super::super::solana_build::priority_price(&rpc, &tx, &[[1u8; 32]]));
+        assert_eq!(price(json!({})), 0);
+        assert_eq!(price(json!({ "priorityLevel": "none" })), 0);
+        assert_eq!(price(json!({ "priorityLevel": "low" })), 0);
+        assert_eq!(price(json!({ "priorityLevel": "medium" })), 100);
+        assert_eq!(price(json!({ "priorityLevel": "high" })), 200);
+        assert_eq!(price(json!({ "priorityLevel": "high", "computeUnitPrice": 7 })), 7);
     }
 }

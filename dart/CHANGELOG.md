@@ -16,6 +16,21 @@
   - **Tron (new):** TRX and TRC-20 transfers. The fee covers bandwidth,
     the 1 TRX that activates a new recipient, and the energy a TRC-20 call
     needs (`energyEstimate`). `maxFee` is the most the transfer can burn.
+- **`signAndSend` signs the fee the user set, on every chain.**
+  - **EVM:** a `maxPriorityFeePerGas` given on its own is now used (it was
+    ignored, or overwritten on `Account:signAndSendTransaction`), with a max
+    fee that leaves room to pay it. A `maxFeePerGas` on its own takes the
+    node's tip, capped at that max. A tip above the max fee is refused.
+  - **Solana:** `computeUnitPrice` / `computeUnitLimit` now apply to plain
+    SOL transfers too (they only applied to SPL). `priorityLevel`
+    (`low` / `medium` / `high`) prices the priority fee from the fees
+    recently paid for the accounts the transfer writes, as documented. It
+    was ignored before.
+  - **Bitcoin family:** `priorityLevel` uses the documented confirmation
+    targets (`high` 2 blocks, `medium` 6, `low` 144). It was 1 / 3 / 6.
+  - **Tron:** `UnsignedTransaction.feeLimit` caps a TRC-20 transfer's
+    energy burn. A `feeLimit` of 0 now means the default rather than a
+    zero cap.
 - **Cross-chain swaps through THORChain.** `Swap:quote` with a `networkOut`
   (`swap.quote(networkOut:, to:)`) quotes a swap from one chain to another —
   BTC, LTC, DOGE, BCH, and ETH / BNB / AVAX / Base with their listed ERC-20s as

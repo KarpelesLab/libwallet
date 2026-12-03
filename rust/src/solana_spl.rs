@@ -88,7 +88,7 @@ pub fn derive_ata(owner: &[u8; 32], mint: &[u8; 32], token_program: &[u8; 32]) -
 }
 
 /// `SetComputeUnitLimit` instruction body: `[0x02, u32 LE]` (Go `computeBudgetSetLimit`).
-fn compute_budget_set_limit(cu: u32) -> Vec<u8> {
+pub(crate) fn compute_budget_set_limit(cu: u32) -> Vec<u8> {
     let mut d = vec![0x02u8];
     d.extend_from_slice(&cu.to_le_bytes());
     d
@@ -96,7 +96,7 @@ fn compute_budget_set_limit(cu: u32) -> Vec<u8> {
 
 /// `SetComputeUnitPrice` instruction body: `[0x03, u64 LE]` microlamports/CU
 /// (Go `computeBudgetSetPrice`).
-fn compute_budget_set_price(micro_lamports_per_cu: u64) -> Vec<u8> {
+pub(crate) fn compute_budget_set_price(micro_lamports_per_cu: u64) -> Vec<u8> {
     let mut d = vec![0x03u8];
     d.extend_from_slice(&micro_lamports_per_cu.to_le_bytes());
     d

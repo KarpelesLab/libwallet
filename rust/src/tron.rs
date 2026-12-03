@@ -329,7 +329,7 @@ impl Transfer {
                 contract: contract.to_owned(),
                 to,
                 amount: value,
-                fee_limit: tx.get("feeLimit").and_then(Value::as_u64).unwrap_or(DEFAULT_TRC20_FEE_LIMIT),
+                fee_limit: tx.get("feeLimit").and_then(Value::as_u64).filter(|l| *l > 0).unwrap_or(DEFAULT_TRC20_FEE_LIMIT),
             }),
             None => Ok(Transfer::Trx { to, amount: u64::try_from(value).map_err(|_| Error::Env("value exceeds the TRX supply".into()))? }),
         }

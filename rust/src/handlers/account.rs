@@ -787,8 +787,53 @@ pub(crate) async fn evm_fill(address: &str, url: &str, params: &Value) -> Result
             };
             tx.insert("gas".into(), serde_json::json!(est));
         }
-        // Fees: prefer EIP-1559 (baseFee×2 + tip); fall back to legacy gasPrice.
-        if !tx.contains_key("maxFeePerGas") && !tx.contains_key("gasPrice") {
+        // Fees: what the caller set stays; the rest comes from the node,
+        // EIP-1559 (baseFee×2 + tip) where the chain has a base fee, else a
+        // legacy gasPrice. A caller's tip alone gets a max fee that can pay it;
+        // a caller's max fee alone gets the node's tip, capped at that max.
+        let has = |tx: &serde_json::Map<String, Value>, k: &str| tx.get(k).is_some_and(|v| !v.is_null() && v.as_str() != Some(""));
+        let node_tip = || async {
+            match crate::rpc::call_async(url, "eth_maxPriorityFeePerGas", serde_json::json!([])).await {
+                Ok(t) if !t.is_null() => u64_from_reply("eth_maxPriorityFeePerGas", &t).map(u128::from),
+                _ => Ok(1_000_000_000), // 1 gwei
+            }
+        };
+        let wei = |tx: &serde_json::Map<String, Value>, k: &str| -> Result<u128, ApiError> {
+            let v = tx.get(k).cloned().unwrap_or(Value::Null);
+            let s = match &v {
+                Value::String(s) => s.clone(),
+                Value::Number(n) => n.to_string(),
+                _ => String::new(),
+            };
+            match s.strip_prefix("0x") {
+                Some(h) => u128::from_str_radix(h, 16).ok(),
+                None => s.parse::<u128>().ok(),
+            }
+            .ok_or_else(|| ApiError::new(400, format!("{k} must be a wei amount")))
+        };
+        let (has_max, has_tip, has_price) = (has(tx, "maxFeePerGas"), has(tx, "maxPriorityFeePerGas"), has(tx, "gasPrice"));
+        if has_max && !has_tip {
+            let max = wei(tx, "maxFeePerGas")?;
+            let tip = node_tip().await?.min(max);
+            tx.insert("maxPriorityFeePerGas".into(), serde_json::json!(tip.to_string()));
+        } else if has_tip && !has_max {
+            let tip = wei(tx, "maxPriorityFeePerGas")?;
+            let base = match crate::rpc::call_async(url, "eth_getBlockByNumber", serde_json::json!(["latest", false]))
+                .await
+                .ok()
+                .as_ref()
+                .and_then(|b| b.get("baseFeePerGas"))
+                .and_then(Value::as_str)
+            {
+                Some(s) => u128::from(u64_from_hex(s)?),
+                None => {
+                    let gp = crate::rpc::call_async(url, "eth_gasPrice", serde_json::json!([])).await.map_err(ApiError::internal)?;
+                    u128::from(u64_from_reply("eth_gasPrice", &gp)?)
+                }
+            };
+            tx.insert("maxFeePerGas".into(), serde_json::json!((base * 2 + tip).to_string()));
+            tx.remove("gasPrice");
+        } else if !has_max && !has_price {
             let base = match crate::rpc::call_async(url, "eth_getBlockByNumber", serde_json::json!(["latest", false]))
                 .await
                 .ok()
@@ -801,10 +846,7 @@ pub(crate) async fn evm_fill(address: &str, url: &str, params: &Value) -> Result
             };
             match base {
                 Some(base_fee) => {
-                    let tip = match crate::rpc::call_async(url, "eth_maxPriorityFeePerGas", serde_json::json!([])).await {
-                        Ok(t) if !t.is_null() => u64_from_reply("eth_maxPriorityFeePerGas", &t)?,
-                        _ => 1_000_000_000, // 1 gwei
-                    } as u128;
+                    let tip = node_tip().await?;
                     let max_fee = base_fee * 2 + tip;
                     tx.insert("maxFeePerGas".into(), serde_json::json!(max_fee.to_string()));
                     tx.insert("maxPriorityFeePerGas".into(), serde_json::json!(tip.to_string()));
@@ -818,6 +860,9 @@ pub(crate) async fn evm_fill(address: &str, url: &str, params: &Value) -> Result
                     tx.insert("gasPrice".into(), serde_json::json!(gp.to_string()));
                 }
             }
+        }
+        if has(tx, "maxFeePerGas") && has(tx, "maxPriorityFeePerGas") && wei(tx, "maxPriorityFeePerGas")? > wei(tx, "maxFeePerGas")? {
+            return Err(ApiError::new(400, "maxPriorityFeePerGas is above maxFeePerGas"));
         }
     }
     Ok(p)
