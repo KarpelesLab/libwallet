@@ -169,7 +169,7 @@ pub(crate) async fn build_unsigned(
         // else priorityLevel). A MAX send resolves to balance − fee − rent
         // reserve, the same math as Transaction:maxSendable (Go
         // `preflightSolanaNativeSend`).
-        let cu_price = priority_price(rpc, tx, &[from, to]).await;
+        let cu_price = Box::pin(priority_price(rpc, tx, &[from, to])).await;
         let cu_limit = match pinned_cu_limit(tx) {
             Some(l) => l,
             None if cu_price > 0 => NATIVE_TRANSFER_CU_LIMIT,
@@ -232,7 +232,7 @@ pub(crate) async fn build_unsigned(
     // priorityLevel); otherwise the fixed SPL default limit (covers the
     // ATA-create prelude) and no priority price.
     let cu_limit = pinned_cu_limit(tx).unwrap_or(crate::solana_spl::SPL_DEFAULT_CU_LIMIT);
-    let cu_price = priority_price(rpc, tx, &[from, sender_ata, recipient_ata]).await;
+    let cu_price = Box::pin(priority_price(rpc, tx, &[from, sender_ata, recipient_ata])).await;
     let (blockhash, bh_b58) = recent_blockhash(rpc).await?;
     let message = crate::solana_spl::build_spl_transfer_message(
         &from,

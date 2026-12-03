@@ -35,14 +35,16 @@ const SET_APPROVAL_FOR_ALL_SELECTOR: [u8; 4] = [0xa2, 0x2c, 0xb4, 0x65]; // setA
 pub async fn simulate_impl(env: &Env, params: &Value) -> ApiResult {
     let tx = params.get("Transaction").unwrap_or(params);
     let np = with_tx_network(env, params, tx);
+    // Each chain on the heap: simulate runs on worker threads (and in
+    // device flows), and an inline match is as large as its largest arm.
     match tx_chain(env, &np, tx)? {
-        "bitcoin" => simulate_bitcoin(env, &np, tx).await,
+        "bitcoin" => Box::pin(simulate_bitcoin(env, &np, tx)).await,
         "evm" => {
             let rpc = super::resolve_rpc_for_kind(env, &np, "evm")?;
-            Ok(simulate_evm(&rpc, tx).await)
+            Ok(Box::pin(simulate_evm(&rpc, tx)).await)
         }
-        "solana" => simulate_solana(env, &np, tx).await,
-        "tron" => simulate_tron(env, &np, tx).await,
+        "solana" => Box::pin(simulate_solana(env, &np, tx)).await,
+        "tron" => Box::pin(simulate_tron(env, &np, tx)).await,
         other => Err(ApiError::new(400, format!("Transaction:simulate is not supported for {other}"))),
     }
 }
@@ -765,7 +767,7 @@ async fn simulate_evm(rpc: &str, tx: &Value) -> Value {
     };
     let mut fee_fields = serde_json::Map::new();
     if let Some(limit) = gas_limit {
-        if let Ok(fees) = evm_fees(rpc, tx).await {
+        if let Ok(fees) = Box::pin(evm_fees(rpc, tx)).await {
             if let Some(price) = BigInt::parse_bytes(fees.max_fee.as_bytes(), 10) {
                 fee_fields.insert("gasLimit".into(), json!(limit));
                 fee_fields.insert("gasPrice".into(), json!(fees.max_fee));

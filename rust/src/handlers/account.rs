@@ -754,6 +754,13 @@ fn u64_from_reply(method: &str, v: &Value) -> Result<u64, ApiError> {
 /// with [`evm_pin_chain_id`] first; otherwise it stays whatever the caller
 /// supplied and `evm_request_from_tx` refuses a transaction without one.
 pub(crate) async fn evm_fill(address: &str, url: &str, params: &Value) -> Result<Value, ApiError> {
+    // On the heap: the routes that await this (device signing included) run
+    // on worker threads, and the filler's state would otherwise sit in each
+    // of their futures.
+    Box::pin(evm_fill_inner(address, url, params)).await
+}
+
+async fn evm_fill_inner(address: &str, url: &str, params: &Value) -> Result<Value, ApiError> {
     let mut p = params.clone();
     {
         let tx = p
