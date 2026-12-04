@@ -21,11 +21,25 @@ use super::{ApiError, ApiResult};
 // keccak256("Transfer(address,address,uint256)") / ("Approval(...)").
 const TRANSFER_TOPIC: &str = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef";
 const APPROVAL_TOPIC: &str = "0x8c5be1e5ebec7d5bd14f71427d1e84f3dd0314c0f7b2291e5b200ac8c7c3b925";
+// keccak256("ApprovalForAll(address,address,bool)") — ERC-721 and ERC-1155.
+const APPROVAL_FOR_ALL_TOPIC: &str = "0x17307eab39ab6107e8899845ad3d59bd9653f200f220920489ca2b5937696c31";
+// keccak256("TransferSingle(address,address,address,uint256,uint256)").
+const TRANSFER_SINGLE_TOPIC: &str = "0xc3d58168c5ae7397731d063d5bbf3d657854427343f4c083240f7aacaa2d0f62";
+// keccak256("TransferBatch(address,address,address,uint256[],uint256[])").
+const TRANSFER_BATCH_TOPIC: &str = "0x4a39dc06d4c0dbc64b70af90fd698a233a518aa5d07e595d983b8c0526c8f7fb";
 // 4-byte selectors, matched against the decoded calldata.
 const ERC20_TRANSFER_SELECTOR: [u8; 4] = [0xa9, 0x05, 0x9c, 0xbb]; // transfer(address,uint256)
 const ERC20_APPROVE_SELECTOR: [u8; 4] = [0x09, 0x5e, 0xa7, 0xb3]; // approve(address,uint256)
 const ERC20_INCREASE_ALLOWANCE_SELECTOR: [u8; 4] = [0x39, 0x50, 0x93, 0x51]; // increaseAllowance(address,uint256)
 const SET_APPROVAL_FOR_ALL_SELECTOR: [u8; 4] = [0xa2, 0x2c, 0xb4, 0x65]; // setApprovalForAll(address,bool)
+const ERC721_SAFE_TRANSFER_SELECTOR: [u8; 4] = [0x42, 0x84, 0x2e, 0x0e]; // safeTransferFrom(address,address,uint256)
+const ERC721_SAFE_TRANSFER_DATA_SELECTOR: [u8; 4] = [0xb8, 0x8d, 0x4f, 0xde]; // safeTransferFrom(address,address,uint256,bytes)
+const ERC1155_SAFE_TRANSFER_SELECTOR: [u8; 4] = [0xf2, 0x42, 0x43, 0x2a]; // safeTransferFrom(address,address,uint256,uint256,bytes)
+const ERC1155_SAFE_BATCH_TRANSFER_SELECTOR: [u8; 4] = [0x2e, 0xb2, 0xc2, 0xd6]; // safeBatchTransferFrom(address,address,uint256[],uint256[],bytes)
+/// An approval at or above 2^this is treated as unlimited: no real allowance
+/// is that large, and drainers use values just under 2^256 or 2^255 to dodge a
+/// top-bit check.
+const UNLIMITED_APPROVAL_BITS: u32 = 128;
 
 /// `Transaction:simulate` {tx fields, RPC?}. One async implementation shared by
 /// native (`crate::rt::block_on`) and the browser (awaited in
@@ -674,7 +688,7 @@ async fn simulate_evm(rpc: &str, tx: &Value) -> Value {
         Ok(c) => c,
         Err(e) => return json!({ "chain": "evm", "willRevert": true, "revertReason": e.message }),
     };
-    let (decoded_method, decoded_args) = decode_evm_call(&evm_call);
+    let (mut decoded_method, mut decoded_args) = decode_evm_call(&evm_call);
 
     let to = evm_call.to.as_str();
     let from = tx.get("from").and_then(Value::as_str).unwrap_or("");
@@ -743,7 +757,16 @@ async fn simulate_evm(rpc: &str, tx: &Value) -> Value {
         balance_changes = extract_balance_changes(&raw);
     }
 
-    let warnings = evm_warnings(rpc, tx, &evm_call, &data_hex).await;
+    // `approve(address,uint256)` is the same call on ERC-20 and ERC-721; the
+    // trace's Approval log tells them apart (ERC-721 indexes the token id).
+    let nft_approve = decoded_method == "erc20_approve"
+        && effects.iter().any(|e| e["type"] == "nft_approve" && e["token"].as_str().is_some_and(|t| t.eq_ignore_ascii_case(to)));
+    if nft_approve {
+        decoded_method = "nft_approve".into();
+        decoded_args = json!({ "token": to, "spender": decoded_args["spender"], "tokenId": decoded_args["amount"] });
+    }
+
+    let warnings = evm_warnings(rpc, tx, &evm_call, &data_hex, nft_approve).await;
 
     // The fee: the gas limit the signer would set (the pinned `gas`, else
     // eth_estimateGas) at the gas price it would sign with. EIP-1559 txs pay
@@ -866,38 +889,113 @@ fn walk_frame(f: &CallFrame, out: &mut Vec<Value>) {
         }
     }
     for lg in &f.logs {
-        let Some(topic0) = lg.topics.first() else { continue };
-        if topic0 == TRANSFER_TOPIC {
-            if let Some(eff) = decode_log(lg, "erc20_transfer") {
-                out.push(eff);
-            }
-        } else if topic0 == APPROVAL_TOPIC {
-            if let Some(eff) = decode_log(lg, "erc20_approve") {
-                out.push(eff);
-            }
-        }
+        out.extend(decode_log(lg));
     }
     for c in &f.calls {
         walk_frame(c, out);
     }
 }
 
-/// Decode a Transfer/Approval log (indexed from/to in topics[1,2], amount in
-/// data) into an Effect. `kind` selects the effect type.
-fn decode_log(lg: &CallLog, kind: &str) -> Option<Value> {
-    if lg.topics.len() < 3 {
+/// Decode a token event log into Effects (none for an unrecognised log):
+///   - ERC-20 `Transfer` / `Approval` (3 topics, amount in data) →
+///     `erc20_transfer` / `erc20_approve` {token, from, to, amount};
+///   - ERC-721 `Transfer` / `Approval` (4 topics, token id indexed, empty
+///     data) → `nft_transfer` (amount "1") / `nft_approve`, with `tokenId`;
+///   - ERC-1155 `TransferSingle` / `TransferBatch` → one `nft_transfer` per id
+///     {token, from, to, tokenId, amount, operator};
+///   - `ApprovalForAll` → `nft_approval_for_all` {token, from: owner, to:
+///     operator, approved}.
+fn decode_log(lg: &CallLog) -> Vec<Value> {
+    let Some(topic0) = lg.topics.first() else { return Vec::new() };
+    let is = |t: &str| topic0.eq_ignore_ascii_case(t);
+    let addr = |i: usize| format!("0x{}", topic_to_address(&lg.topics[i]));
+    let token = lg.address.to_lowercase();
+    let n = lg.topics.len();
+    if is(TRANSFER_TOPIC) || is(APPROVAL_TOPIC) {
+        let transfer = is(TRANSFER_TOPIC);
+        if n == 3 {
+            let Some(amt) = hex_bigint(&lg.data) else { return Vec::new() };
+            let kind = if transfer { "erc20_transfer" } else { "erc20_approve" };
+            return vec![json!({ "type": kind, "token": token, "from": addr(1), "to": addr(2), "amount": amt.to_string() })];
+        }
+        if n == 4 {
+            let Some(id) = hex_bigint(&lg.topics[3]) else { return Vec::new() };
+            let mut eff = json!({ "token": token, "from": addr(1), "to": addr(2), "tokenId": id.to_string() });
+            if transfer {
+                eff["type"] = json!("nft_transfer");
+                eff["amount"] = json!("1");
+            } else {
+                eff["type"] = json!("nft_approve");
+            }
+            return vec![eff];
+        }
+        return Vec::new();
+    }
+    if is(APPROVAL_FOR_ALL_TOPIC) && n == 3 {
+        let Some(approved) = hex_bigint(&lg.data) else { return Vec::new() };
+        return vec![json!({
+            "type": "nft_approval_for_all",
+            "token": token,
+            "from": addr(1),
+            "to": addr(2),
+            "approved": approved.sign() == num_bigint::Sign::Plus,
+        })];
+    }
+    if (is(TRANSFER_SINGLE_TOPIC) || is(TRANSFER_BATCH_TOPIC)) && n == 4 {
+        let Some(data) = hex_bytes(lg.data.strip_prefix("0x").unwrap_or(&lg.data)) else { return Vec::new() };
+        let pairs: Vec<(BigInt, BigInt)> = if is(TRANSFER_SINGLE_TOPIC) {
+            match (abi_word(&data, 0), abi_word(&data, 1)) {
+                (Some(id), Some(v)) => vec![(id, v)],
+                _ => return Vec::new(),
+            }
+        } else {
+            match (abi_uint_array(&data, 0), abi_uint_array(&data, 1)) {
+                (Some(ids), Some(vals)) if ids.len() == vals.len() => ids.into_iter().zip(vals).collect(),
+                _ => return Vec::new(),
+            }
+        };
+        let (operator, from, to) = (addr(1), addr(2), addr(3));
+        return pairs
+            .into_iter()
+            .map(|(id, v)| {
+                json!({
+                    "type": "nft_transfer",
+                    "token": token,
+                    "from": from,
+                    "to": to,
+                    "operator": operator,
+                    "tokenId": id.to_string(),
+                    "amount": v.to_string(),
+                })
+            })
+            .collect();
+    }
+    Vec::new()
+}
+
+/// The `i`-th 32-byte ABI word of `data`, as an unsigned integer.
+fn abi_word(data: &[u8], i: usize) -> Option<BigInt> {
+    let start = i.checked_mul(32)?;
+    Some(BigInt::from_bytes_be(num_bigint::Sign::Plus, data.get(start..start.checked_add(32)?)?))
+}
+
+/// The dynamic `uint256[]` whose offset is the `i`-th head word of `data`.
+/// Offsets and lengths are the node's (or dApp's) claim, so they are
+/// bounds-checked against what is actually there before anything is read.
+fn abi_uint_array(data: &[u8], i: usize) -> Option<Vec<BigInt>> {
+    let off = usize::try_from(&abi_word(data, i)?).ok()?;
+    let len = usize::try_from(&abi_word(data.get(off..)?, 0)?).ok()?;
+    let body = data.get(off.checked_add(32)?..)?;
+    if len > body.len() / 32 {
         return None;
     }
-    let from = format!("0x{}", topic_to_address(&lg.topics[1]));
-    let to = format!("0x{}", topic_to_address(&lg.topics[2]));
-    let amt = hex_bigint(&lg.data)?;
-    Some(json!({
-        "type": kind,
-        "token": lg.address.to_lowercase(),
-        "from": from,
-        "to": to,
-        "amount": amt.to_string(),
-    }))
+    (0..len).map(|k| abi_word(body, k)).collect()
+}
+
+/// The address in the `i`-th 32-byte ABI word of `data`, as lowercase 0x-hex.
+fn abi_address(data: &[u8], i: usize) -> Option<String> {
+    let start = i.checked_mul(32)?;
+    Some(format!("0x{}", hex_lower(data.get(start + 12..start + 32)?)))
 }
 
 fn topic_to_address(topic: &str) -> String {
@@ -947,8 +1045,35 @@ fn decode_evm_call(call: &EvmCall<'_>) -> (String, Value) {
             return ("erc20_transfer".into(), json!({ "token": to, "to": addr, "amount": amt.to_string() }));
         }
     } else if *selector == ERC20_APPROVE_SELECTOR {
+        // Also ERC-721 `approve(to, tokenId)`: simulate_evm relabels it as
+        // `nft_approve` when the trace shows an ERC-721 Approval.
         if let Some((addr, amt)) = decode_erc20_args(args) {
             return ("erc20_approve".into(), json!({ "token": to, "spender": addr, "amount": amt.to_string() }));
+        }
+    } else if *selector == SET_APPROVAL_FOR_ALL_SELECTOR {
+        if let Some((operator, approved)) = decode_erc20_args(args) {
+            let approved = approved.sign() == num_bigint::Sign::Plus;
+            return ("nft_approval_for_all".into(), json!({ "token": to, "operator": operator, "approved": approved }));
+        }
+    } else if [ERC721_SAFE_TRANSFER_SELECTOR, ERC721_SAFE_TRANSFER_DATA_SELECTOR, ERC1155_SAFE_TRANSFER_SELECTOR].contains(selector) {
+        let amount = if *selector == ERC1155_SAFE_TRANSFER_SELECTOR { abi_word(args, 3) } else { Some(BigInt::from(1)) };
+        if let (Some(from), Some(dest), Some(id), Some(amount)) = (abi_address(args, 0), abi_address(args, 1), abi_word(args, 2), amount) {
+            return (
+                "nft_transfer".into(),
+                json!({ "token": to, "from": from, "to": dest, "tokenId": id.to_string(), "amount": amount.to_string() }),
+            );
+        }
+    } else if *selector == ERC1155_SAFE_BATCH_TRANSFER_SELECTOR {
+        if let (Some(from), Some(dest), Some(ids), Some(vals)) =
+            (abi_address(args, 0), abi_address(args, 1), abi_uint_array(args, 2), abi_uint_array(args, 3))
+        {
+            if ids.len() == vals.len() {
+                let dec = |v: Vec<BigInt>| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+                return (
+                    "nft_batch_transfer".into(),
+                    json!({ "token": to, "from": from, "to": dest, "tokenIds": dec(ids), "amounts": dec(vals) }),
+                );
+            }
         }
     }
     ("unknown".into(), json!({ "selector": format!("0x{}", hex_lower(selector)), "data": format!("0x{}", hex_lower(data)) }))
@@ -1100,7 +1225,9 @@ fn extract_balance_changes(raw: &Value) -> Vec<Value> {
 }
 
 /// Non-blocking EVM approval warnings (recipient-is-contract, unlimited-approve).
-async fn evm_warnings(rpc: &str, tx: &Value, call: &EvmCall<'_>, data_hex: &str) -> Vec<Value> {
+/// `nft_approve` marks an `approve` the trace showed to be ERC-721: its word is
+/// a token id, not an allowance, so it is never "unlimited".
+async fn evm_warnings(rpc: &str, tx: &Value, call: &EvmCall<'_>, data_hex: &str, nft_approve: bool) -> Vec<Value> {
     let mut out = Vec::new();
     let typ = tx.get("type").and_then(Value::as_str).unwrap_or("");
     let to = call.to.as_str();
@@ -1125,9 +1252,8 @@ async fn evm_warnings(rpc: &str, tx: &Value, call: &EvmCall<'_>, data_hex: &str)
     });
     if let Some((selector, args)) = call.data.split_first_chunk::<4>() {
         if let Some((_, word)) = decode_erc20_args(args) {
-            // Unlimited = top bit set (>= 2^255).
-            let is_unlimited = word >= (BigInt::from(1) << 255);
-            let grants = *selector == ERC20_APPROVE_SELECTOR || *selector == ERC20_INCREASE_ALLOWANCE_SELECTOR;
+            let is_unlimited = word >= (BigInt::from(1) << UNLIMITED_APPROVAL_BITS);
+            let grants = (*selector == ERC20_APPROVE_SELECTOR && !nft_approve) || *selector == ERC20_INCREASE_ALLOWANCE_SELECTOR;
             if grants && is_unlimited {
                 out.push(unlimited);
             } else if *selector == ERC20_INCREASE_ALLOWANCE_SELECTOR {
@@ -1343,6 +1469,143 @@ mod tests {
         let out = sim("0xDEADBEEF00".into());
         assert_eq!(out["decodedArgs"]["selector"], "0xdeadbeef");
         assert_eq!(out["decodedArgs"]["data"], "0xdeadbeef00");
+    }
+
+    fn topic_hash(sig: &str) -> String {
+        format!("0x{}", hex_lower(&purecrypto::hash::keccak256(sig.as_bytes())))
+    }
+
+    fn word_hex(v: u64) -> String {
+        format!("{v:064x}")
+    }
+
+    fn addr_topic(byte: &str) -> String {
+        format!("0x{:0>64}", byte.repeat(20))
+    }
+
+    /// The event topic constants are the keccak of their signatures.
+    #[test]
+    fn event_topics_match_their_signatures() {
+        assert_eq!(TRANSFER_TOPIC, topic_hash("Transfer(address,address,uint256)"));
+        assert_eq!(APPROVAL_TOPIC, topic_hash("Approval(address,address,uint256)"));
+        assert_eq!(APPROVAL_FOR_ALL_TOPIC, topic_hash("ApprovalForAll(address,address,bool)"));
+        assert_eq!(TRANSFER_SINGLE_TOPIC, topic_hash("TransferSingle(address,address,address,uint256,uint256)"));
+        assert_eq!(TRANSFER_BATCH_TOPIC, topic_hash("TransferBatch(address,address,address,uint256[],uint256[])"));
+        for (sel, sig) in [
+            (ERC721_SAFE_TRANSFER_SELECTOR, "safeTransferFrom(address,address,uint256)"),
+            (ERC721_SAFE_TRANSFER_DATA_SELECTOR, "safeTransferFrom(address,address,uint256,bytes)"),
+            (ERC1155_SAFE_TRANSFER_SELECTOR, "safeTransferFrom(address,address,uint256,uint256,bytes)"),
+            (ERC1155_SAFE_BATCH_TRANSFER_SELECTOR, "safeBatchTransferFrom(address,address,uint256[],uint256[],bytes)"),
+            (SET_APPROVAL_FOR_ALL_SELECTOR, "setApprovalForAll(address,bool)"),
+        ] {
+            assert_eq!(sel, purecrypto::hash::keccak256(sig.as_bytes())[..4], "{sig}");
+        }
+    }
+
+    /// ERC-721 Transfer/Approval (token id in topics[3], empty data) and the
+    /// ERC-1155 / ApprovalForAll events become effects; ERC-20 keeps its shape.
+    #[test]
+    fn decode_log_covers_nft_events() {
+        let log = |topics: Vec<String>, data: String| CallLog { address: "0xC0FFEE".into(), topics, data };
+        let (a, b, op) = (addr_topic("aa"), addr_topic("bb"), addr_topic("cc"));
+
+        let erc20 = decode_log(&log(vec![TRANSFER_TOPIC.into(), a.clone(), b.clone()], format!("0x{}", word_hex(1000))));
+        assert_eq!(erc20, [json!({ "type": "erc20_transfer", "token": "0xc0ffee", "from": format!("0x{}", "aa".repeat(20)), "to": format!("0x{}", "bb".repeat(20)), "amount": "1000" })]);
+
+        let nft = decode_log(&log(vec![TRANSFER_TOPIC.into(), a.clone(), b.clone(), format!("0x{}", word_hex(42))], "0x".into()));
+        assert_eq!(nft.len(), 1);
+        assert_eq!(nft[0]["type"], "nft_transfer");
+        assert_eq!(nft[0]["tokenId"], "42");
+        assert_eq!(nft[0]["amount"], "1");
+        let appr = decode_log(&log(vec![APPROVAL_TOPIC.to_uppercase().replace("0X", "0x"), a.clone(), b.clone(), format!("0x{}", word_hex(7))], "0x".into()));
+        assert_eq!(appr[0]["type"], "nft_approve");
+        assert_eq!(appr[0]["tokenId"], "7");
+        assert_eq!(appr[0]["to"], format!("0x{}", "bb".repeat(20)));
+
+        let all = decode_log(&log(vec![APPROVAL_FOR_ALL_TOPIC.into(), a.clone(), op.clone()], format!("0x{}", word_hex(1))));
+        assert_eq!(all[0]["type"], "nft_approval_for_all");
+        assert_eq!(all[0]["approved"], true);
+        assert_eq!(all[0]["to"], format!("0x{}", "cc".repeat(20)));
+
+        let single = decode_log(&log(
+            vec![TRANSFER_SINGLE_TOPIC.into(), op.clone(), a.clone(), b.clone()],
+            format!("0x{}{}", word_hex(5), word_hex(3)),
+        ));
+        assert_eq!(single[0]["type"], "nft_transfer");
+        assert_eq!((single[0]["tokenId"].as_str(), single[0]["amount"].as_str()), (Some("5"), Some("3")));
+        assert_eq!(single[0]["operator"], format!("0x{}", "cc".repeat(20)));
+
+        // TransferBatch: ids [1, 2], values [10, 20].
+        let batch_data = format!(
+            "0x{}{}{}{}{}{}{}{}",
+            word_hex(64), word_hex(160),
+            word_hex(2), word_hex(1), word_hex(2),
+            word_hex(2), word_hex(10), word_hex(20),
+        );
+        let batch = decode_log(&log(vec![TRANSFER_BATCH_TOPIC.into(), op.clone(), a.clone(), b.clone()], batch_data));
+        let pairs: Vec<(&str, &str)> = batch.iter().map(|e| (e["tokenId"].as_str().unwrap(), e["amount"].as_str().unwrap())).collect();
+        assert_eq!(pairs, [("1", "10"), ("2", "20")]);
+        // A batch whose claimed length overruns the data decodes to nothing (no panic).
+        let lying = format!("0x{}{}{}", word_hex(64), word_hex(64), word_hex(u64::MAX));
+        assert!(decode_log(&log(vec![TRANSFER_BATCH_TOPIC.into(), op, a, b], lying)).is_empty());
+    }
+
+    /// NFT calldata decodes as NFT methods, an ERC-721 `approve` the trace
+    /// identifies is labelled `nft_approve` (and never "unlimited"), and the
+    /// unlimited-approval warning fires from 2^128.
+    #[test]
+    fn simulate_evm_decodes_nft_calls_and_flags_large_approvals() {
+        let env = Env::init_memory().unwrap();
+        let to = "0x00000000000000000000000000000000000000bb";
+        let codes = |out: &Value| -> Vec<String> {
+            out["warnings"].as_array().map(|w| w.iter().map(|x| x["code"].as_str().unwrap().to_owned()).collect()).unwrap_or_default()
+        };
+        let sim = |data: String| {
+            let (rpc, _) = mock_rpc_log(r#""0x""#);
+            simulate(&env, &json!({ "type": "evm", "to": to, "data": data, "RPC": rpc })).unwrap()
+        };
+        let spender = format!("{:0>64}", "aa");
+        let from = format!("{:0>64}", "11");
+
+        // 2^128 is unlimited; just below is not.
+        let two_128 = format!("{:0>64}", format!("1{}", "0".repeat(32)));
+        assert_eq!(codes(&sim(format!("0x095ea7b3{spender}{two_128}"))), ["erc20_approve_unlimited"]);
+        let below = format!("{:0>64}", "f".repeat(32));
+        assert!(codes(&sim(format!("0x095ea7b3{spender}{below}"))).is_empty());
+
+        let out = sim(format!("0xa22cb465{spender}{}", word_hex(1)));
+        assert_eq!(out["decodedMethod"], "nft_approval_for_all", "{out}");
+        assert_eq!(out["decodedArgs"]["approved"], true);
+        assert_eq!(codes(&out), ["set_approval_for_all"]);
+
+        let out = sim(format!("0x42842e0e{from}{spender}{}", word_hex(9)));
+        assert_eq!(out["decodedMethod"], "nft_transfer", "{out}");
+        assert_eq!((out["decodedArgs"]["tokenId"].as_str(), out["decodedArgs"]["amount"].as_str()), (Some("9"), Some("1")));
+        let out = sim(format!("0xf242432a{from}{spender}{}{}{}{}", word_hex(9), word_hex(4), word_hex(160), word_hex(0)));
+        assert_eq!(out["decodedMethod"], "nft_transfer", "{out}");
+        assert_eq!(out["decodedArgs"]["amount"], "4");
+        let out = sim(format!(
+            "0x2eb2c2d6{from}{spender}{}{}{}{}{}{}{}{}",
+            word_hex(160), word_hex(224), word_hex(288),
+            word_hex(1), word_hex(9), word_hex(1), word_hex(4), word_hex(0),
+        ));
+        assert_eq!(out["decodedMethod"], "nft_batch_transfer", "{out}");
+        assert_eq!(out["decodedArgs"]["tokenIds"], json!(["9"]));
+        assert_eq!(out["decodedArgs"]["amounts"], json!(["4"]));
+
+        // ERC-721 approve with a huge (hash-like) token id: the trace's
+        // 4-topic Approval relabels it, and it is not an unlimited allowance.
+        let token_id = "f".repeat(64);
+        let trace = format!(
+            r#"{{"type":"CALL","from":"0x{}","to":"{to}","value":"0x0","gasUsed":"0x5208","logs":[{{"address":"{to}","topics":["{APPROVAL_TOPIC}","{}","{}","0x{token_id}"],"data":"0x"}}]}}"#,
+            "11".repeat(20), addr_topic("11"), addr_topic("aa"),
+        );
+        let rpc = mock_routes(vec![("debug_traceCall", trace), ("eth_estimateGas", r#""0x5208""#.into()), ("eth_gasPrice", r#""0x1""#.into())]);
+        let out = simulate(&env, &json!({ "type": "evm", "to": to, "data": format!("0x095ea7b3{spender}{token_id}"), "RPC": rpc })).unwrap();
+        assert_eq!(out["decodedMethod"], "nft_approve", "{out}");
+        assert_eq!(out["decodedArgs"]["spender"], "0x00000000000000000000000000000000000000aa");
+        assert!(codes(&out).is_empty(), "{out}");
+        assert_eq!(out["effects"][0]["type"], "nft_approve", "{out}");
     }
 
     // Audit L1: strings from the node or the dApp are never byte-sliced blind —
