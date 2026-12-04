@@ -145,9 +145,9 @@ void main(List<String> args) async {
     // download, loudly.
     final checksums = _loadChecksums(input.packageRoot, version);
     // Re-run the hook when the version or the pins change.
-    output.addDependency(pubspecFile.uri);
+    output.dependencies.add(pubspecFile.uri);
     if (checksums != null) {
-      output.addDependency(input.packageRoot.resolve(_checksumsFile));
+      output.dependencies.add(input.packageRoot.resolve(_checksumsFile));
     }
     final String? expectedSha256;
     if (checksums == null) {
