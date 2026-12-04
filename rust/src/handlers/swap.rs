@@ -100,8 +100,14 @@ fn client_id(env: &Env) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-fn backend(params: &Value) -> &str {
-    params.get("Backend").and_then(Value::as_str).unwrap_or(crate::rest::DEFAULT_HOST)
+/// The OKX proxy host: the `Backend` override (tests), held to the same URL
+/// rules as an RPC endpoint, else the production host.
+fn backend(params: &Value) -> Result<&str, ApiError> {
+    let Some(url) = params.get("Backend").and_then(Value::as_str) else {
+        return Ok(crate::rest::DEFAULT_HOST);
+    };
+    crate::models::network::validate_rpc_url(url).map_err(|e| swap_err(400, "invalid_request", format!("Backend: {e}")))?;
+    Ok(url)
 }
 
 /// The network a request targets: `network` (id or `type.chainId`), else the
@@ -181,6 +187,7 @@ fn require_account(a: Option<Account>, net_kind: &str) -> Result<Account, ApiErr
 /// the chain default ([`super::resolve_rpc_for_kind`]).
 fn resolve_rpc(env: &Env, params: &Value, net: &Network) -> Result<String, ApiError> {
     if let Some(url) = str_param(params, &["RPC", "rpc"]) {
+        crate::models::network::validate_rpc_url(url).map_err(|e| swap_err(400, "invalid_request", format!("RPC: {e}")))?;
         return Ok(url.to_owned());
     }
     match net.resolved_rpc() {
@@ -246,7 +253,7 @@ fn resolve_max_amount_in(
 fn finalize_quote(env: &Env, params: &Value, q: &mut Quote, account: Option<&Account>, net: &Network, max: bool) -> Result<(), ApiError> {
     if let Some(a) = account {
         let rpc = resolve_rpc(env, params, net).ok();
-        swap::apply_evm_approval(q, client_id(env).as_deref(), backend(params), &net.chain_id, rpc.as_deref(), &a.address);
+        swap::apply_evm_approval(q, client_id(env).as_deref(), backend(params)?, &net.chain_id, rpc.as_deref(), &a.address);
     }
     q.quote_id = swap::new_quote_id();
     let expires = chrono::Utc::now() + chrono::Duration::from_std(QUOTE_TTL).unwrap_or_default();
@@ -297,6 +304,7 @@ struct QuoteRequest {
 }
 
 fn quote_request(env: &Env, params: &Value) -> Result<QuoteRequest, ApiError> {
+    backend(params)?;
     let net = resolve_network(env, params)?;
     let provider = resolve_provider(&net, params)?;
     let token_in = token_ref(params, &["tokenIn", "TokenIn"])?;
@@ -328,7 +336,7 @@ fn resolve_amount_in(env: &Env, params: &Value, req: &QuoteRequest) -> Result<(S
 fn fetch_quote(env: &Env, params: &Value, req: &QuoteRequest, amount_in: &str) -> Result<Quote, crate::Error> {
     swap::get_quote(
         client_id(env).as_deref(),
-        backend(params),
+        backend(params).unwrap_or(crate::rest::DEFAULT_HOST), // validated by quote_request
         &req.net.kind,
         &req.net.chain_id,
         req.token_in.clone(),
@@ -588,9 +596,14 @@ pub fn execute(env: &Env, params: &Value) -> ApiResult {
     if super::crosschain::is_cross_quote(params) {
         return super::crosschain::execute(env, params);
     }
-    let Some(quote_id) = str_param(params, &["quoteId", "QuoteId"]).filter(|_| param(params, &["TokenIn"]).is_none()) else {
-        return execute_direct(env, params);
-    };
+    // Only a cached quote executes: its approved amounts are what the provider's
+    // swap tx is checked against. (The legacy quote-less form, pair and RPC
+    // passed directly, signed with no such checks; the Dart SwapApi never used it.)
+    if param(params, &["TokenIn", "tokenIn"]).is_some() {
+        return Err(swap_err(400, "invalid_request", "Swap:execute runs a quote by quoteId; quote the pair first"));
+    }
+    let quote_id = str_param(params, &["quoteId", "QuoteId"])
+        .ok_or_else(|| swap_err(400, "invalid_request", "quoteId is required"))?;
     let unlock = unlock_keys(params);
     let (entry, net) = load_quote(env, quote_id)?;
     let q = entry.quote.clone();
@@ -607,19 +620,20 @@ pub fn execute(env: &Env, params: &Value) -> ApiResult {
         None => swap::Signer::Keys(&unlock),
     };
     let cid = client_id(env);
+    let base = backend(params)?;
     let mev = swap::mev_enabled(param(params, &["mevProtection", "MevProtection"]).and_then(Value::as_bool));
     let amount_in = q.amount_in.value().map(|v| v.to_string()).unwrap_or_default();
     let guard = swap::ExecuteGuard::for_quote(&q);
 
     let res = match net.kind.as_str() {
         "solana" => swap::execute_solana_guarded(
-            env, &account.id, &signer, cid.as_deref(), backend(params), "", &net.chain_id, &q.token_in, &q.token_out,
+            env, &account.id, &signer, cid.as_deref(), base, "", &net.chain_id, &q.token_in, &q.token_out,
             &amount_in, q.slippage_bps, mev, &q.quote_id, &guard,
         ),
         "evm" => {
             let rpc = resolve_rpc(env, params, &net)?;
             swap::execute_evm_guarded(
-                env, &account.id, &signer, cid.as_deref(), backend(params), &rpc, &net.chain_id, &q.token_in,
+                env, &account.id, &signer, cid.as_deref(), base, &rpc, &net.chain_id, &q.token_in,
                 &q.token_out, &amount_in, q.slippage_bps, mev, &q.quote_id, &guard,
             )
         }
@@ -652,38 +666,6 @@ pub fn execute(env: &Env, params: &Value) -> ApiResult {
         };
     }
     Ok(out)
-}
-
-/// Legacy `Swap:execute` {Account, TokenIn, TokenOut, AmountIn, SlippageBps?,
-/// RPC, Keys, MevProtection?, QuoteId?} — quote-less execution with the pair
-/// supplied directly (`QuoteId` is then only OKX's correlation id).
-fn execute_direct(env: &Env, params: &Value) -> ApiResult {
-    let account_id = str_param(params, &["Account"])
-        .ok_or_else(|| swap_err(400, "invalid_request", "quoteId is required"))?;
-    let net = resolve_network(env, params)?;
-    if net.kind != "evm" && net.kind != "solana" {
-        return Err(ApiError::new(400, "Swap:execute supports evm and solana"));
-    }
-    let token_in = token_ref(params, &["TokenIn", "tokenIn"])?;
-    let token_out = token_ref(params, &["TokenOut", "tokenOut"])?;
-    let amount_in = str_param(params, &["AmountIn", "amountIn"]).ok_or_else(|| ApiError::new(400, "AmountIn required"))?;
-    let rpc = str_param(params, &["RPC"]).ok_or_else(|| ApiError::new(400, "RPC required"))?;
-    let cid = client_id(env);
-    let unlock = unlock_keys(params);
-    let protocol = crate::models::account::fetch(env, account_id).ok().flatten().and_then(|a| super::signer::hardware_protocol(env, &a));
-    let signer = match &protocol {
-        Some(protocol) => swap::Signer::Device { protocol, params },
-        None => swap::Signer::Keys(&unlock),
-    };
-    let mev = swap::mev_enabled(param(params, &["MevProtection", "mevProtection"]).and_then(Value::as_bool));
-    let quote_id = str_param(params, &["QuoteId", "quoteId"]).map(str::to_owned).unwrap_or_else(swap::new_quote_id);
-    let slip = slippage(params);
-    let res = if net.kind == "solana" {
-        swap::execute_solana(env, account_id, &signer, cid.as_deref(), backend(params), rpc, &net.chain_id, &token_in, &token_out, amount_in, slip, mev, &quote_id)
-    } else {
-        swap::execute_evm(env, account_id, &signer, cid.as_deref(), backend(params), rpc, &net.chain_id, &token_in, &token_out, amount_in, slip, mev, &quote_id)
-    };
-    res.map_err(ApiError::internal)
 }
 
 /// `Swap:buildApprovalData` — the ERC-20 `approve(spender, amount)` calldata for
@@ -724,7 +706,7 @@ pub fn order_status(env: &Env, params: &Value) -> ApiResult {
     let chain_index = swap::okx_chain_index(&net.kind, &net.chain_id).map_err(|e| swap_err(400, "unsupported_chain", e))?;
 
     let cid = client_id(env);
-    let entry = swap::okx_fetch_order_status(cid.as_deref(), backend(params), &chain_index, &account.address, order_id)
+    let entry = swap::okx_fetch_order_status(cid.as_deref(), backend(params)?, &chain_index, &account.address, order_id)
         .map_err(|e| swap_err(502, "provider_unavailable", format!("okx: orderStatus: {e}")))?;
     let status = swap::okx_tx_status_label(entry.as_ref());
     let mut res = swap::SwapOrderStatus {

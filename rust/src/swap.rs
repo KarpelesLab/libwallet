@@ -415,35 +415,6 @@ fn okx_slippage_percent(bps: u16) -> String {
     }
 }
 
-/// Execute an EVM swap (Go `okxExecuteEVM`): fetch the swap transaction from the
-/// OKX proxy, build a legacy EVM tx (gas raised 50% per OKX guidance), DKLs-sign
-/// it locally, and broadcast **through OKX** (`Crypto/Okx:broadcastTransaction`,
-/// MEV protection per `mev`) rather than our own node — OKX routes it through a
-/// MEV-protected mempool where supported. Confirms settlement via orderStatus
-/// (OKX returns an orderId on accept, before the tx lands, so a revert would
-/// otherwise read as a phantom success). Returns `{chain, hash, orderId, quoteId}`.
-#[allow(clippy::too_many_arguments)]
-pub fn execute_evm(
-    env: &Env,
-    account_id: &str,
-    signer: &Signer<'_>,
-    client_id: Option<&str>,
-    base: &str,
-    rpc: &str,
-    chain_id: &str,
-    token_in: &TokenRef,
-    token_out: &TokenRef,
-    amount_in: &str,
-    slippage_bps: u16,
-    mev: bool,
-    quote_id: &str,
-) -> Result<serde_json::Value> {
-    execute_evm_guarded(
-        env, account_id, signer, client_id, base, rpc, chain_id, token_in, token_out, amount_in, slippage_bps, mev,
-        quote_id, &ExecuteGuard::default(),
-    )
-}
-
 /// What the user approved in a cached quote, checked against the provider's
 /// `/swap` response before anything is signed (Go `okxValidateEVMTx` /
 /// `okxAssertMinReceive`). Empty fields skip their check.
@@ -503,8 +474,18 @@ pub enum Signer<'a> {
     Device { protocol: &'a str, params: &'a Value },
 }
 
-/// [`execute_evm`] with the quote-approval tripwires of `guard` applied to the
-/// fetched swap tx before signing.
+/// Execute an EVM swap (Go `okxExecuteEVM`): fetch the swap transaction from the
+/// OKX proxy, build a legacy EVM tx (gas raised 50% per OKX guidance), DKLs-sign
+/// it locally, and broadcast **through OKX** (`Crypto/Okx:broadcastTransaction`,
+/// MEV protection per `mev`) rather than our own node — OKX routes it through a
+/// MEV-protected mempool where supported. Confirms settlement via orderStatus
+/// (OKX returns an orderId on accept, before the tx lands, so a revert would
+/// otherwise read as a phantom success). Returns `{chain, hash, orderId, quoteId}`.
+///
+/// The quote-approval tripwires of `guard` are applied to the fetched swap tx
+/// before signing, and its `tx.to` must be OKX's router for the chain (from
+/// `Crypto/Okx:supportedChains`) on every swap, native-in included: when the
+/// router can't be looked up, nothing is signed.
 #[allow(clippy::too_many_arguments)]
 pub fn execute_evm_guarded(
     env: &Env,
@@ -555,6 +536,15 @@ pub fn execute_evm_guarded(
     }
     // Tripwires: the /swap tx is signed as-is, so it must still match the quote.
     guard.check(tx, slippage_bps)?;
+    // ...and it must call OKX's router, whatever the input token: native-in
+    // swaps have no approved spender in the quote, so look it up here and
+    // refuse to sign when it can't be confirmed.
+    let router = okx_approve_address(client_id, base, &chain_index).map_err(|e| {
+        Error::Env(format!("okx: cannot confirm the swap router for chain {chain_index} ({e}); refusing to sign"))
+    })?;
+    if !to.trim().eq_ignore_ascii_case(router.trim()) {
+        return Err(Error::Env(format!("okx: swap tx.to {to:?} is not OKX's router {router:?} for chain {chain_index}")));
+    }
     let value =tx.get("value").and_then(Value::as_str).unwrap_or("0").to_owned();
     // The provider's gas / gasPrice are untrusted: bound both before signing.
     let gas = okx_checked_gas(chain_id, tx.get("gas").and_then(Value::as_str).unwrap_or(""))?;
@@ -697,6 +687,130 @@ pub fn decode_solana_tx_data(s: &str, signer: &[u8; 32]) -> Result<Vec<u8>> {
         .ok_or_else(|| Error::Env("tx.data is neither valid base58 nor base64 transaction".into()))
 }
 
+/// Refuse an OKX Solana swap message whose top-level instructions spend the
+/// user's authority outside the swap (the tx used to be signed blind, only its
+/// fee payer and the echoed minReceive checked). The router call itself is
+/// left to OKX, but around it only the plumbing a swap needs is accepted:
+///
+/// - System: `Transfer` from the user only to the user or their wSOL ATA;
+///   `CreateAccount[WithSeed]` funded by the user only for a token-program
+///   owned account. Every other System instruction (Assign, Allocate*,
+///   TransferWithSeed, the nonce family) is refused.
+/// - SPL Token / Token-2022: `InitializeAccount*` only with the user as owner;
+///   `CloseAccount` only paying the rent to the user; `Transfer[Checked]` /
+///   `Burn[Checked]` not under the user's authority; Approve / ApproveChecked /
+///   SetAuthority and every other instruction refused (SyncNative, Revoke and
+///   the read-only helpers pass).
+///
+/// Accounts loaded through a v0 address-lookup table can't be resolved here;
+/// where the check needs one to be the user, it fails closed. Programs other
+/// than System / SPL Token / Token-2022 (the router, ComputeBudget, the ATA
+/// program) are not restricted: no OKX router program id is pinned in this
+/// repo to build an allowlist from.
+pub fn okx_check_solana_message(message: &[u8], user: &[u8; 32]) -> Result<()> {
+    use crate::solana::read_compact_u16;
+    use crate::solana_spl::{program_id, SPL_TOKEN_PROGRAM_B58, TOKEN_2022_PROGRAM_B58};
+    let bad = || Error::Env("okx solana tx: malformed message".into());
+    let refuse = |what: &str| Err(Error::Env(format!("okx solana tx: refusing to sign: {what}")));
+    let mut pos = 0usize;
+    if *message.first().ok_or_else(bad)? & 0x80 != 0 {
+        if message[0] & 0x7f != 0 {
+            return refuse("unsupported transaction version");
+        }
+        pos = 1;
+    }
+    pos += 3; // header
+    let (nkeys, c) = read_compact_u16(message.get(pos..).ok_or_else(bad)?).ok_or_else(bad)?;
+    pos += c;
+    let keys_end = pos + nkeys as usize * 32;
+    let keys: Vec<[u8; 32]> = message
+        .get(pos..keys_end)
+        .ok_or_else(bad)?
+        .chunks_exact(32)
+        .map(|k| k.try_into().unwrap_or([0u8; 32]))
+        .collect();
+    pos = keys_end + 32; // recent blockhash
+
+    let system = [0u8; 32];
+    let spl = program_id(SPL_TOKEN_PROGRAM_B58);
+    let t22 = program_id(TOKEN_2022_PROGRAM_B58);
+    let wsol_ata = crate::solana_spl::derive_ata(user, &program_id(WRAPPED_SOL_MINT), &spl);
+    // The static key an instruction's account index names (None: missing, or
+    // loaded from a lookup table).
+    let key = |accts: &[u8], i: usize| accts.get(i).and_then(|&k| keys.get(k as usize));
+    let is_user = |k: Option<&[u8; 32]>| k == Some(user);
+
+    let (nix, c) = read_compact_u16(message.get(pos..).ok_or_else(bad)?).ok_or_else(bad)?;
+    pos += c;
+    for _ in 0..nix {
+        let prog = *message.get(pos).ok_or_else(bad)? as usize;
+        pos += 1;
+        let (na, c) = read_compact_u16(message.get(pos..).ok_or_else(bad)?).ok_or_else(bad)?;
+        pos += c;
+        let accts = message.get(pos..pos + na as usize).ok_or_else(bad)?;
+        pos += na as usize;
+        let (nd, c) = read_compact_u16(message.get(pos..).ok_or_else(bad)?).ok_or_else(bad)?;
+        pos += c;
+        let data = message.get(pos..pos + nd as usize).ok_or_else(bad)?;
+        pos += nd as usize;
+        let program = keys.get(prog).ok_or_else(bad)?;
+
+        if *program == system {
+            match data.get(..4).map(|d| u32::from_le_bytes([d[0], d[1], d[2], d[3]])) {
+                // Transfer: from the user only to the user's own accounts.
+                Some(2) => {
+                    let to = key(accts, 1);
+                    if is_user(key(accts, 0)) && !is_user(to) && (to.is_none() || to.copied() != wsol_ata) {
+                        return refuse("a SOL transfer from the wallet to an account that is not its own");
+                    }
+                }
+                // CreateAccount / CreateAccountWithSeed: the owner program is
+                // the trailing 32 bytes of both.
+                Some(0) | Some(3) => {
+                    let owner = data.len().checked_sub(32).and_then(|o| data.get(o..)).ok_or_else(bad)?;
+                    if is_user(key(accts, 0)) && owner != spl.as_slice() && owner != t22.as_slice() {
+                        return refuse("a wallet-funded account owned by a program other than the token program");
+                    }
+                }
+                _ => return refuse("a System instruction other than Transfer / CreateAccount"),
+            }
+        } else if *program == spl || *program == t22 {
+            match data.first().copied() {
+                // InitializeAccount: [account, mint, owner, rent].
+                Some(1) => {
+                    if !is_user(key(accts, 2)) {
+                        return refuse("a token account initialized for an owner other than the wallet");
+                    }
+                }
+                // InitializeAccount2 / 3: the owner is in the data.
+                Some(16) | Some(18) => {
+                    if data.get(1..33) != Some(user.as_slice()) {
+                        return refuse("a token account initialized for an owner other than the wallet");
+                    }
+                }
+                // CloseAccount: [account, destination, owner].
+                Some(9) => {
+                    if !is_user(key(accts, 1)) {
+                        return refuse("a token account closed to an account that is not the wallet");
+                    }
+                }
+                // Transfer [src, dst, auth], Burn / BurnChecked [acct, mint,
+                // auth], TransferChecked [src, mint, dst, auth].
+                Some(op @ (3 | 8 | 12 | 15)) => {
+                    if is_user(key(accts, if op == 12 { 3 } else { 2 })) {
+                        return refuse("a token transfer or burn under the wallet's authority outside the swap");
+                    }
+                }
+                // Revoke, SyncNative, GetAccountDataSize, InitializeImmutableOwner,
+                // AmountToUiAmount, UiAmountToAmount.
+                Some(5 | 17 | 21 | 22 | 23 | 24) => {}
+                _ => return refuse("a token instruction that can hand over the wallet's tokens or authority"),
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Bounds the Solana fetch→sign→broadcast retries (Go `okxSolanaBroadcastAttempts`).
 const OKX_SOLANA_BROADCAST_ATTEMPTS: u32 = 3;
 
@@ -707,31 +821,11 @@ const OKX_SOLANA_BROADCAST_ATTEMPTS: u32 = 3;
 /// found"). On a retryable broadcast/settlement failure, re-fetches with a fresh
 /// blockhash and re-signs (up to 3 attempts). Confirms via orderStatus. Returns
 /// `{chain, hash, signature, orderId, quoteId}`. `rpc` is unused now that
-/// broadcast goes through OKX, but kept for signature parity with `execute_evm`.
-#[allow(clippy::too_many_arguments)]
-pub fn execute_solana(
-    env: &Env,
-    account_id: &str,
-    signer: &Signer<'_>,
-    client_id: Option<&str>,
-    base: &str,
-    rpc: &str,
-    chain_id: &str,
-    token_in: &TokenRef,
-    token_out: &TokenRef,
-    amount_in: &str,
-    slippage_bps: u16,
-    mev: bool,
-    quote_id: &str,
-) -> Result<serde_json::Value> {
-    execute_solana_guarded(
-        env, account_id, signer, client_id, base, rpc, chain_id, token_in, token_out, amount_in, slippage_bps, mev,
-        quote_id, &ExecuteGuard::default(),
-    )
-}
-
-/// [`execute_solana`] with the quote's min-receive tripwire (`guard`) applied
-/// to each fetched swap tx before signing.
+/// broadcast goes through OKX, but kept for signature parity with
+/// [`execute_evm_guarded`].
+///
+/// Each fetched swap tx must pass the quote's min-receive tripwire (`guard`)
+/// and [`okx_check_solana_message`] before it is signed.
 #[allow(clippy::too_many_arguments)]
 pub fn execute_solana_guarded(
     env: &Env,
@@ -780,8 +874,8 @@ pub fn execute_solana_guarded(
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
             .ok_or_else(|| Error::Env("okx: solana swap returned empty tx.data".into()))?;
-        // The Solana tx body is opaque, but OKX echoes the minReceiveAmount it
-        // baked in — refuse to sign below the floor the user approved.
+        // OKX echoes the minReceiveAmount it baked into the router call —
+        // refuse to sign below the floor the user approved.
         if let Some(tx) = entry.get("tx") {
             guard.check(tx, slippage_bps)?;
         }
@@ -790,6 +884,9 @@ pub fn execute_solana_guarded(
         let message = crate::solana::tx_message(&raw_tx)
             .ok_or_else(|| Error::Env("okx solana tx: no message".into()))?
             .to_vec();
+        // The body is otherwise signed as-is: refuse anything that uses the
+        // user's authority outside the swap itself.
+        okx_check_solana_message(&message, &signer)?;
 
         // FROST-sign the message and self-verify under the fee-payer key.
         let sig64: [u8; 64] = match signer_keys {
@@ -1410,6 +1507,10 @@ pub fn solana_rent_exempt_minimum(rpc: &str, data_bytes: u64) -> Result<u64> {
 /// `getMinimumBalanceForRentExemption` probe fails.
 pub const SOLANA_TOKEN_ACCOUNT_RENT: u64 = 2_039_280;
 
+/// Sanity ceiling on a node-reported token-account rent: 10× the canonical
+/// value. Above it the answer is treated as bogus and the fallback is used.
+pub const SOLANA_TOKEN_ACCOUNT_RENT_MAX: u64 = 10 * SOLANA_TOKEN_ACCOUNT_RENT;
+
 /// Extra lamports a native-SOL → SPL swap must hold back beyond the plain-send
 /// reservation — the reservation for `Swap:maxSpendable` on Solana (Go
 /// `solanaSwapSolReservation`, commit 03ad446). A native-SOL swap can create up
@@ -1436,22 +1537,24 @@ pub fn solana_swap_sol_reservation(
     if !is_native_token_address(token_in_addr) {
         return 0;
     }
-    let mut rent = solana_rent_exempt_minimum(rpc, 165).unwrap_or(0); // 165 = SPL token-account size
-    if rent == 0 {
+    // 165 = SPL token-account size. The node's answer is untrusted: anything
+    // implausible (0, or far above the canonical rent) uses the fallback.
+    let mut rent = solana_rent_exempt_minimum(rpc, 165).unwrap_or(0);
+    if rent == 0 || rent > SOLANA_TOKEN_ACCOUNT_RENT_MAX {
         rent = SOLANA_TOKEN_ACCOUNT_RENT;
     }
 
     let mut total = 0u64;
     // (1) Input wSOL wrap account, unless the user already holds wSOL.
     if !matches!(solana_has_token_account(rpc, owner, WRAPPED_SOL_MINT), Ok(true)) {
-        total += rent;
+        total = total.saturating_add(rent);
     }
     // (2) Output token ATA, unless it already exists or the output is wSOL.
     let out_mint = solana_native_mint_or_addr(token_out_addr);
     if out_mint != WRAPPED_SOL_MINT {
         let has = solana_has_token_account(rpc, owner, &out_mint).unwrap_or(false);
         if !has {
-            total += rent;
+            total = total.saturating_add(rent);
         }
     }
     total

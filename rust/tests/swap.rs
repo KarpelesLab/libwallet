@@ -30,6 +30,16 @@ fn mock_multi(responses: Vec<String>) -> String {
     format!("http://{addr}/")
 }
 
+/// OKX's `supportedChains`: chain 1's router is 0x1111….
+const SUPPORTED_CHAINS: &str =
+    r#"{"result":"success","data":[{"chainIndex":"1","dexTokenApproveAddress":"0x1111111111111111111111111111111111111111"}]}"#;
+
+/// The wSOL associated token account of `owner`.
+fn wsol_ata(owner: &[u8; 32]) -> [u8; 32] {
+    use libwallet::solana_spl::{derive_ata, program_id, SPL_TOKEN_PROGRAM_B58};
+    derive_ata(owner, &program_id("So11111111111111111111111111111111111111112"), &program_id(SPL_TOKEN_PROGRAM_B58)).unwrap()
+}
+
 #[test]
 fn execute_solana_splices_and_broadcasts() {
     use libwallet::models::{account, wallet};
@@ -56,9 +66,10 @@ fn execute_solana_splices_and_broadcasts() {
         .collect();
 
     // Build a swap tx blob: [compactU16(1)][zero sig:64][message]. The message
-    // names the account as signer slot 0 (so find_signer_slot + self-verify pass).
+    // names the account as signer slot 0 (so find_signer_slot + self-verify pass)
+    // and only wraps SOL into the account's own wSOL ATA.
     let from = pubkey_from_b64url(&acct.pubkey).unwrap();
-    let message = build_transfer_message(&from, &[9u8; 32], 500, &[1u8; 32]);
+    let message = build_transfer_message(&from, &wsol_ata(&from), 500, &[1u8; 32]);
     let mut raw_tx = vec![1u8]; // numSigs = 1
     raw_tx.extend_from_slice(&[0u8; 64]); // placeholder signature slot
     raw_tx.extend_from_slice(&message);
@@ -76,8 +87,9 @@ fn execute_solana_splices_and_broadcasts() {
     let token_in = TokenRef { address: "NATIVE".into(), symbol: "SOL".into(), decimals: 9 };
     let token_out = TokenRef { address: "EPjF...".into(), symbol: "USDC".into(), decimals: 6 };
 
-    let res = swap::execute_solana(
+    let res = swap::execute_solana_guarded(
         &env, &acct.id, &libwallet::swap::Signer::Keys(&unlock), None, &okx, node, "mainnet", &token_in, &token_out, "1000000000", 50, false, "q_test",
+        &swap::ExecuteGuard::default(),
     )
     .unwrap();
     assert_eq!(res["orderId"], "ord-sol");
@@ -123,6 +135,7 @@ fn execute_evm_signs_and_broadcasts() {
     // (GET orderStatus → success + on-chain txHash).
     let okx = mock_multi(vec![
         r#"{"result":"success","data":[{"tx":{"from":"0xfrom","to":"0x1111111111111111111111111111111111111111","value":"0","data":"0xabcdef","gas":"120000","gasPrice":"20000000000"}}]}"#.to_string(),
+        SUPPORTED_CHAINS.to_string(),
         r#"{"result":"success","data":[{"orderId":"ord-evm"}]}"#.to_string(),
         r#"{"result":"success","data":[{"orders":[{"orderId":"ord-evm","txStatus":"2","txHash":"0xLANDED"}]}]}"#.to_string(),
     ]);
@@ -135,8 +148,9 @@ fn execute_evm_signs_and_broadcasts() {
     let token_in = TokenRef { address: "0xIN".into(), symbol: "IN".into(), decimals: 18 };
     let token_out = TokenRef { address: "0xOUT".into(), symbol: "OUT".into(), decimals: 6 };
 
-    let res = swap::execute_evm(
+    let res = swap::execute_evm_guarded(
         &env, &a.id, &libwallet::swap::Signer::Keys(&unlock), None, &okx, &node, "1", &token_in, &token_out, "1000000000000000000", 50, true, "q_test",
+        &swap::ExecuteGuard::default(),
     )
     .unwrap();
     // Hash comes from the OKX orderStatus (the confirmed on-chain tx), not our node.
@@ -454,14 +468,14 @@ fn evm_account() -> (libwallet::Env, String, Vec<(String, String)>) {
 /// side, so reaching the broadcast fails) with the node at 20 gwei.
 fn execute_evm_with_tx(chain_id: &str, tx: &str) -> Result<serde_json::Value, libwallet::Error> {
     let (env, account_id, unlock) = evm_account();
-    let okx = mock_multi(vec![format!(r#"{{"result":"success","data":[{{"tx":{tx}}}]}}"#)]);
+    let okx = mock_multi(vec![format!(r#"{{"result":"success","data":[{{"tx":{tx}}}]}}"#), SUPPORTED_CHAINS.to_string()]);
     let node = mock_multi(vec![
         r#"{"jsonrpc":"2.0","id":1,"result":"0x3"}"#.to_string(),
         r#"{"jsonrpc":"2.0","id":1,"result":"0x4a817c800"}"#.to_string(),
     ]);
-    swap::execute_evm(
+    swap::execute_evm_guarded(
         &env, &account_id, &libwallet::swap::Signer::Keys(&unlock), None, &okx, &node, chain_id, &token("0xIN", "IN", 18), &token("0xOUT", "OUT", 6),
-        "1000000000000000000", 50, true, "q_test",
+        "1000000000000000000", 50, true, "q_test", &swap::ExecuteGuard::default(),
     )
 }
 
@@ -490,9 +504,9 @@ fn execute_evm_refuses_inflated_gas_price_and_gas() {
 fn execute_evm_refuses_non_numeric_chain_id() {
     // Used to sign for chain id 1 (mainnet) via `parse().unwrap_or(1)`.
     let (env, account_id, unlock) = evm_account();
-    let err = swap::execute_evm(
+    let err = swap::execute_evm_guarded(
         &env, &account_id, &libwallet::swap::Signer::Keys(&unlock), None, "http://unused.invalid", "http://unused.invalid", "mainnet",
-        &token("0xIN", "IN", 18), &token("0xOUT", "OUT", 6), "1000000000000000000", 50, true, "q_test",
+        &token("0xIN", "IN", 18), &token("0xOUT", "OUT", 6), "1000000000000000000", 50, true, "q_test", &swap::ExecuteGuard::default(),
     )
     .unwrap_err()
     .to_string();
@@ -511,4 +525,164 @@ fn execute_evm_refuses_malformed_call_data() {
         .to_string();
         assert!(err.contains("bad tx data hex"), "{data}: {err}");
     }
+}
+
+// ── audit: the OKX EVM swap target is always checked against the router ─────
+
+#[test]
+fn execute_evm_native_in_refuses_tx_to_other_than_router() {
+    // Native-in: the quote carries no approved spender, so the router comes
+    // from supportedChains at execute time.
+    let tx = r#"{"to":"0x9999999999999999999999999999999999999999","value":"1000000000000000000","data":"0xabcdef","gas":"120000","gasPrice":"20000000000"}"#;
+    let err = execute_evm_with_tx("1", tx).unwrap_err().to_string();
+    assert!(err.contains("is not OKX's router"), "{err}");
+}
+
+#[test]
+fn execute_evm_refuses_when_router_lookup_fails() {
+    let (env, account_id, unlock) = evm_account();
+    let tx = r#"{"to":"0x1111111111111111111111111111111111111111","value":"0","data":"0xabcdef","gas":"120000","gasPrice":"20000000000"}"#;
+    // supportedChains does not list chain 1: nothing may be signed.
+    let okx = mock_multi(vec![
+        format!(r#"{{"result":"success","data":[{{"tx":{tx}}}]}}"#),
+        r#"{"result":"success","data":[{"chainIndex":"56","dexTokenApproveAddress":"0x1111111111111111111111111111111111111111"}]}"#.to_string(),
+    ]);
+    let err = swap::execute_evm_guarded(
+        &env, &account_id, &libwallet::swap::Signer::Keys(&unlock), None, &okx, "http://unused.invalid", "1",
+        &token("NATIVE", "ETH", 18), &token("0xOUT", "OUT", 6), "1000000000000000000", 50, true, "q_test", &swap::ExecuteGuard::default(),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("cannot confirm the swap router"), "{err}");
+}
+
+// ── audit: the OKX Solana swap tx is no longer signed blind ─────────────────
+
+/// A legacy (or, with `v0`, version-0) message: fee payer = `keys[0]`, the
+/// only signer, then `ixs` as (program index, account indexes, data).
+fn sol_msg(v0: bool, keys: &[[u8; 32]], ixs: &[(u8, Vec<u8>, Vec<u8>)]) -> Vec<u8> {
+    let mut m = Vec::new();
+    if v0 {
+        m.push(0x80);
+    }
+    m.extend_from_slice(&[1, 0, 0]);
+    m.push(keys.len() as u8);
+    for k in keys {
+        m.extend_from_slice(k);
+    }
+    m.extend_from_slice(&[1u8; 32]);
+    m.push(ixs.len() as u8);
+    for (p, a, d) in ixs {
+        m.push(*p);
+        m.push(a.len() as u8);
+        m.extend_from_slice(a);
+        m.push(d.len() as u8);
+        m.extend_from_slice(d);
+    }
+    if v0 {
+        // One lookup table lending a single writable account (index keys.len()).
+        m.push(1);
+        m.extend_from_slice(&[7u8; 32]);
+        m.extend_from_slice(&[1, 0, 0]);
+    }
+    m
+}
+
+#[test]
+fn okx_solana_message_check_refuses_authority_grabs() {
+    use libwallet::solana_spl::{program_id, SPL_TOKEN_PROGRAM_B58, TOKEN_2022_PROGRAM_B58};
+    let user = [3u8; 32];
+    let other = [9u8; 32];
+    let ata = wsol_ata(&user);
+    let system = [0u8; 32];
+    let spl = program_id(SPL_TOKEN_PROGRAM_B58);
+    let t22 = program_id(TOKEN_2022_PROGRAM_B58);
+    let router = [42u8; 32];
+    let sys_ix = |op: u32, extra: &[u8]| {
+        let mut d = op.to_le_bytes().to_vec();
+        d.extend_from_slice(extra);
+        d
+    };
+    let lamports = 500u64.to_le_bytes();
+    // keys: 0 user, 1 wSOL ATA, 2 other, 3 system, 4 spl, 5 token-2022, 6 router
+    let keys = [user, ata, other, system, spl, t22, router];
+    let check = |ixs: &[(u8, Vec<u8>, Vec<u8>)]| swap::okx_check_solana_message(&sol_msg(false, &keys, ixs), &user);
+
+    // The swap plumbing passes: wrap into the own wSOL ATA, SyncNative, the
+    // router call, close the wSOL account back to the user.
+    check(&[
+        (3, vec![0, 1], sys_ix(2, &lamports)),
+        (4, vec![1], vec![17]),
+        (6, vec![0, 1, 2], vec![1, 2, 3]),
+        (4, vec![1, 0, 0], vec![9]),
+    ])
+    .unwrap();
+
+    let refused = |ixs: &[(u8, Vec<u8>, Vec<u8>)], what: &str| {
+        let err = check(ixs).unwrap_err().to_string();
+        assert!(err.contains("refusing to sign"), "{what}: {err}");
+    };
+    refused(&[(3, vec![0, 2], sys_ix(2, &lamports))], "SOL transfer to a foreign account");
+    refused(&[(3, vec![0], sys_ix(1, &other))], "System Assign");
+    refused(&[(3, vec![0, 0], sys_ix(9, &[]))], "System AllocateWithSeed");
+    refused(&[(3, vec![0, 2, 0], sys_ix(11, &lamports))], "System TransferWithSeed");
+    for tp in [4u8, 5] {
+        let mut set_auth = vec![6, 2, 1];
+        set_auth.extend_from_slice(&other);
+        refused(&[(tp, vec![1, 0], set_auth)], "SetAuthority");
+        refused(&[(tp, vec![1, 2, 0], [vec![4], lamports.to_vec()].concat())], "Approve");
+        refused(&[(tp, vec![1, 2, 2, 0], [vec![13], lamports.to_vec(), vec![9]].concat())], "ApproveChecked");
+        refused(&[(tp, vec![1, 2, 0], vec![9])], "CloseAccount to a foreign account");
+        refused(&[(tp, vec![1, 2, 0], [vec![3], lamports.to_vec()].concat())], "token Transfer by the user");
+        refused(&[(tp, vec![1, 2, 2, 0], [vec![12], lamports.to_vec(), vec![6]].concat())], "TransferChecked by the user");
+        refused(&[(tp, vec![1, 2, 2, 3], vec![1])], "InitializeAccount for another owner");
+        refused(&[(tp, vec![1, 2], [vec![18], other.to_vec()].concat())], "InitializeAccount3 for another owner");
+    }
+    // A wallet-funded account handed to a program other than the token program.
+    let mut create = lamports.to_vec();
+    create.extend_from_slice(&165u64.to_le_bytes());
+    create.extend_from_slice(&router);
+    refused(&[(3, vec![0, 2], sys_ix(0, &create))], "CreateAccount owned by a foreign program");
+
+    // v0: a transfer whose destination comes from a lookup table can't be
+    // shown to be the user's own, so it is refused.
+    let m = sol_msg(true, &keys, &[(3, vec![0, 7], sys_ix(2, &lamports))]);
+    assert!(swap::okx_check_solana_message(&m, &user).is_err());
+    let m = sol_msg(true, &keys, &[(3, vec![0, 1], sys_ix(2, &lamports))]);
+    swap::okx_check_solana_message(&m, &user).unwrap();
+    // Truncated garbage is malformed, not accepted.
+    assert!(swap::okx_check_solana_message(&[1, 0, 0, 5, 1], &user).is_err());
+}
+
+#[test]
+fn execute_solana_refuses_tx_draining_the_wallet() {
+    use libwallet::models::{account, wallet};
+    use libwallet::sign::KeyDescription;
+    use libwallet::solana::{build_transfer_message, pubkey_from_b64url};
+
+    let env = libwallet::Env::init_memory().unwrap();
+    wallet::init(&env).unwrap();
+    account::init(&env).unwrap();
+    let kds: Vec<KeyDescription> = ["a", "b", "c"]
+        .iter()
+        .map(|p| KeyDescription { kind: "Password".into(), key: format!("password{p}"), id: String::new() })
+        .collect();
+    let w = wallet::create(&env, "SOL", "ed25519", &kds).unwrap();
+    let acct = account::create(&env, &w.id, "", "solana", 0).unwrap();
+    let unlock: Vec<(String, String)> =
+        w.keys.iter().take(2).zip(["a", "b"]).map(|(k, p)| (k.id.clone(), format!("password{p}"))).collect();
+    let from = pubkey_from_b64url(&acct.pubkey).unwrap();
+    let mut raw_tx = vec![1u8];
+    raw_tx.extend_from_slice(&[0u8; 64]);
+    raw_tx.extend_from_slice(&build_transfer_message(&from, &[9u8; 32], 5_000_000_000, &[1u8; 32]));
+    let tx_data_b58 = bs58::encode(&raw_tx).into_string();
+    // Only the /swap answer is served: a broadcast attempt would fail differently.
+    let okx = mock_multi(vec![format!(r#"{{"result":"success","data":[{{"tx":{{"data":"{tx_data_b58}"}}}}]}}"#)]);
+    let err = swap::execute_solana_guarded(
+        &env, &acct.id, &libwallet::swap::Signer::Keys(&unlock), None, &okx, "", "mainnet",
+        &token("NATIVE", "SOL", 9), &token("EPjF...", "USDC", 6), "1000000000", 50, false, "q_test", &swap::ExecuteGuard::default(),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("not its own"), "{err}");
 }

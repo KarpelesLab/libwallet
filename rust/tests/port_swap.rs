@@ -215,6 +215,21 @@ fn solana_swap_sol_reservation_reserves_wrap_and_ata() {
 }
 
 #[test]
+fn solana_swap_sol_reservation_ignores_absurd_node_rent() {
+    // A node answering u64::MAX rent used to overflow `total += rent` (a
+    // panic in debug, a wrap to a tiny reservation in release); an implausible
+    // value now falls back to the canonical token-account rent.
+    let out_mint = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
+    let empty = || r#"{"jsonrpc":"2.0","id":1,"result":{"value":[]}}"#.to_string();
+    let rent_resp = format!(r#"{{"jsonrpc":"2.0","id":1,"result":{}}}"#, u64::MAX);
+    let node = mock_multi(vec![rent_resp, empty(), empty()]);
+    assert_eq!(
+        swap::solana_swap_sol_reservation(&node, "owner", "NATIVE", out_mint),
+        2 * swap::SOLANA_TOKEN_ACCOUNT_RENT
+    );
+}
+
+#[test]
 fn is_native_token_address_recognizes_forms() {
     assert!(swap::is_native_token_address(""));
     assert!(swap::is_native_token_address("NATIVE"));

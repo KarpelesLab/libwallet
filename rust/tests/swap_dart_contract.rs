@@ -227,10 +227,13 @@ fn use_network(h: usize, kind: &str, chain_id: &str, rpc: &str) {
 }
 
 /// A Solana swap tx blob OKX would return: one zeroed signature slot plus a
-/// message whose fee payer (signer slot 0) is the account.
+/// message whose fee payer (signer slot 0) is the account, wrapping SOL into
+/// its own wSOL ATA (anything paying a foreign account is refused).
 fn solana_swap_tx_b58(pubkey_b64url: &str) -> String {
+    use libwallet::solana_spl::{derive_ata, program_id, SPL_TOKEN_PROGRAM_B58};
     let from = libwallet::solana::pubkey_from_b64url(pubkey_b64url).unwrap();
-    let message = libwallet::solana::build_transfer_message(&from, &[9u8; 32], 500, &[1u8; 32]);
+    let ata = derive_ata(&from, &program_id(WSOL), &program_id(SPL_TOKEN_PROGRAM_B58)).unwrap();
+    let message = libwallet::solana::build_transfer_message(&from, &ata, 500, &[1u8; 32]);
     let mut raw = vec![1u8];
     raw.extend_from_slice(&[0u8; 64]);
     raw.extend_from_slice(&message);
@@ -790,5 +793,89 @@ fn evm_execute_rejects_swap_tx_without_min_receive() {
     assert_eq!(r["result"], "error");
     assert!(r["error"].as_str().unwrap().contains("no usable min-receive amount"), "{r}");
     assert!(seen_for(&seen, "Crypto/Okx:broadcastTransaction").is_empty(), "nothing may be broadcast");
+    LibwalletDestroy(h);
+}
+
+// ── audit: native-in EVM swaps are held to OKX's router too ─────────────────
+
+#[test]
+fn evm_native_in_execute_rejects_swap_tx_to_unknown_contract() {
+    let h = new_env();
+    let w = create_wallet(h, "secp256k1", "ethereum");
+    let (mock, seen) = mock_server(Box::new(move |route, params| match route {
+        "Crypto/Okx:quote" => okx_quote_entry(params, 2000, 1),
+        "Crypto/Okx:supportedChains" => {
+            json!([{ "chainIndex": "1", "dexTokenApproveAddress": "0x1111111111111111111111111111111111111111" }])
+        }
+        // Right value and min-receive, but the ETH goes to another contract.
+        "Crypto/Okx:swap" => json!([{ "tx": {
+            "to": "0x9999999999999999999999999999999999999999", "value": "1000000000000000000", "data": "0xab",
+            "gas": "120000", "gasPrice": "1", "minReceiveAmount": "1990000000000000000000",
+        }}]),
+        other => panic!("unexpected mock call {other}"),
+    }));
+    use_network(h, "evm", "1", &mock);
+    let q = ok(request(
+        h,
+        "Swap:quote",
+        json!({
+            "tokenIn": { "address": "NATIVE", "decimals": 18 },
+            "tokenOut": { "address": "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48", "decimals": 6 },
+            "amountIn": "1000000000000000000",
+            "Backend": mock,
+        }),
+    ));
+    assert!(q.get("approvalSpender").is_none(), "native-in has no spender: {q}");
+    let r = request(h, "Swap:execute", json!({ "quoteId": q["quoteId"], "Keys": w.keys, "Backend": mock }));
+    assert_eq!(r["result"], "error");
+    assert!(r["error"].as_str().unwrap().contains("is not OKX's router"), "{r}");
+    assert!(seen_for(&seen, "Crypto/Okx:broadcastTransaction").is_empty(), "nothing may be broadcast");
+    LibwalletDestroy(h);
+}
+
+// ── audit: legacy quote-less execute, unchecked Backend / RPC overrides ─────
+
+#[test]
+fn execute_requires_a_quote_and_overrides_are_validated() {
+    let h = new_env();
+    let w = create_wallet(h, "ed25519", "solana");
+    let (mock, seen) = solana_mock(solana_swap_tx_b58(&w.pubkey));
+    use_network(h, "solana", "mainnet", &mock);
+
+    // The legacy direct form (pair + RPC, no quote) no longer signs anything.
+    let r = request(
+        h,
+        "Swap:execute",
+        json!({
+            "Account": w.account_id, "TokenIn": { "address": "NATIVE", "decimals": 9 },
+            "TokenOut": { "address": USDC, "decimals": 6 }, "AmountIn": "1000", "RPC": mock, "Keys": w.keys,
+            "QuoteId": "q_x", "Backend": mock,
+        }),
+    );
+    assert!(r["error"].as_str().unwrap().starts_with("invalid_request:"), "{r}");
+    let r = request(h, "Swap:execute", json!({ "Keys": w.keys, "Backend": mock }));
+    assert!(r["error"].as_str().unwrap().contains("quoteId is required"), "{r}");
+    assert!(seen_for(&seen, "Crypto/Okx:swap").is_empty());
+
+    // A Backend / RPC override must pass the RPC URL rules (no plain-http
+    // public host, no internal address).
+    let quote = |extra: Value| {
+        let mut p = json!({
+            "tokenIn": { "address": "NATIVE", "decimals": 9 },
+            "tokenOut": { "address": USDC, "decimals": 6 },
+            "amountIn": "MAX",
+            "Backend": mock,
+        });
+        p.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        request(h, "Swap:quote", p)
+    };
+    for bad in ["http://example.com", "https://10.0.0.1", "file:///etc/passwd"] {
+        let r = quote(json!({ "Backend": bad }));
+        assert!(r["error"].as_str().unwrap().contains("Backend"), "{bad}: {r}");
+        let r = quote(json!({ "RPC": bad }));
+        assert!(r["error"].as_str().unwrap().contains("RPC"), "{bad}: {r}");
+    }
+    let r = request(h, "Swap:orderStatus", json!({ "orderId": "ord-sol", "Backend": "http://example.com" }));
+    assert!(r["error"].as_str().unwrap().contains("Backend"), "{r}");
     LibwalletDestroy(h);
 }
