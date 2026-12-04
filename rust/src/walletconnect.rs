@@ -498,11 +498,18 @@ pub fn request_violation(namespaces_json: &str, chain_id: &str, method: &str) ->
     let parsed: Value = serde_json::from_str(namespaces_json).ok()?;
     let namespaces = parsed.as_object().filter(|m| !m.is_empty())?;
 
+    // The request must name a CAIP-2 chain (`namespace:reference`). A bare
+    // namespace (`"eip155"`) would otherwise match a namespace key directly and
+    // skip the chain / accounts check below.
+    let (namespace, reference) = chain_id.split_once(':').unwrap_or(("", ""));
+    if namespace.is_empty() || reference.is_empty() {
+        return Some(BAD_CHAIN);
+    }
+
     let entry = match namespaces.get(chain_id) {
         // Namespace keyed by the chain itself (`"eip155:1": {…}`).
         Some(e) => e,
         None => {
-            let namespace = chain_id.split(':').next().unwrap_or("");
             let Some(e) = namespaces.get(namespace) else { return Some(BAD_CHAIN) };
             // The chain must be one the approval names, either in `chains` or
             // through an approved CAIP-10 account on it. An entry carrying

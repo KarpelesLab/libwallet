@@ -381,6 +381,11 @@ fn request_violation_enforces_approved_namespaces() {
     assert_eq!(wc::request_violation(ns, "solana:mainnet", "personal_sign"), bad_chain);
     assert_eq!(wc::request_violation(ns, "eip155:13", "personal_sign"), bad_chain);
     assert_eq!(wc::request_violation(ns, "", "personal_sign"), bad_chain);
+    // A bare namespace or a half-empty CAIP-2 id is not a chain: it must not
+    // match the namespace key and skip the chain check.
+    for not_caip2 in ["eip155", "eip155:", ":1", ":"] {
+        assert_eq!(wc::request_violation(ns, not_caip2, "personal_sign"), bad_chain, "{not_caip2:?}");
+    }
     // Method not approved.
     assert_eq!(
         wc::request_violation(ns, "eip155:1", "eth_sendTransaction"),
