@@ -8,7 +8,6 @@
 //! the very same code; native callers drive it with `crate::rt::block_on`.
 
 use base64::Engine as _;
-use num_bigint::BigInt;
 use serde_json::{json, Value};
 
 use crate::models::account::Account;
@@ -181,7 +180,7 @@ pub(crate) async fn build_unsigned(
                 .await
                 .map_err(|e| ApiError::new(400, e.to_string()))?
         } else {
-            amount_u64(tx)?
+            amount_u64(tx, 9)?
         };
         let (blockhash, bh_b58) = recent_blockhash(rpc).await?;
         return Ok(UnsignedSolana {
@@ -201,7 +200,7 @@ pub(crate) async fn build_unsigned(
     if amount_was_max {
         return Err(ApiError::new(400, "MAX amount is not supported for SPL token sends"));
     }
-    let amount = amount_u64(tx)?;
+    let amount = amount_u64(tx, i64::from(token.decimals))?;
 
     // Token-2022: an active transfer-fee extension needs the fee-carrying
     // instruction the Go build emits — out of scope here, so fail closed rather
@@ -363,17 +362,11 @@ fn native_fee_lamports(tx: &Value) -> u64 {
         .unwrap_or(crate::solana::SOLANA_BASE_FEE_LAMPORTS)
 }
 
-/// The tx `amount` significand ({v,e,f} object or decimal string) as u64 base
-/// units.
-fn amount_u64(tx: &Value) -> Result<u64, ApiError> {
+/// The tx `amount` ({v,e,f} object or decimal string) as u64 base units of an
+/// asset with `decimals` decimals (see [`super::simulate::amount_bigint`]).
+fn amount_u64(tx: &Value, decimals: i64) -> Result<u64, ApiError> {
     let v = tx.get("amount").ok_or_else(|| ApiError::new(400, "amount is required"))?;
-    let s = match v {
-        Value::Object(m) => m.get("v").and_then(Value::as_str),
-        Value::String(s) => Some(s.as_str()),
-        _ => None,
-    }
-    .ok_or_else(|| ApiError::new(400, "amount is required"))?;
-    let bi = BigInt::parse_bytes(s.as_bytes(), 10).ok_or_else(|| ApiError::new(400, "invalid amount"))?;
+    let bi = super::simulate::amount_bigint(Some(v), decimals)?.ok_or_else(|| ApiError::new(400, "invalid amount"))?;
     u64::try_from(&bi).map_err(|_| ApiError::new(400, "amount exceeds representable u64 base units"))
 }
 

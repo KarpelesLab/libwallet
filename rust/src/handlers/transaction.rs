@@ -12,7 +12,7 @@ use crate::Env;
 
 #[cfg(test)]
 use super::simulate::hex_bytes_strict as decode_hex;
-use super::simulate::{evm_call, resolve_token_asset, EvmCall};
+use super::simulate::{amount_bigint, evm_call, resolve_token_asset, EvmCall};
 use super::{ApiError, ApiResult};
 
 pub fn route(env: &Env, verb: &str, params: &Value) -> ApiResult {
@@ -270,7 +270,8 @@ pub fn sign_and_send(env: &Env, params: &Value) -> ApiResult {
 
     // (to, value, data) — derived by the same helper Transaction:simulate
     // previews, so what is simulated is what gets signed.
-    let EvmCall { to, value, data, .. } = evm_call(tx)?;
+    let decimals = net.native_decimals();
+    let EvmCall { to, value, data, .. } = evm_call(tx, decimals)?;
 
     // Backfill nonce / gas / fee from the node when the caller didn't pin them.
     let nonce = match tx.get("nonce").and_then(Value::as_u64) {
@@ -341,7 +342,10 @@ pub fn sign_and_send(env: &Env, params: &Value) -> ApiResult {
         hash: hash.clone(),
         url: net.transaction_url(&hash),
         network: net.id.clone(),
-        amount: amount_significand(tx.get("amount")).map(|v| crate::Amount::new_raw(v, 0)),
+        amount: match amount_bigint(tx.get("amount"), decimals) {
+            Ok(Some(v)) => Some(crate::Amount::new_raw(v, decimals)),
+            _ => tx_amount_field(tx.get("amount")),
+        },
         value: Some(crate::Amount::new_raw(value, 0)),
         data: data_hex,
         created: crate::now_rfc3339(),
@@ -374,7 +378,7 @@ fn sign_and_send_hardware(
     let mut data_hex = String::new();
     let device_tx = match net.kind.as_str() {
         "evm" => {
-            let call = evm_call(tx)?;
+            let call = evm_call(tx, net.native_decimals())?;
             data_hex = format!("0x{}", call.data.iter().map(|b| format!("{b:02x}")).collect::<String>());
             let mut t = json!({ "to": call.to, "value": call.value.to_string() });
             if !call.data.is_empty() {
@@ -399,7 +403,7 @@ fn sign_and_send_hardware(
             if to.is_empty() {
                 return Err(ApiError::new(400, "recipient (to) is required for bitcoin_transfer"));
             }
-            let sats = amount_significand(tx.get("amount")).and_then(|b| bigint_to_u64(&b)).ok_or_else(|| ApiError::new(400, "amount (satoshi) is required"))?;
+            let sats = amount_bigint(tx.get("amount"), net.native_decimals())?.and_then(|b| bigint_to_u64(&b)).ok_or_else(|| ApiError::new(400, "amount (satoshi) is required"))?;
             json!({ "To": to, "Amount": sats, "FeeRate": bitcoin_fee_rate(rpc, tx), "ChainId": net.chain_id })
         }
         "tron" => {
@@ -558,7 +562,7 @@ fn sign_and_send_bitcoin(
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| ApiError::new(400, "recipient (to) is required for bitcoin_transfer"))?;
-    let sats_bi = amount_significand(tx.get("amount"))
+    let sats_bi = amount_bigint(tx.get("amount"), net.native_decimals())?
         .ok_or_else(|| ApiError::new(400, "amount is required"))?;
     let sats = bigint_to_u64(&sats_bi)
         .ok_or_else(|| ApiError::new(400, "amount exceeds representable u64 satoshis"))?;
@@ -642,7 +646,7 @@ fn tron_transfer_of(
             if amount_is_max {
                 return Err(ApiError::new(400, "MAX amount is not supported for TRC-20 sends"));
             }
-            let units = amount_significand(tx.get("amount")).ok_or_else(|| ApiError::new(400, "amount is required"))?;
+            let units = amount_bigint(tx.get("amount"), token.decimals)?.ok_or_else(|| ApiError::new(400, "amount is required"))?;
             let amount: u128 = units.to_string().parse().map_err(|_| ApiError::new(400, "amount out of range"))?;
             let fee_limit = tx.get("feeLimit").and_then(Value::as_u64).filter(|l| *l > 0).unwrap_or(crate::tron::DEFAULT_TRC20_FEE_LIMIT);
             let transfer = crate::tron::Transfer::Trc20 { contract: token.address.clone(), to: to.to_owned(), amount, fee_limit };
@@ -657,7 +661,7 @@ fn tron_transfer_of(
                 }
                 max
             } else {
-                let units = amount_significand(tx.get("amount")).ok_or_else(|| ApiError::new(400, "amount is required"))?;
+                let units = amount_bigint(tx.get("amount"), crate::tron::TRX_DECIMALS)?.ok_or_else(|| ApiError::new(400, "amount is required"))?;
                 bigint_to_u64(&units).ok_or_else(|| ApiError::new(400, "amount exceeds representable u64 sun"))?
             };
             let transfer = crate::tron::Transfer::Trx { to: to.to_owned(), amount: sun };
@@ -749,7 +753,7 @@ fn tx_amount_field(v: Option<&Value>) -> Option<crate::Amount> {
     if let Ok(a) = serde_json::from_value::<crate::Amount>(v.clone()) {
         return Some(a);
     }
-    amount_significand(Some(v)).map(|b| crate::Amount::new_raw(b, 0))
+    amount_bigint(Some(v), 0).ok().flatten().map(|b| crate::Amount::new_raw(b, 0))
 }
 
 /// The bitcoin fee rate in sat/vB (see [`super::simulate::bitcoin_fee_rate`]).
@@ -768,18 +772,6 @@ fn value_fee(gas: u64, price_dec: &str) -> Option<crate::Amount> {
     Some(crate::Amount::new_raw(BigInt::from(gas) * price, 0))
 }
 
-/// The significand of an `Amount`-shaped JSON value ({v,e,f} or decimal string).
-fn amount_significand(v: Option<&Value>) -> Option<BigInt> {
-    let v = v?;
-    if let Some(obj) = v.as_object() {
-        return obj.get("v").and_then(|s| s.as_str()).and_then(|s| BigInt::parse_bytes(s.as_bytes(), 10));
-    }
-    if let Some(s) = v.as_str() {
-        return BigInt::parse_bytes(s.as_bytes(), 10);
-    }
-    None
-}
-
 /// Call an RPC returning a 0x-hex quantity and parse it as u64.
 fn rpc_hex_u64(rpc: &str, method: &str, params: Value) -> Result<u64, ApiError> {
     let out = crate::rpc::call(rpc, method, params).map_err(ApiError::internal)?;
@@ -795,7 +787,7 @@ mod tests {
     // Audit M5: one derivation of (to, value, data) for signing and simulation.
     #[test]
     fn evm_call_value_and_data_rules() {
-        let v = |tx: Value| evm_call(&tx).map(|c| (c.value.to_string(), c.data.clone()));
+        let v = |tx: Value| evm_call(&tx, 18).map(|c| (c.value.to_string(), c.data.clone()));
         assert_eq!(v(json!({ "amount": { "v": "1000", "e": 0 } })).unwrap().0, "1000");
         assert_eq!(v(json!({ "value": "7", "amount": "1000" })).unwrap().0, "7");
         assert_eq!(v(json!({ "value": { "v": "0" }, "amount": "1000" })).unwrap().0, "0");
@@ -818,6 +810,30 @@ mod tests {
         for bad in ["\u{e9}\u{e9}", "a\u{e9}b", "+f", "zz", "abc"] {
             assert!(decode_hex(bad).is_err(), "{bad:?}");
         }
-        assert!(evm_call(&json!({ "data": "0x\u{e9}\u{e9}" })).is_err());
+        assert!(evm_call(&json!({ "data": "0x\u{e9}\u{e9}" }), 18).is_err());
+    }
+
+    // An Amount {v,e} is v × 10^-e: what is signed is that value in base
+    // units of the asset, never the bare significand (1 ETH at e=21 must not
+    // be signed as 1000 ETH). e 0 / a bare string stay base units.
+    #[test]
+    fn amounts_are_rescaled_to_the_asset_decimals() {
+        let wei = |amount: Value| evm_call(&json!({ "amount": amount }), 18).map(|c| c.value.to_string());
+        let eth = "1000000000000000000";
+        assert_eq!(wei(json!({ "v": "1000000000000000000000", "e": 21 })).unwrap(), eth);
+        assert_eq!(wei(json!({ "v": eth, "e": 18 })).unwrap(), eth);
+        assert_eq!(wei(json!({ "v": "15", "e": 1 })).unwrap(), "1500000000000000000");
+        assert_eq!(wei(json!({ "v": "1000", "e": 0 })).unwrap(), "1000");
+        assert_eq!(wei(json!("1000")).unwrap(), "1000");
+        // Digits below 1 wei cannot be signed: refused, not rounded.
+        assert!(wei(json!({ "v": "1000000000000000000001", "e": 21 })).is_err());
+        assert!(wei(json!({ "v": "1", "e": 256 })).is_err());
+        // value, as well as amount.
+        let v = evm_call(&json!({ "value": { "v": "2", "e": 1 } }), 18).unwrap().value;
+        assert_eq!(v.to_string(), "200000000000000000");
+        // Other decimals (tokens, BTC, SOL...).
+        assert_eq!(amount_bigint(Some(&json!({ "v": "150", "e": 2 })), 8).unwrap().unwrap().to_string(), "150000000");
+        assert_eq!(amount_bigint(Some(&json!({ "v": "1500000", "e": 6 })), 6).unwrap().unwrap().to_string(), "1500000");
+        assert_eq!(amount_bigint(Some(&json!({ "v": "MAX", "e": 9 })), 9).unwrap(), None);
     }
 }

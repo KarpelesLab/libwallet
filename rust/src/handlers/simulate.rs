@@ -55,7 +55,8 @@ pub async fn simulate_impl(env: &Env, params: &Value) -> ApiResult {
         "bitcoin" => Box::pin(simulate_bitcoin(env, &np, tx)).await,
         "evm" => {
             let rpc = super::resolve_rpc_for_kind(env, &np, "evm")?;
-            Ok(Box::pin(simulate_evm(&rpc, tx)).await)
+            let decimals = super::network_for_kind(env, &np, "evm")?.native_decimals();
+            Ok(Box::pin(simulate_evm(&rpc, tx, decimals)).await)
         }
         "solana" => Box::pin(simulate_solana(env, &np, tx)).await,
         "tron" => Box::pin(simulate_tron(env, &np, tx)).await,
@@ -154,7 +155,7 @@ async fn simulate_bitcoin(env: &Env, params: &Value, tx: &Value) -> ApiResult {
     let mut out = json!({ "chain": "bitcoin" });
     let Some(raw) = tx.get("raw").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
         let to = tx.get("to").and_then(Value::as_str).unwrap_or("");
-        let Some(amt) = amount_bigint(tx.get("amount")).filter(|_| !to.is_empty()) else {
+        let Some(amt) = amount_bigint(tx.get("amount"), BTC_DECIMALS)?.filter(|_| !to.is_empty()) else {
             return Ok(out);
         };
         out["decodedMethod"] = json!("native_transfer");
@@ -192,7 +193,7 @@ async fn simulate_bitcoin(env: &Env, params: &Value, tx: &Value) -> ApiResult {
         }
         None => None,
     };
-    let fee = looked_up.or_else(|| amount_bigint(tx.get("fee")).and_then(|f| u64::try_from(&f).ok()));
+    let fee = looked_up.or_else(|| amount_bigint(tx.get("fee"), BTC_DECIMALS).ok().flatten().and_then(|f| u64::try_from(&f).ok()));
     if let Some(fee) = fee {
         out["bitcoinFee"] = json!(fee);
         out["fee"] = json!(crate::Amount::new_raw(BigInt::from(fee), BTC_DECIMALS));
@@ -450,7 +451,7 @@ async fn simulate_tron(env: &Env, params: &Value, tx: &Value) -> ApiResult {
     match resolve_token_asset(env, &net, asset)? {
         None => {
             let is_max = tx.get("amount").and_then(|v| serde_json::from_value::<crate::Amount>(v.clone()).ok()).is_some_and(|a| a.is_max());
-            let amount = if is_max { None } else { Some(amount_bigint(tx.get("amount")).ok_or_else(|| ApiError::new(400, "amount is required"))?) };
+            let amount = if is_max { None } else { Some(amount_bigint(tx.get("amount"), tron::TRX_DECIMALS)?.ok_or_else(|| ApiError::new(400, "amount is required"))?) };
             let mut fee = 0;
             if tron::free_bandwidth(&resource) < 300 {
                 fee += tron::TRANSFER_BANDWIDTH_SUN;
@@ -491,7 +492,7 @@ async fn simulate_tron(env: &Env, params: &Value, tx: &Value) -> ApiResult {
             if token.kind != "trc20" {
                 return Err(ApiError::new(400, format!("token type {} cannot be sent on tron", token.kind)));
             }
-            let units = amount_bigint(tx.get("amount")).ok_or_else(|| ApiError::new(400, "amount is required"))?;
+            let units = amount_bigint(tx.get("amount"), token.decimals)?.ok_or_else(|| ApiError::new(400, "amount is required"))?;
             let amount = u128::try_from(&units).map_err(|_| ApiError::new(400, "amount out of range"))?;
             let fee_limit = tx.get("feeLimit").and_then(Value::as_u64).filter(|l| *l > 0).unwrap_or(tron::DEFAULT_TRC20_FEE_LIMIT);
             let bandwidth = if tron::free_bandwidth(&resource) < tron::TRC20_TRANSFER_BYTES { tron::TRC20_TRANSFER_BYTES * per_byte } else { 0 };
@@ -680,11 +681,11 @@ fn base64_std(b: &[u8]) -> String {
     base64::engine::general_purpose::STANDARD.encode(b)
 }
 
-async fn simulate_evm(rpc: &str, tx: &Value) -> Value {
+async fn simulate_evm(rpc: &str, tx: &Value, decimals: i64) -> Value {
     // (to, value, data) exactly as Transaction:signAndSend derives them — the
     // preview must be of the call that would be signed. A tx the signer would
     // refuse is reported as failing, with the signer's reason.
-    let evm_call = match evm_call(tx) {
+    let evm_call = match evm_call(tx, decimals) {
         Ok(c) => c,
         Err(e) => return json!({ "chain": "evm", "willRevert": true, "revertReason": e.message }),
     };
@@ -1093,19 +1094,24 @@ pub(crate) struct EvmCall<'a> {
 /// Derive the `(to, value, data)` an EVM `Transaction` executes. The one place
 /// this is decided, shared by `Transaction:signAndSend` (what is signed) and
 /// `Transaction:simulate` (what is previewed) so the two cannot disagree:
-///   - value (wei) = the `value` significand, else the `amount` significand,
-///     else 0; an `erc20_transfer` always carries 0 (its amount is in the
-///     calldata);
+///   - value (wei) = `value`, else `amount`, as base units of the native
+///     coin's `decimals` (see [`amount_bigint`]), else 0; an
+///     `erc20_transfer` always carries 0 (its amount is in the calldata);
 ///   - data = the `0x`-prefixed hex `data`, required for an `erc20_transfer`.
-pub(crate) fn evm_call(tx: &Value) -> Result<EvmCall<'_>, ApiError> {
+pub(crate) fn evm_call(tx: &Value, decimals: i64) -> Result<EvmCall<'_>, ApiError> {
     let is_erc20 = tx.get("type").and_then(Value::as_str) == Some("erc20_transfer");
-    let (value, value_field) = match [tx.get("value"), tx.get("amount")]
-        .into_iter()
-        .flatten()
-        .find_map(|f| amount_bigint(Some(f)).map(|v| (v, f)))
-    {
-        Some((v, f)) if !is_erc20 => (v, Some(f)),
-        _ => (BigInt::from(0), None),
+    let mut found = None;
+    if !is_erc20 {
+        for f in [tx.get("value"), tx.get("amount")].into_iter().flatten() {
+            if let Some(v) = amount_bigint(Some(f), decimals)? {
+                found = Some((v, f));
+                break;
+            }
+        }
+    }
+    let (value, value_field) = match found {
+        Some((v, f)) => (v, Some(f)),
+        None => (BigInt::from(0), None),
     };
     if value.sign() == num_bigint::Sign::Minus {
         return Err(ApiError::new(400, "value must not be negative"));
@@ -1318,13 +1324,40 @@ fn hex_lower(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
-/// The significand of an Amount-shaped JSON value ({v,e,f} or decimal string).
-fn amount_bigint(v: Option<&Value>) -> Option<BigInt> {
-    let v = v?;
-    if let Some(obj) = v.as_object() {
-        return obj.get("v").and_then(Value::as_str).and_then(|s| BigInt::parse_bytes(s.as_bytes(), 10));
+/// An Amount-shaped JSON value as base units of an asset with `decimals`
+/// decimals. `{v,e}` means v × 10^-e: it is rescaled to `decimals` exactly
+/// (`e` equal to `decimals` is the base-unit significand as is), and refused
+/// when that would drop non-zero digits. `e` 0 (or absent), and a bare
+/// decimal string, are base units already — the form callers have always
+/// sent. `None` when there is no amount (absent, MAX, not an integer).
+pub(crate) fn amount_bigint(v: Option<&Value>, decimals: i64) -> Result<Option<BigInt>, ApiError> {
+    let Some(v) = v else { return Ok(None) };
+    let Some(obj) = v.as_object() else {
+        return Ok(v.as_str().and_then(|s| BigInt::parse_bytes(s.as_bytes(), 10)));
+    };
+    let Some(value) = obj.get("v").and_then(Value::as_str).and_then(|s| BigInt::parse_bytes(s.as_bytes(), 10)) else {
+        return Ok(None);
+    };
+    let e = match obj.get("e") {
+        None | Some(Value::Null) => 0,
+        Some(Value::Number(n)) => n.as_i64().ok_or_else(|| ApiError::new(400, "amount exponent is not an integer"))?,
+        Some(Value::String(s)) => s.parse().map_err(|_| ApiError::new(400, "amount exponent is not an integer"))?,
+        Some(_) => return Err(ApiError::new(400, "amount exponent is not an integer")),
+    };
+    if !(0..=255).contains(&e) || !(0..=255).contains(&decimals) {
+        return Err(ApiError::new(400, format!("amount exponent {e} out of range")));
     }
-    v.as_str().and_then(|s| BigInt::parse_bytes(s.as_bytes(), 10))
+    if e == 0 || e == decimals {
+        return Ok(Some(value));
+    }
+    if e < decimals {
+        return Ok(Some(value * BigInt::from(10u32).pow((decimals - e) as u32)));
+    }
+    let scale = BigInt::from(10u32).pow((e - decimals) as u32);
+    if (&value % &scale).sign() != num_bigint::Sign::NoSign {
+        return Err(ApiError::new(400, format!("amount has more than the asset's {decimals} decimals")));
+    }
+    Ok(Some(value / scale))
 }
 
 /// The decimal-point string of an Amount (Go `Amount.String`), used for the
