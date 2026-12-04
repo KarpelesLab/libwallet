@@ -361,6 +361,12 @@ pub async fn sign_message<T: Transport>(device: &Device<T>, account: &Account, i
             let mut path = parse_path(&info.path)?;
             path.0.extend([0, 0]);
             let sig = lsdk::apps::btc::BtcApp::new(device).sign_message(&path, message).await.map_err(lerr)?;
+            // It must be that address's key (derived from the account's
+            // xpub) over exactly `message`.
+            let (_, key) = crate::airgap::sign::bitcoin_message_key(account, info).map_err(|e| ApiError::new(500, e.to_string()))?;
+            if !crate::bitcoin::verify_message_compact("bitcoin", message, &sig, &key) {
+                return Err(ApiError::new(409, format!("the device's signature is not from this account ({}): wrong device, or wrong passphrase?", account.address)));
+            }
             Ok(json!({ "signature": base64::engine::general_purpose::STANDARD.encode(sig), "path": path.to_string(), "account": account.id }))
         }
         "tron" => {

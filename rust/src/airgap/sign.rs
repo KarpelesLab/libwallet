@@ -164,7 +164,7 @@ fn is_message(p: &Pending) -> bool {
 
 /// The key a Bitcoin account signs messages with — its first receive address
 /// (`…/0/0`): `(path, compressed public key)`.
-fn bitcoin_message_key(account: &Account, info: &AccountKeyInfo) -> Result<(KeyPath, [u8; 33])> {
+pub(crate) fn bitcoin_message_key(account: &Account, info: &AccountKeyInfo) -> Result<(KeyPath, [u8; 33])> {
     let account_pub: [u8; 33] = b64url_decode(&account.pubkey)?.try_into().map_err(|_| Error::Env("account pubkey not 33 bytes".into()))?;
     let account_cc: [u8; 32] = b64url_decode(&account.chaincode)?.try_into().map_err(|_| Error::Env("account chaincode not 32 bytes".into()))?;
     let (child, _) = crate::hdderive::derive_pub_tweak(&account_pub, &account_cc, &[0, 0]).map_err(|e| Error::Env(e.to_string()))?;

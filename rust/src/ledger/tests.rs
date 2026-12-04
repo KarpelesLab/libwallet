@@ -24,11 +24,13 @@ struct FakeLedger {
     sent: RefCell<Vec<Vec<u8>>>,
     /// The Tron app's `path ‖ raw_data`, as the chunks of a SIGN arrive.
     tron_tx: RefCell<Vec<u8>>,
+    /// What the Bitcoin app's SIGN_MESSAGE signs.
+    btc_message: Vec<u8>,
 }
 
 impl FakeLedger {
     fn new(app: &'static str, mnemonic: &str) -> Self {
-        FakeLedger { app, seed: bip39::mnemonic_to_seed(mnemonic, "").to_vec(), refuse: false, sent: RefCell::new(Vec::new()), tron_tx: RefCell::new(Vec::new()) }
+        FakeLedger { app, seed: bip39::mnemonic_to_seed(mnemonic, "").to_vec(), refuse: false, sent: RefCell::new(Vec::new()), tron_tx: RefCell::new(Vec::new()), btc_message: Vec::new() }
     }
 
     /// `count(1) ‖ u32be…` → ("m/44'/…", bytes consumed).
@@ -202,7 +204,21 @@ impl FakeLedger {
             0x00 => {
                 let (path, _) = Self::path(&data[1..]);
                 let pk: [u8; 33] = hdderive::derive_pubkey_for_path(&self.seed, "secp256k1", &path).unwrap().try_into().unwrap();
-                Self::ok(crate::bitcoin::build_xpub(&pk, &[7u8; 32]).into_bytes())
+                let (_, cc) = hdderive::derive_secp_privkey_and_chaincode(&self.seed, &path).unwrap();
+                Self::ok(crate::bitcoin::build_xpub(&pk, &cc).into_bytes())
+            }
+            _ if self.refuse => vec![0x69, 0x85],
+            // SIGN_MESSAGE: path ‖ varint(len) ‖ merkle root of the chunks.
+            // The chunk protocol is not simulated: the device signs
+            // `btc_message`, which a test sets to what it asks (or not).
+            0x10 => {
+                let (path, _) = Self::path(data);
+                let digest = crate::bitcoin::message_digest("bitcoin", &self.btc_message).unwrap();
+                let (r, s, recid) = self.secp(&path).sign_recoverable(&digest);
+                let mut d = vec![31 + recid];
+                d.extend_from_slice(&r);
+                d.extend_from_slice(&s);
+                Self::ok(d)
             }
             _ => vec![0x6d, 0x00],
         }
@@ -358,6 +374,31 @@ fn evm_message_signature_and_address_display() {
     let wrong = Device::new(FakeLedger::new("Ethereum", OTHER));
     assert_eq!(run(sign_message(&wrong, &account, &info, b"hello ledger")).unwrap_err().code, 409);
     assert_eq!(run(show_address(&wrong, &account, &info)).unwrap_err().code, 409);
+}
+
+#[test]
+fn bitcoin_message_signature_is_checked_against_the_account() {
+    use base64::Engine;
+    let env = env();
+    let account = import_app(&env, "Bitcoin", None).accounts.remove(0);
+    let (account, info) = load_account(&env, &account.id).unwrap();
+    let device = |mnemonic, signs: &[u8]| {
+        let mut fake = FakeLedger::new("Bitcoin", mnemonic);
+        fake.btc_message = signs.to_vec();
+        Device::new(fake)
+    };
+
+    let out = run(sign_message(&device(MNEMONIC, b"hello bitcoin"), &account, &info, b"hello bitcoin")).unwrap();
+    assert_eq!(out["path"], "m/84'/0'/0'/0/0");
+    let sig = base64::engine::general_purpose::STANDARD.decode(out["signature"].as_str().unwrap()).unwrap();
+    let key = hdderive::derive_pubkey_for_path(&bip39::mnemonic_to_seed(MNEMONIC, ""), "secp256k1", "m/84'/0'/0'/0/0").unwrap();
+    assert!(crate::bitcoin::verify_message_compact("bitcoin", b"hello bitcoin", &sig, &key));
+
+    // A signature over something else, or by another key, is not handed back.
+    let err = run(sign_message(&device(MNEMONIC, b"something else"), &account, &info, b"hello bitcoin")).unwrap_err();
+    assert_eq!(err.code, 409, "{}", err.message);
+    let err = run(sign_message(&device(OTHER, b"hello bitcoin"), &account, &info, b"hello bitcoin")).unwrap_err();
+    assert_eq!(err.code, 409, "{}", err.message);
 }
 
 #[test]
