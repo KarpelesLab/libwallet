@@ -21,6 +21,7 @@ use crate::keystore;
 use crate::sign::{KeyDescription, Recipient};
 use crate::tss::{ed25519_verify, frost_group_pubkey, frost_keygen_with_parties, Key};
 use crate::{Env, Error, Result, SqlValue};
+use purecrypto::zeroize::{Zeroize, Zeroizing};
 
 const WALLET_DDL: &str = r#"CREATE TABLE IF NOT EXISTS "Wallet" ("Id" text, "Name" text, "Curve" text, "Protocol" text, "Threshold" integer, "Gen" integer, "Pubkey" text, "Chaincode" text, "Created" text, "Modified" text, PRIMARY KEY ("Id"));"#;
 const WALLETKEY_DDL: &str = r#"CREATE TABLE IF NOT EXISTS "WalletKey" ("Id" text, "Wallet" text, "Type" text, "Schema" text, "Key" text, "Data" blob, "Gen" integer, PRIMARY KEY ("Id"));"#;
@@ -534,7 +535,7 @@ pub fn create_eddsa_legacy(env: &Env, name: &str, threshold: usize, key_descs: &
         let uuid = wk_ids[i].uuid();
         let uuid_bytes = uuid.as_bytes();
         let key = shares.iter().find(|(pid, _)| pid.key == uuid_bytes.as_slice()).map(|(_, k)| k).ok_or_else(|| Error::Env("share/party mismatch".into()))?;
-        let share_json = key.to_json().map_err(|e| Error::Env(format!("{e:?}")))?;
+        let share_json = Zeroizing::new(key.to_json().map_err(|e| Error::Env(format!("{e:?}")))?);
         // Legacy shares carry Schema="" (Go marshals the eddsatss Key directly).
         let (data, key_field) = seal_share(share_json.as_bytes(), kd, uuid_bytes)?;
         wkeys.push(WalletKey { id: wk_ids[i].to_string(), wallet: wallet_id.clone(), kind: kd.kind.clone(), schema: String::new(), key: key_field, data, generation: 1 });
@@ -579,7 +580,7 @@ pub fn create_ecdsa_legacy(env: &Env, name: &str, threshold: usize, safe_prime_b
         let uuid = wk_ids[i].uuid();
         let uuid_bytes = uuid.as_bytes();
         let key = shares.iter().find(|(pid, _)| pid.key == uuid_bytes.as_slice()).map(|(_, k)| k).ok_or_else(|| Error::Env("share/party mismatch".into()))?;
-        let share_json = key.to_json().map_err(|e| Error::Env(format!("{e:?}")))?;
+        let share_json = Zeroizing::new(key.to_json().map_err(|e| Error::Env(format!("{e:?}")))?);
         let (data, key_field) = seal_share(share_json.as_bytes(), kd, uuid_bytes)?;
         wkeys.push(WalletKey { id: wk_ids[i].to_string(), wallet: wallet_id.clone(), kind: kd.kind.clone(), schema: String::new(), key: key_field, data, generation: 1 });
     }
@@ -776,7 +777,7 @@ pub fn promote_mnemonic(
                 .find(|(pid, _)| pid.key == uuid_bytes)
                 .map(|(_, k)| k)
                 .ok_or_else(|| Error::Env("reshare produced no share for a new key".into()))?;
-            let share_json = key.to_json().map_err(|e| Error::Env(format!("{e:?}")))?;
+            let share_json = Zeroizing::new(key.to_json().map_err(|e| Error::Env(format!("{e:?}")))?);
             let (data, key_field) = seal_share(share_json.as_bytes(), key_desc, uuid_bytes)?;
             keys.push(WalletKey {
                 id: wk_id.to_string(),
@@ -989,7 +990,7 @@ pub fn persist_agent_keygen(
 ) -> Result<String> {
     let wallet_id = Xuid::new("wlt").to_string();
     let wk_id = Xuid::new("wkey");
-    let share_json = share.to_json().map_err(|e| Error::Env(format!("{e:?}")))?;
+    let share_json = Zeroizing::new(share.to_json().map_err(|e| Error::Env(format!("{e:?}")))?);
     let kd = KeyDescription { kind: "RemoteKey".into(), key: remote_key.to_string(), id: String::new() };
     let (data, key_field) = seal_share_full(env, "ed25519", "frost", &kd, wk_id.uuid().as_bytes(), share_json.as_bytes())?;
     let now = crate::now_rfc3339();
@@ -1032,7 +1033,7 @@ pub async fn persist_agent_keygen_async(
 ) -> Result<String> {
     let wallet_id = Xuid::new("wlt").to_string();
     let wk_id = Xuid::new("wkey");
-    let share_json = share.to_json().map_err(|e| Error::Env(format!("{e:?}")))?;
+    let share_json = Zeroizing::new(share.to_json().map_err(|e| Error::Env(format!("{e:?}")))?);
 
     // Seal the FROST share to the wdrone fleet recipients + upload it, both over
     // the authenticated Spot connection (start + wait once, then reuse). The
@@ -1102,12 +1103,13 @@ pub fn import_mnemonic(
     passphrase: &str,
     key_desc: &KeyDescription,
 ) -> Result<Wallet> {
-    let mnemonic = mnemonic.split_whitespace().collect::<Vec<_>>().join(" ");
-    let entropy = crate::bip39::mnemonic_to_entropy(&mnemonic)?; // checksum validation
+    let mnemonic = Zeroizing::new(mnemonic.split_whitespace().collect::<Vec<_>>().join(" "));
+    let entropy = Zeroizing::new(crate::bip39::mnemonic_to_entropy(&mnemonic)?); // checksum validation
     let curve_out = if curve.is_empty() { "ed25519" } else { curve };
-    let seed = crate::bip39::mnemonic_to_seed(&mnemonic, passphrase);
-    let (_master, cc) = crate::bip39::master_from_seed(&seed, curve_out)?;
-    let pubkey = crate::hdderive::master_pubkey(&seed, curve_out).map_err(|e| Error::Env(e.to_string()))?;
+    let seed = Zeroizing::new(crate::bip39::mnemonic_to_seed(&mnemonic, passphrase));
+    let (master, cc) = crate::bip39::master_from_seed(&seed[..], curve_out)?;
+    drop(Zeroizing::new(master));
+    let pubkey = crate::hdderive::master_pubkey(&seed[..], curve_out).map_err(|e| Error::Env(e.to_string()))?;
 
     let wallet_id = Xuid::new("wlt").to_string();
     let wk_id = Xuid::new("wkey");
@@ -1115,13 +1117,14 @@ pub fn import_mnemonic(
     let uuid_bytes = uuid.as_bytes();
 
     // MnemonicKeyShare (Go format: entropy is a base64-std []byte string).
-    let share_json = serde_json::json!({
+    let mut share = serde_json::json!({
         "curve": curve_out,
-        "entropy": base64::engine::general_purpose::STANDARD.encode(&entropy),
+        "entropy": base64::engine::general_purpose::STANDARD.encode(&entropy[..]),
         "language": "english",
         "passphrase": passphrase,
-    })
-    .to_string();
+    });
+    let share_json = Zeroizing::new(share.to_string());
+    crate::vault::session::wipe_value(&mut share);
     let (data, key_field) = seal_share(share_json.as_bytes(), key_desc, uuid_bytes)?;
 
     let now = crate::now_rfc3339();
@@ -1986,7 +1989,7 @@ pub fn decrypt_mnemonic_seed(env: &Env, wallet_id: &str, unlock: &[(String, Stri
     let xid: Xuid = wk.id.parse().map_err(|e| Error::Env(format!("bad walletkey id: {e}")))?;
     let uuid_bytes = xid.uuid().as_bytes().to_vec();
     let unlock_key = resolve_unlock_key(&wk.kind, secret, &uuid_bytes, &wk.key, &wk.data)?;
-    let payload = keystore::open(&wk.data, [unlock_key]).map_err(|e| Error::Env(e.to_string()))?;
+    let payload = Zeroizing::new(keystore::open(&wk.data, [unlock_key]).map_err(|e| Error::Env(e.to_string()))?);
     let _ = wk_id; // the unlock id is validated by the successful decrypt above
     Ok(mnemonic_share_seed(&payload)?.0)
 }
@@ -2009,7 +2012,7 @@ pub fn export_secret(env: &Env, wallet_id: &str, unlock: &[(String, String)]) ->
         return Err(Error::Env("only a single-key imported wallet has a secret to export (MPC wallets have none)".into()));
     }
     let wk = &wallet.keys[0];
-    let payload = open_single_share(wk, unlock)?;
+    let payload = Zeroizing::new(open_single_share(wk, unlock)?);
     let hex = |b: &[u8]| format!("0x{}", hex_bytes(b));
 
     match wk.schema.as_str() {
@@ -2023,11 +2026,14 @@ pub fn export_secret(env: &Env, wallet_id: &str, unlock: &[(String, String)]) ->
                 #[serde(default)]
                 language: String,
             }
-            let share: MnemonicShare =
-                serde_json::from_slice(&payload).map_err(|e| Error::Env(format!("decode mnemonic share: {e}")))?;
-            let entropy = base64::engine::general_purpose::STANDARD
-                .decode(&share.entropy)
-                .map_err(|e| Error::Env(format!("bad entropy base64: {e}")))?;
+            let mut share: MnemonicShare =
+                serde_json::from_slice(&payload[..]).map_err(|e| Error::Env(format!("decode mnemonic share: {e}")))?;
+            let entropy = Zeroizing::new(
+                base64::engine::general_purpose::STANDARD
+                    .decode(&share.entropy)
+                    .map_err(|e| Error::Env(format!("bad entropy base64: {e}")))?,
+            );
+            share.entropy.zeroize();
             Ok(json!({
                 "type": "mnemonic",
                 "curve": wallet.curve,
@@ -2039,9 +2045,10 @@ pub fn export_secret(env: &Env, wallet_id: &str, unlock: &[(String, String)]) ->
         "dkls23" => {
             let key = tsslib::dklstss::Key::from_json(std::str::from_utf8(&payload).map_err(|e| Error::Env(e.to_string()))?)
                 .map_err(|e| Error::Env(format!("load share: {e:?}")))?;
-            let sk = key.xi.to_bytes_be();
-            let mut wif = vec![0x80];
-            wif.extend_from_slice(&sk);
+            let sk = Zeroizing::new(key.xi.to_bytes_be());
+            let mut wif = Zeroizing::new(Vec::with_capacity(38));
+            wif.push(0x80);
+            wif.extend_from_slice(&sk[..]);
             wif.push(0x01);
             let check = purecrypto::hash::sha256(&purecrypto::hash::sha256(&wif));
             wif.extend_from_slice(&check[..4]);
@@ -2049,8 +2056,8 @@ pub fn export_secret(env: &Env, wallet_id: &str, unlock: &[(String, String)]) ->
                 "type": "privateKey",
                 "curve": "secp256k1",
                 "format": "hex",
-                "privateKey": hex(&sk),
-                "wif": bs58::encode(wif).into_string(),
+                "privateKey": hex(&sk[..]),
+                "wif": bs58::encode(&wif[..]).into_string(),
             }))
         }
         "frost" => {
@@ -2060,25 +2067,26 @@ pub fn export_secret(env: &Env, wallet_id: &str, unlock: &[(String, String)]) ->
                 .and_then(|v| v.get("Ed25519Seed").and_then(|s| s.as_str()).map(str::to_owned))
                 .and_then(|s| b64url_decode(&s).ok())
                 .and_then(|b| <[u8; 32]>::try_from(b).ok());
-            if let Some(seed) = seed {
-                let mut kp = seed.to_vec();
-                kp.extend_from_slice(&purecrypto::ec::ed25519::Ed25519PrivateKey::from_bytes(seed).public_key().to_bytes());
+            if let Some(seed) = seed.map(Zeroizing::new) {
+                let mut kp = Zeroizing::new(Vec::with_capacity(64));
+                kp.extend_from_slice(&seed[..]);
+                kp.extend_from_slice(&purecrypto::ec::ed25519::Ed25519PrivateKey::from_bytes(*seed).public_key().to_bytes());
                 return Ok(json!({
                     "type": "privateKey",
                     "curve": "ed25519",
                     "format": "keypair",
-                    "privateKey": bs58::encode(kp).into_string(),
+                    "privateKey": bs58::encode(&kp[..]).into_string(),
                 }));
             }
             let key = Key::from_json(text).map_err(|e| Error::Env(format!("load share: {e:?}")))?;
-            let be = tsslib::frost::scalar_to_be(&key.xi);
-            let mut sk = [0u8; 32];
+            let be = Zeroizing::new(tsslib::frost::scalar_to_be(&key.xi));
+            let mut sk = Zeroizing::new([0u8; 32]);
             sk[32 - be.len()..].copy_from_slice(&be);
             Ok(json!({
                 "type": "privateKey",
                 "curve": "ed25519",
                 "format": "scalar",
-                "privateKey": hex(&sk),
+                "privateKey": hex(&sk[..]),
             }))
         }
         other => Err(Error::Env(format!("wallet key schema {other:?} has no exportable secret"))),
@@ -2125,8 +2133,9 @@ pub fn export_account_private_key(
             "only accounts of a seed (mnemonic) wallet have a private key to export (MPC wallets have none; use Wallet:exportSecret for an imported private key)".into(),
         ));
     }
-    let payload = open_single_share(&wallet.keys[0], unlock)?;
+    let payload = Zeroizing::new(open_single_share(&wallet.keys[0], unlock)?);
     let (seed, curve) = mnemonic_share_seed(&payload)?;
+    let seed = Zeroizing::new(seed);
     let stored_pub = b64url_decode(&account.pubkey)?;
     let mismatch = || Error::Env("derived key does not match the account's public key; refusing to export".into());
 
@@ -2136,18 +2145,19 @@ pub fn export_account_private_key(
                 return Err(Error::Env(format!("solana account on a {curve} seed wallet")));
             }
             // Mirrors sign_ed25519_mnemonic: the key at the account path, no IL.
-            let key = mnemonic_key_at(&seed, &curve, &account.path)?;
-            let pk = purecrypto::ec::Ed25519PrivateKey::from_bytes(key).public_key().to_bytes();
+            let key = Zeroizing::new(mnemonic_key_at(&seed, &curve, &account.path)?);
+            let pk = purecrypto::ec::Ed25519PrivateKey::from_bytes(*key).public_key().to_bytes();
             if pk[..] != stored_pub[..] {
                 return Err(mismatch());
             }
-            let mut kp = key.to_vec();
+            let mut kp = Zeroizing::new(Vec::with_capacity(64));
+            kp.extend_from_slice(&key[..]);
             kp.extend_from_slice(&pk);
             Ok(json!({
                 "type": "privateKey",
                 "curve": "ed25519",
                 "format": "keypair",
-                "privateKey": bs58::encode(kp).into_string(),
+                "privateKey": bs58::encode(&kp[..]).into_string(),
                 "address": account.address,
                 "path": account.path,
             }))
@@ -2159,7 +2169,7 @@ pub fn export_account_private_key(
             use purecrypto::ec::secp256k1::{ProjectivePoint, Scalar};
             // Mirrors dkls_sign_digest_at: the key at the account path, plus
             // the account's IL tweak (zero when Null).
-            let node = mnemonic_key_at(&seed, &curve, &account.path)?;
+            let node = Zeroizing::new(mnemonic_key_at(&seed, &curve, &account.path)?);
             let mut sk = Scalar::from_bytes_be(&node).map_err(|_| Error::Env("derived key out of range".into()))?;
             if let Some(il) = account.il.as_str() {
                 sk = sk.add(&Scalar::from_bytes_be_reduce(&il_decimal_to_32(il)?));
@@ -2201,13 +2211,17 @@ fn mnemonic_share_seed(payload: &[u8]) -> Result<(Vec<u8>, String)> {
         #[serde(default)]
         passphrase: String,
     }
-    let share: MnemonicShare = serde_json::from_slice(payload).map_err(|e| Error::Env(format!("decode mnemonic share: {e}")))?;
+    let mut share: MnemonicShare = serde_json::from_slice(payload).map_err(|e| Error::Env(format!("decode mnemonic share: {e}")))?;
     let entropy = {
         use base64::Engine;
         base64::engine::general_purpose::STANDARD.decode(&share.entropy).map_err(|e| Error::Env(format!("bad entropy base64: {e}")))?
     };
-    let mnemonic = crate::bip39::entropy_to_mnemonic(&entropy)?;
-    Ok((crate::bip39::mnemonic_to_seed(&mnemonic, &share.passphrase).to_vec(), share.curve))
+    let entropy = Zeroizing::new(entropy);
+    share.entropy.zeroize();
+    let mnemonic = Zeroizing::new(crate::bip39::entropy_to_mnemonic(&entropy)?);
+    let seed = Zeroizing::new(crate::bip39::mnemonic_to_seed(&mnemonic, &share.passphrase));
+    share.passphrase.zeroize();
+    Ok((seed.to_vec(), share.curve))
 }
 
 /// Direct Ed25519 signing for a mnemonic-keep ed25519 wallet: decrypt the

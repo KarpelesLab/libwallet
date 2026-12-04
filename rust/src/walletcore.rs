@@ -31,6 +31,7 @@ use purecrypto::ec::ed25519::Ed25519PrivateKey;
 use purecrypto::hash::{keccak256, Sha256};
 use purecrypto::kdf::pbkdf2;
 use purecrypto::rng::{OsRng, RngCore};
+use purecrypto::zeroize::Zeroizing;
 
 /// Default single-key derivation paths.
 pub const EVM_PATH: &str = "m/44'/60'/0'/0/0";
@@ -123,7 +124,7 @@ pub fn generate_mnemonic(words: u32) -> R<String> {
         12 | 15 | 18 | 21 | 24 => words as usize * 4 / 3,
         _ => return Err("words must be 12, 15, 18, 21 or 24".into()),
     };
-    let mut ent = vec![0u8; entropy_len];
+    let mut ent = Zeroizing::new(vec![0u8; entropy_len]);
     fill_random(&mut ent)?;
     bip39::entropy_to_mnemonic(&ent).map_err(|e| e.to_string())
 }
@@ -145,16 +146,16 @@ pub struct Addresses {
 
 /// The three chain addresses for `mnemonic` under `passphrase` (`""` = none).
 pub fn derive_addresses(mnemonic: &str, passphrase: &str) -> R<Addresses> {
-    let seed = bip39::mnemonic_to_seed(mnemonic, passphrase);
+    let seed = Zeroizing::new(bip39::mnemonic_to_seed(mnemonic, passphrase));
 
-    let evm_pub = hdderive::derive_pubkey_for_path(&seed, "secp256k1", EVM_PATH).map_err(|e| e.to_string())?;
+    let evm_pub = hdderive::derive_pubkey_for_path(&seed[..], "secp256k1", EVM_PATH).map_err(|e| e.to_string())?;
     let evm = hdderive::evm_address(&evm_pub).map_err(|e| e.to_string())?;
 
-    let btc_pub = hdderive::derive_pubkey_for_path(&seed, "secp256k1", BTC_PATH).map_err(|e| e.to_string())?;
+    let btc_pub = hdderive::derive_pubkey_for_path(&seed[..], "secp256k1", BTC_PATH).map_err(|e| e.to_string())?;
     let pk = SecpPublicKey::from_sec1(&btc_pub).map_err(|e| format!("btc pubkey: {e:?}"))?;
     let bitcoin = Script::new(pk).address("p2wpkh", &["bitcoin"]).map_err(|e| format!("btc address: {e}"))?;
 
-    let sol_pub = hdderive::derive_pubkey_for_path(&seed, "ed25519", SOL_PATH).map_err(|e| e.to_string())?;
+    let sol_pub = hdderive::derive_pubkey_for_path(&seed[..], "ed25519", SOL_PATH).map_err(|e| e.to_string())?;
     let solana = bs58::encode(&sol_pub).into_string();
 
     Ok(Addresses { evm, bitcoin, solana })
@@ -171,8 +172,8 @@ pub fn encrypt(plaintext: &str, password: &str) -> R<String> {
     let mut nonce = [0u8; 24];
     fill_random(&mut nonce)?;
 
-    let mut key = [0u8; 32];
-    pbkdf2::<Sha256>(password.as_bytes(), &salt, PBKDF2_ITERS, &mut key);
+    let mut key = Zeroizing::new([0u8; 32]);
+    pbkdf2::<Sha256>(password.as_bytes(), &salt, PBKDF2_ITERS, &mut *key);
 
     let cipher = XChaCha20Poly1305::new(&key);
     let mut buf = plaintext.as_bytes().to_vec();
@@ -198,29 +199,36 @@ pub fn decrypt(blob_b64: &str, password: &str) -> R<String> {
     let salt = &data[3..19];
     let nonce: [u8; 24] = data[19..43].try_into().unwrap();
     let tag: [u8; 16] = data[43..59].try_into().unwrap();
-    let mut buf = data[59..].to_vec();
+    let mut buf = Zeroizing::new(data[59..].to_vec());
 
-    let mut key = [0u8; 32];
-    pbkdf2::<Sha256>(password.as_bytes(), salt, PBKDF2_ITERS, &mut key);
+    let mut key = Zeroizing::new([0u8; 32]);
+    pbkdf2::<Sha256>(password.as_bytes(), salt, PBKDF2_ITERS, &mut *key);
     let cipher = XChaCha20Poly1305::new(&key);
     cipher
         .decrypt(&nonce, &[], &mut buf, &tag)
         .map_err(|_| "wrong password or corrupt vault".to_string())?;
-    String::from_utf8(buf).map_err(|_| "decrypted data is not valid UTF-8".to_string())
+    // The buffer moves into the String (no copy); if it isn't UTF-8 it's
+    // wiped on the way out.
+    String::from_utf8(std::mem::take(&mut *buf)).map_err(|e| {
+        drop(Zeroizing::new(e.into_bytes()));
+        "decrypted data is not valid UTF-8".to_string()
+    })
 }
 
 // ── Signing ─────────────────────────────────────────────────────────────────
 
 fn secp_key(seed: &[u8], path: &str) -> R<SecpPrivateKey> {
-    let priv_bytes = hdderive::derive_privkey_from_seed(seed, "secp256k1", path).map_err(|e| e.to_string())?;
+    let priv_bytes = Zeroizing::new(
+        hdderive::derive_privkey_from_seed(seed, "secp256k1", path).map_err(|e| e.to_string())?,
+    );
     SecpPrivateKey::from_bytes(&priv_bytes).map_err(|e| format!("bad secp key: {e:?}"))
 }
 
 /// EIP-191 `personal_sign`: sign `message` with the EVM key, returning the
 /// 0x-prefixed 65-byte `R ‖ S ‖ V` (V ∈ {27,28}) signature ecrecover expects.
 pub fn sign_evm_personal(mnemonic: &str, passphrase: &str, message: &str) -> R<String> {
-    let seed = bip39::mnemonic_to_seed(mnemonic, passphrase);
-    let key = secp_key(&seed, EVM_PATH)?;
+    let seed = Zeroizing::new(bip39::mnemonic_to_seed(mnemonic, passphrase));
+    let key = secp_key(&seed[..], EVM_PATH)?;
     let mut full = format!("\x19Ethereum Signed Message:\n{}", message.len()).into_bytes();
     full.extend_from_slice(message.as_bytes());
     let digest = keccak256(&full);
@@ -255,8 +263,8 @@ struct EvmTxJson {
 /// Returns the 0x-hex raw signed transaction ready for `eth_sendRawTransaction`.
 pub fn sign_evm_tx(mnemonic: &str, passphrase: &str, tx_json: &str) -> R<String> {
     let p: EvmTxJson = serde_json::from_str(tx_json).map_err(|e| format!("bad EVM tx json: {e}"))?;
-    let seed = bip39::mnemonic_to_seed(mnemonic, passphrase);
-    let key = secp_key(&seed, EVM_PATH)?;
+    let seed = Zeroizing::new(bip39::mnemonic_to_seed(mnemonic, passphrase));
+    let key = secp_key(&seed[..], EVM_PATH)?;
 
     let eip1559 = p.max_fee.is_some();
     let gas_fee_cap = dec_bigint(p.max_fee.as_deref().or(p.gas_price.as_deref()).unwrap_or("0"))?;
@@ -294,9 +302,11 @@ struct SolTxJson {
 /// for `sendTransaction` (base58 encoding).
 pub fn sign_solana_transfer(mnemonic: &str, passphrase: &str, tx_json: &str) -> R<String> {
     let p: SolTxJson = serde_json::from_str(tx_json).map_err(|e| format!("bad Solana tx json: {e}"))?;
-    let seed = bip39::mnemonic_to_seed(mnemonic, passphrase);
-    let priv_bytes = hdderive::derive_privkey_from_seed(&seed, "ed25519", SOL_PATH).map_err(|e| e.to_string())?;
-    let key = Ed25519PrivateKey::from_bytes(priv_bytes);
+    let seed = Zeroizing::new(bip39::mnemonic_to_seed(mnemonic, passphrase));
+    let priv_bytes = Zeroizing::new(
+        hdderive::derive_privkey_from_seed(&seed[..], "ed25519", SOL_PATH).map_err(|e| e.to_string())?,
+    );
+    let key = Ed25519PrivateKey::from_bytes(*priv_bytes);
 
     let from = key.public_key().to_bytes();
     let to = bs58_32(&p.to)?;
@@ -335,14 +345,14 @@ pub fn sign_bitcoin_tx(mnemonic: &str, passphrase: &str, tx_json: &str) -> R<Str
     if p.utxos.is_empty() {
         return Err("no UTXOs provided".into());
     }
-    let seed = bip39::mnemonic_to_seed(mnemonic, passphrase);
-    let key = secp_key(&seed, BTC_PATH)?;
+    let seed = Zeroizing::new(bip39::mnemonic_to_seed(mnemonic, passphrase));
+    let key = secp_key(&seed[..], BTC_PATH)?;
 
     // Every UTXO is the wallet's own P2WPKH output, so the prev scriptPubKey
     // (OP_0 ‖ hash160(pubkey)) — needed for the segwit sighash — is the same for
     // all inputs and derivable from our own key. mempool.space's /utxo endpoint
     // doesn't return it, so we reconstruct it rather than require it as input.
-    let btc_pub = hdderive::derive_pubkey_for_path(&seed, "secp256k1", BTC_PATH).map_err(|e| e.to_string())?;
+    let btc_pub = hdderive::derive_pubkey_for_path(&seed[..], "secp256k1", BTC_PATH).map_err(|e| e.to_string())?;
     let mut script_pubkey = Vec::with_capacity(22);
     script_pubkey.push(0x00); // OP_0 (witness v0)
     script_pubkey.push(0x14); // push 20 bytes
