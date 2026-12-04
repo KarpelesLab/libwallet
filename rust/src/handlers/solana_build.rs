@@ -223,6 +223,20 @@ pub(crate) async fn build_unsigned(
         }
     }
 
+    // `to` is the recipient *owner*: the ATA is derived from it. A token
+    // account given as `to` (an ATA is off-curve, a keypair token account is
+    // not, so every recipient is checked) would get an ATA of its own that
+    // nobody can spend from — the tokens would be lost. Accounts of other
+    // programs (PDAs of a vault, a multisig...) remain valid owners.
+    if let Some((owner, _)) = fetch_account(rpc, to_b58).await? {
+        if owner == crate::solana_spl::SPL_TOKEN_PROGRAM_B58 || owner == crate::solana_spl::TOKEN_2022_PROGRAM_B58 {
+            return Err(ApiError::new(
+                400,
+                format!("recipient {to_b58} is a token account, not a wallet address; send to the wallet that owns it"),
+            ));
+        }
+    }
+
     let sender_ata = crate::solana_spl::derive_ata(&from, &token.mint, &token.program)
         .ok_or_else(|| ApiError::new(500, "failed to derive sender ATA"))?;
     let recipient_ata = crate::solana_spl::derive_ata(&to, &token.mint, &token.program)

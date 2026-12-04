@@ -111,6 +111,13 @@ fn mock_node() -> (String, Arc<Mutex<Vec<Value>>>) {
                     "eth_estimateGas" => json!("0xfde8"),
                     "eth_sendRawTransaction" => json!("0xdeadbeef"),
                     "eth_call" => json!("0x"),
+                    // Solana: the USDC mint (6 decimals) and a USDC token
+                    // account; every other account is new.
+                    "getAccountInfo" if body["params"][0] == MINT => spl_account(6),
+                    "getAccountInfo" if body["params"][0] == TOKEN_ACCOUNT => spl_account(0),
+                    "getAccountInfo" => json!({"context":{"slot":1},"value":null}),
+                    "getLatestBlockhash" => json!({"context":{"slot":1},"value":{
+                        "blockhash": bs58::encode([5u8; 32]).into_string(), "lastValidBlockHeight": 100}}),
                     _ => Value::Null,
                 };
                 let out = json!({"jsonrpc":"2.0","id":body["id"].clone(),"result":result}).to_string();
@@ -125,6 +132,20 @@ fn mock_node() -> (String, Arc<Mutex<Vec<Value>>>) {
         }
     });
     (format!("http://{addr}/"), log)
+}
+
+const MINT: &str = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"; // USDC
+const TOKEN_ACCOUNT: &str = "9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin";
+
+/// An account owned by the SPL Token program (a mint when `decimals` > 0).
+fn spl_account(decimals: u8) -> Value {
+    use base64::Engine as _;
+    let mut data = vec![0u8; 165];
+    data[44] = decimals;
+    data[45] = 1;
+    json!({"context":{"slot":1},"value":{
+        "lamports":1, "owner": libwallet::solana_spl::SPL_TOKEN_PROGRAM_B58,
+        "data":[base64::engine::general_purpose::STANDARD.encode(data), "base64"]}})
 }
 
 fn calls(log: &Arc<Mutex<Vec<Value>>>, method: &str) -> Vec<Value> {
@@ -244,5 +265,20 @@ fn evm_amount_exponent_is_applied() {
     let sent = request(h, &json!({"path":"Transaction:signAndSend","params":p}));
     assert_ne!(sent["result"], "success", "{sent}");
     assert_eq!(calls(&log, "eth_sendRawTransaction").len(), before);
+    LibwalletDestroy(h);
+}
+
+// An SPL `to` is the recipient owner; a token account given there would get
+// an ATA nobody can spend from. Refused, in the build every path shares.
+#[test]
+fn spl_transfer_to_a_token_account_is_refused() {
+    let h = new_env();
+    let (from, _) = account(h, "ed25519", "solana");
+    let (rpc, _log) = mock_node();
+    let p = json!({"type":"transfer","from":from,"to":TOKEN_ACCOUNT,"asset":format!("solana.mainnet.{MINT}"),
+        "amount":{"v":"1500000","e":6},"RPC":rpc});
+    let r = request(h, &json!({"path":"Transaction:validate","params":p}));
+    assert_ne!(r["result"], "success", "{r}");
+    assert!(r.to_string().contains("is a token account"), "{r}");
     LibwalletDestroy(h);
 }
