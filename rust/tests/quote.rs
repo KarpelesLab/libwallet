@@ -66,6 +66,9 @@ fn lookup_parses_and_caches() {
     // A missing symbol resolves to None (still from cache).
     assert!(quote::get_quotes_for_token_from(&env, &base, "NOPE").unwrap().is_none());
 
-    // The cached bytes live under the Go-compatible key.
-    assert!(env.cache_load(quote::CACHE_KEY).unwrap().is_some());
+    // The cached bytes live under the mock backend's own namespace, never the
+    // production key (Go-compatible) a later default lookup would read.
+    assert!(env.cache_load(&quote::cache_key_for(&base)).unwrap().is_some());
+    assert!(env.cache_load(quote::CACHE_KEY).unwrap().is_none());
+    assert_eq!(quote::cache_key_for(libwallet::rest::DEFAULT_HOST), quote::CACHE_KEY);
 }

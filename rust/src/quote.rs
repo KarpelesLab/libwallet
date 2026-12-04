@@ -83,14 +83,27 @@ pub fn get_quotes_data(env: &Env, base: &str) -> Result<Vec<CmcQuoteData>> {
     serde_json::from_slice(&raw).map_err(|e| Error::Env(format!("quote parse failed: {e}")))
 }
 
+/// The cache key for `base`'s quote table: [`CACHE_KEY`] for the production
+/// backend; an overridden backend gets its own namespace (as in
+/// [`crate::coininfo::by_key`]), so prices from a foreign host are never
+/// served later as the production backend's.
+pub fn cache_key_for(base: &str) -> String {
+    if base == crate::rest::DEFAULT_HOST {
+        CACHE_KEY.to_owned()
+    } else {
+        format!("rest@{base}:Crypto/DataCache:quotes")
+    }
+}
+
 /// The raw JSON array bytes, from cache when fresh, else fetched and re-cached.
 fn get_quotes_raw(env: &Env, base: &str) -> Result<Vec<u8>> {
-    if let Some(cached) = env.cache_load(CACHE_KEY)? {
+    let key = cache_key_for(base);
+    if let Some(cached) = env.cache_load(&key)? {
         return Ok(cached);
     }
     let data = crate::rest::do_get(base, "Crypto/DataCache:quotes")?;
     let bytes =
         serde_json::to_vec(&data).map_err(|e| Error::Env(format!("quote encode failed: {e}")))?;
-    env.cache_store(CACHE_KEY, &bytes, TTL)?;
+    env.cache_store(&key, &bytes, TTL)?;
     Ok(bytes)
 }

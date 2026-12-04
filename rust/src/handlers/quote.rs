@@ -23,6 +23,8 @@ pub fn get(env: &Env, params: &Value) -> ApiResult {
         .get("Backend")
         .and_then(Value::as_str)
         .unwrap_or(crate::rest::DEFAULT_HOST);
+    // The override is fetched from like an RPC node: same URL rules.
+    crate::models::network::validate_rpc_url(base).map_err(|e| ApiError::new(400, format!("Backend: {e}")))?;
 
     let quote = crate::quote::get_quotes_for_token_from(env, base, symbol)
         .map_err(ApiError::internal)?
