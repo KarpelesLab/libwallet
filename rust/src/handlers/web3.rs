@@ -836,7 +836,7 @@ fn host_key(raw: &str) -> Option<String> {
 }
 
 /// EVM (secp256k1) 0x-addresses among a host's connected accounts.
-fn collect_evm_addresses(env: &Env, conn: &[crate::models::connected_site::ConnectedSite]) -> Vec<String> {
+pub(super) fn collect_evm_addresses(env: &Env, conn: &[crate::models::connected_site::ConnectedSite]) -> Vec<String> {
     let mut out = Vec::with_capacity(conn.len());
     for c in conn {
         let Ok(Some(a)) = crate::models::account::find(env, &c.account) else { continue };

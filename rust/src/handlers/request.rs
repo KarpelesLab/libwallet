@@ -217,15 +217,20 @@ fn approve_connect(env: &Env, req: &Request, params: &Value) -> Result<(), ApiEr
         crate::models::connected_site::connect(env, &req.host, &acct.id).map_err(ApiError::internal)?;
     }
     if newly {
+        // Exactly what `eth_accounts` now answers for this origin (EVM only),
+        // tagged with the origin so the host forwards it to that origin's
+        // frames alone — never to another site loaded in the same webview.
         let conn = crate::models::connected_site::for_host(env, &req.host).map_err(ApiError::internal)?;
-        let addrs: Vec<String> = conn
-            .iter()
-            .filter_map(|c| crate::models::account::fetch(env, &c.account).ok().flatten())
-            .map(|a| a.address)
-            .collect();
-        env.broadcast(&crate::response::event("js:accountsChanged", json!({ "accounts": addrs })));
+        let addrs = super::web3::collect_evm_addresses(env, &conn);
+        env.broadcast(&crate::response::event("js:accountsChanged", accounts_changed_payload(&req.host, &addrs)));
     }
     Ok(())
+}
+
+/// The `js:accountsChanged` event data: the origin it concerns and that
+/// origin's EVM accounts.
+fn accounts_changed_payload(host: &str, addrs: &[String]) -> Value {
+    json!({ "host": host, "accounts": addrs })
 }
 
 /// Persist the approved `add_network` proposal (Go: web3 caller does net.Save
@@ -713,6 +718,46 @@ mod tests {
         for evil in ["0x\u{e9}", "a\u{e9}1", "\u{20ac}1", "0x\u{1f600}", "0xab\u{e9}"] {
             assert_eq!(decode_hex(evil), None, "{evil:?}");
         }
+    }
+
+    /// Insert a bare account row (enough for `account::find`).
+    fn insert_account(env: &Env, id: &str, curve: &str, address: &str) {
+        use crate::db::SqlValue;
+        let t = || SqlValue::Text(String::new());
+        env.exec(
+            r#"INSERT INTO "Account" ("Id","Wallet","Name","Index","Type","Curve","Path","Address","URI","Pubkey","Chaincode","IL","Created","Updated") VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)"#,
+            vec![
+                SqlValue::Text(id.into()), SqlValue::Text("wlt-1".into()), SqlValue::Text(id.into()),
+                SqlValue::Int(0), SqlValue::Text("x".into()), SqlValue::Text(curve.into()),
+                SqlValue::Text("m".into()), SqlValue::Text(address.into()), t(), t(), t(), t(),
+                SqlValue::Text(crate::now_rfc3339()), SqlValue::Text(crate::now_rfc3339()),
+            ],
+        )
+        .unwrap();
+    }
+
+    /// The `js:accountsChanged` event after a connect approval names the origin
+    /// and carries only what `eth_accounts` returns there (EVM addresses).
+    #[test]
+    fn connect_approval_event_is_origin_tagged_and_evm_only() {
+        let env = env();
+        crate::models::account::init(&env).unwrap();
+        crate::models::connected_site::init(&env).unwrap();
+        let evm = "0x1111111111111111111111111111111111111111";
+        insert_account(&env, "acct-evm", "secp256k1", evm);
+        insert_account(&env, "acct-sol", "ed25519", "So1anaAddre55So1anaAddre55So1anaAddre55111");
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let sink = seen.clone();
+        env.set_event_sink(Some(Box::new(move |e: &str| sink.lock().unwrap().push(e.to_owned()))));
+
+        let req = Request { id: "req-c".into(), kind: "connect".into(), host: "https://dapp.example".into(), ..Default::default() };
+        approve_connect(&env, &req, &json!({ "Accounts": ["acct-evm", "acct-sol"] })).unwrap();
+
+        let events = seen.lock().unwrap();
+        let ev: Value = events.iter().map(|e| serde_json::from_str::<Value>(e).unwrap()).find(|e| e.to_string().contains("accountsChanged")).expect("accountsChanged emitted");
+        let data = ev.get("data").unwrap_or(&ev);
+        assert_eq!(data["host"], "https://dapp.example", "{ev}");
+        assert_eq!(data["accounts"], json!([evm]), "{ev}");
     }
 
     /// Wait for `run_with_timeout` (on another thread) to persist its row.

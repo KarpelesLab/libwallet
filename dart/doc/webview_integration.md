@@ -176,6 +176,15 @@ client.jsEvents.listen((event) {
 });
 ```
 
+`js:accountsChanged` is per origin: its data is
+`{"host": "https://dapp.example", "accounts": ["0x…"]}`, where `host` is
+the origin whose connection changed and `accounts` is exactly what
+`eth_accounts` now returns for that origin (EVM addresses only). Forward
+it only to frames of that origin — never to the top page or to other
+frames when `host` differs, or one site learns the accounts connected to
+another. The provider also drops an `accountsChanged` whose `host` is not
+its own `location.origin`, as a second line of defence.
+
 Use a single, long-lived subscription — don't re-subscribe per page
 load (the host's event stream is the same across navigations).
 
