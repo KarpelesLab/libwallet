@@ -268,10 +268,13 @@ pub fn sign_and_send(env: &Env, params: &Value) -> ApiResult {
     }
     let chain_id: u64 = net.chain_id.parse().map_err(|_| ApiError::new(400, "non-numeric EVM chain id"))?;
 
-    // (to, value, data) — derived by the same helper Transaction:simulate
-    // previews, so what is simulated is what gets signed.
+    // (to, value, data) — derived by the same helpers Transaction:simulate
+    // previews, so what is simulated is what gets signed. A `transfer` of an
+    // ERC-20 asset is routed to the token contract's transfer().
     let decimals = net.native_decimals();
-    let EvmCall { to, value, data, .. } = evm_call(tx, decimals)?;
+    let call_tx = super::simulate::evm_asset_tx(env, &net, tx)?;
+    let is_token = call_tx.get("type").and_then(Value::as_str) == Some("erc20_transfer");
+    let EvmCall { to, value, data, .. } = evm_call(&call_tx, decimals)?;
 
     // Backfill nonce / gas / fee from the node when the caller didn't pin them.
     let nonce = match tx.get("nonce").and_then(Value::as_u64) {
@@ -342,8 +345,9 @@ pub fn sign_and_send(env: &Env, params: &Value) -> ApiResult {
         hash: hash.clone(),
         url: net.transaction_url(&hash),
         network: net.id.clone(),
+        // A token amount is in the token's decimals: kept as the caller sent it.
         amount: match amount_bigint(tx.get("amount"), decimals) {
-            Ok(Some(v)) => Some(crate::Amount::new_raw(v, decimals)),
+            Ok(Some(v)) if !is_token => Some(crate::Amount::new_raw(v, decimals)),
             _ => tx_amount_field(tx.get("amount")),
         },
         value: Some(crate::Amount::new_raw(value, 0)),
@@ -378,7 +382,8 @@ fn sign_and_send_hardware(
     let mut data_hex = String::new();
     let device_tx = match net.kind.as_str() {
         "evm" => {
-            let call = evm_call(tx, net.native_decimals())?;
+            let call_tx = super::simulate::evm_asset_tx(env, net, tx)?;
+            let call = evm_call(&call_tx, net.native_decimals())?;
             data_hex = format!("0x{}", call.data.iter().map(|b| format!("{b:02x}")).collect::<String>());
             let mut t = json!({ "to": call.to, "value": call.value.to_string() });
             if !call.data.is_empty() {
@@ -400,6 +405,7 @@ fn sign_and_send_hardware(
             json!({ "message": bs58::encode(&built.message).into_string() })
         }
         "bitcoin" => {
+            refuse_bitcoin_token(tx)?;
             if to.is_empty() {
                 return Err(ApiError::new(400, "recipient (to) is required for bitcoin_transfer"));
             }
@@ -557,6 +563,7 @@ fn sign_and_send_bitcoin(
     net: &crate::models::network::Network,
     rpc: &str,
 ) -> ApiResult {
+    refuse_bitcoin_token(tx)?;
     let to = tx
         .get("to")
         .and_then(Value::as_str)
@@ -613,6 +620,16 @@ fn sign_and_send_bitcoin(
     };
     crate::models::transaction::persist(env, &record).map_err(ApiError::internal)?;
     Ok(serde_json::to_value(&record).unwrap())
+}
+
+/// Bitcoin-family chains have no tokens: a non-native `asset` is a caller
+/// mistake, refused rather than sent as that many satoshis of the coin.
+fn refuse_bitcoin_token(tx: &Value) -> Result<(), ApiError> {
+    let asset = tx.get("asset").and_then(Value::as_str).unwrap_or("");
+    if !super::solana_build::is_native_asset(asset) {
+        return Err(ApiError::new(400, format!("asset {asset:?} is a token; bitcoin-family chains only support native transfers")));
+    }
+    Ok(())
 }
 
 /// The transfer a Tron `Transaction:signAndSend` describes, and its amount:

@@ -55,8 +55,9 @@ pub async fn simulate_impl(env: &Env, params: &Value) -> ApiResult {
         "bitcoin" => Box::pin(simulate_bitcoin(env, &np, tx)).await,
         "evm" => {
             let rpc = super::resolve_rpc_for_kind(env, &np, "evm")?;
-            let decimals = super::network_for_kind(env, &np, "evm")?.native_decimals();
-            Ok(Box::pin(simulate_evm(&rpc, tx, decimals)).await)
+            let net = super::network_for_kind(env, &np, "evm")?;
+            let tx = evm_asset_tx(env, &net, tx)?;
+            Ok(Box::pin(simulate_evm(&rpc, &tx, net.native_decimals())).await)
         }
         "solana" => Box::pin(simulate_solana(env, &np, tx)).await,
         "tron" => Box::pin(simulate_tron(env, &np, tx)).await,
@@ -563,10 +564,24 @@ pub(crate) fn resolve_token_asset(
             format!("asset {asset:?} is not a recognised key (expected a tok-… XUID or \"<type>.<chainId>.<addr>\")"),
         ));
     }
-    crate::models::token::lookup_by_mint(env, &net.id, parts[2])
-        .map_err(ApiError::internal)?
-        .map(Some)
-        .ok_or_else(|| ApiError::new(400, format!("token {} not registered on network {}", parts[2], net.id)))
+    // The stored id, or the deterministic id of the "<type>.<chainId>" an
+    // ephemeral (default) network carries; an EVM address in any letter case
+    // (tokens are stored EIP-55 checksummed).
+    for id in [net.id.clone(), crate::models::network::network_id_for(&net.kind, &net.chain_id)] {
+        if id.is_empty() {
+            continue;
+        }
+        if let Some(t) = crate::models::token::lookup_by_mint(env, &id, parts[2]).map_err(ApiError::internal)? {
+            return Ok(Some(t));
+        }
+        if parts[2].starts_with("0x") {
+            let tokens = crate::models::token::tokens_by_network(env, &id).map_err(ApiError::internal)?;
+            if let Some(t) = tokens.into_iter().find(|t| t.address.eq_ignore_ascii_case(parts[2])) {
+                return Ok(Some(t));
+            }
+        }
+    }
+    Err(ApiError::new(400, format!("token {} not registered on network {}", parts[2], net.id)))
 }
 
 /// Solana simulate (Go `simulateSolana`). A tx carrying built `raw` bytes is
@@ -1128,6 +1143,51 @@ pub(crate) fn evm_call(tx: &Value, decimals: i64) -> Result<EvmCall<'_>, ApiErro
     }
     let to = tx.get("to").and_then(Value::as_str).unwrap_or("").to_string();
     Ok(EvmCall { to, value, value_field, data })
+}
+
+/// The EVM tx a generic `transfer` of `asset` makes (Go `Validate`'s ERC-20
+/// routing), for [`evm_call`] to derive the call from — so signAndSend and
+/// simulate route the asset the same way. A native asset leaves the tx as is;
+/// a registered ERC-20 becomes an `erc20_transfer` to the token contract with
+/// `transfer(to, amount)` calldata (amount at the token's decimals) and no
+/// value; any other token type, MAX, or an asset that doesn't resolve is
+/// refused — never sent as the native coin.
+pub(crate) fn evm_asset_tx<'a>(
+    env: &Env,
+    net: &crate::models::network::Network,
+    tx: &'a Value,
+) -> Result<std::borrow::Cow<'a, Value>, ApiError> {
+    if !matches!(tx.get("type").and_then(Value::as_str).unwrap_or(""), "" | "transfer") {
+        return Ok(std::borrow::Cow::Borrowed(tx));
+    }
+    let asset = tx.get("asset").and_then(Value::as_str).unwrap_or("");
+    let Some(token) = resolve_token_asset(env, net, asset)? else {
+        return Ok(std::borrow::Cow::Borrowed(tx));
+    };
+    if token.kind != "erc20" {
+        return Err(ApiError::new(400, format!("token {asset:?} has type {}; only erc20 is supported on EVM networks", token.kind)));
+    }
+    if tx.get("amount").and_then(|v| serde_json::from_value::<crate::Amount>(v.clone()).ok()).is_some_and(|a| a.is_max()) {
+        return Err(ApiError::new(400, "MAX amount is not supported for ERC-20 sends; compute it with Transaction:maxSendable"));
+    }
+    let units = amount_bigint(tx.get("amount"), token.decimals)?.ok_or_else(|| ApiError::new(400, "amount is required"))?;
+    if units.sign() != num_bigint::Sign::Plus || units.bits() > 256 {
+        return Err(ApiError::new(400, "amount out of range"));
+    }
+    let to = tx.get("to").and_then(Value::as_str).unwrap_or("");
+    let addr = to
+        .strip_prefix("0x")
+        .filter(|a| a.len() == 40 && a.bytes().all(|b| b.is_ascii_hexdigit()))
+        .ok_or_else(|| ApiError::new(400, "erc20 recipient must be a 0x-prefixed 20-byte address"))?;
+    let data = format!("0x{}{:0>64}{:0>64}", hex_lower(&ERC20_TRANSFER_SELECTOR), addr.to_lowercase(), units.to_str_radix(16));
+    let mut out = tx.clone();
+    out["type"] = json!("erc20_transfer");
+    out["to"] = json!(token.address);
+    out["data"] = json!(data);
+    if let Some(m) = out.as_object_mut() {
+        m.remove("value");
+    }
+    Ok(std::borrow::Cow::Owned(out))
 }
 
 /// Strict hex decode (no prefix): hex digits only, which also keeps the

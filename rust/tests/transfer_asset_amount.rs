@@ -1,0 +1,248 @@
+//! `Transaction:signAndSend` / `Transaction:simulate` for a generic
+//! `type: "transfer"`: the `asset` decides what is sent (an ERC-20 asset is a
+//! token transfer, never the native coin; Bitcoin refuses tokens), and the
+//! Amount `{v,e}` is v × 10^-e of that asset — never its bare significand.
+//! Driven through the C-ABI against a mock node that records every request.
+
+use std::ffi::{CStr, CString};
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::os::raw::c_char;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{channel, Sender};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use libwallet::{LibwalletDestroy, LibwalletFree, LibwalletInit, LibwalletRequest, ResponseCallback};
+use serde_json::{json, Value};
+
+extern "C" fn capture(resp: *const c_char, user_data: usize) {
+    let json = unsafe { CStr::from_ptr(resp) }.to_str().unwrap().to_owned();
+    LibwalletFree(resp as *mut c_char);
+    let tx = unsafe { &*(user_data as *const Sender<String>) };
+    tx.send(json).unwrap();
+}
+
+fn request(h: usize, body: &Value) -> Value {
+    let (tx, rx) = channel::<String>();
+    let ud = Box::into_raw(Box::new(tx)) as usize;
+    let req = CString::new(body.to_string()).unwrap();
+    let cb: ResponseCallback = capture;
+    LibwalletRequest(h, req.as_ptr(), Some(cb), ud);
+    let value = loop {
+        let json = rx.recv_timeout(Duration::from_secs(30)).expect("callback fired");
+        let v: Value = serde_json::from_str(&json).unwrap();
+        if v["result"] != "progress" {
+            break v;
+        }
+    };
+    drop(unsafe { Box::from_raw(ud as *mut Sender<String>) });
+    value
+}
+
+static SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn new_env() -> usize {
+    let n = SEQ.fetch_add(1, Ordering::SeqCst);
+    let dir = std::env::temp_dir().join(format!("libwallet-transfer-asset-{}-{}", std::process::id(), n));
+    std::fs::create_dir_all(&dir).unwrap();
+    let c_dir = CString::new(dir.to_str().unwrap()).unwrap();
+    let h = LibwalletInit(c_dir.as_ptr());
+    assert!(h > 0);
+    h
+}
+
+/// A wallet of `curve` with one `kind` account: (address, signing Keys).
+fn account(h: usize, curve: &str, kind: &str) -> (String, Value) {
+    let w = request(
+        h,
+        &json!({"path":"Wallet","verb":"POST","params":{"Name":"W","Curve":curve,"Keys":[
+            {"Type":"Password","Key":"passwordone"},
+            {"Type":"Password","Key":"passwordtwo"},
+            {"Type":"Password","Key":"passwordthree"}]}}),
+    );
+    let wallet_id = w["data"]["Id"].as_str().expect("wallet created").to_string();
+    let keys: Vec<Value> = ["passwordone", "passwordtwo", "passwordthree"]
+        .iter()
+        .enumerate()
+        .map(|(i, pw)| json!({"Type":"Password","Id":w["data"]["Keys"][i]["Id"],"Key":pw}))
+        .collect();
+    let a = request(h, &json!({"path":"Account","verb":"POST","params":{"Wallet":wallet_id,"Type":kind,"Index":0}}));
+    (a["data"]["Address"].as_str().unwrap().to_string(), Value::Array(keys))
+}
+
+/// Mock EVM node: nonce 5, 20 gwei, 65000 gas; records every request body.
+fn mock_node() -> (String, Arc<Mutex<Vec<Value>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let log2 = log.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut s) = stream else { continue };
+            let log = log2.clone();
+            std::thread::spawn(move || {
+                let mut acc = Vec::new();
+                let mut buf = [0u8; 8192];
+                let body = loop {
+                    let n = match s.read(&mut buf) {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => n,
+                    };
+                    acc.extend_from_slice(&buf[..n]);
+                    let txt = String::from_utf8_lossy(&acc).to_string();
+                    if let Some(end) = txt.find("\r\n\r\n") {
+                        let len = txt[..end]
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                k.eq_ignore_ascii_case("content-length").then(|| v.trim().parse::<usize>().ok())?
+                            })
+                            .unwrap_or(0);
+                        if acc.len() >= end + 4 + len {
+                            break serde_json::from_slice::<Value>(&acc[end + 4..end + 4 + len]).unwrap_or(Value::Null);
+                        }
+                    }
+                };
+                log.lock().unwrap().push(body.clone());
+                let result = match body["method"].as_str().unwrap_or("") {
+                    "eth_getTransactionCount" => json!("0x5"),
+                    "eth_gasPrice" => json!("0x4a817c800"),
+                    "eth_estimateGas" => json!("0xfde8"),
+                    "eth_sendRawTransaction" => json!("0xdeadbeef"),
+                    "eth_call" => json!("0x"),
+                    _ => Value::Null,
+                };
+                let out = json!({"jsonrpc":"2.0","id":body["id"].clone(),"result":result}).to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    out.len(),
+                    out
+                );
+                let _ = s.write_all(resp.as_bytes());
+                let _ = s.flush();
+            });
+        }
+    });
+    (format!("http://{addr}/"), log)
+}
+
+fn calls(log: &Arc<Mutex<Vec<Value>>>, method: &str) -> Vec<Value> {
+    log.lock().unwrap().iter().filter(|r| r["method"] == method).cloned().collect()
+}
+
+const TOKEN: &str = "0x00000000000000000000000000000000000000aa";
+const TO: &str = "0x000000000000000000000000000000000000dead";
+
+fn register_token(h: usize) {
+    let t = request(
+        h,
+        &json!({"path":"Token","verb":"POST","params":{
+            "Name":"Test USD","Symbol":"TUSD","Address":TOKEN,"Decimals":6,"Type":"erc20","Network":"evm.1"}}),
+    );
+    assert_eq!(t["result"], "success", "{t}");
+}
+
+// A `transfer` of an ERC-20 asset is a transfer() on the token contract with
+// no native value — in what is signed and in what simulate previews.
+#[test]
+fn evm_transfer_of_erc20_asset_sends_the_token() {
+    let h = new_env();
+    let (from, keys) = account(h, "secp256k1", "ethereum");
+    register_token(h);
+    let (rpc, log) = mock_node();
+    let tx = json!({"type":"transfer","from":from,"to":TO,"asset":format!("evm.1.{TOKEN}"),
+        "amount":{"v":"1500000","e":6}});
+    let calldata = format!("0xa9059cbb{:0>64}{:0>64}", &TO[2..], "16e360"); // 1500000
+
+    let mut p = tx.clone();
+    p["RPC"] = json!(rpc);
+    let sim = request(h, &json!({"path":"Transaction:simulate","params":p}));
+    assert_eq!(sim["result"], "success", "{sim}");
+    assert_eq!(sim["data"]["decodedMethod"], "erc20_transfer", "{sim}");
+    assert_eq!(sim["data"]["decodedArgs"]["token"].as_str().unwrap().to_lowercase(), TOKEN);
+    assert_eq!(sim["data"]["decodedArgs"]["to"], TO);
+    assert_eq!(sim["data"]["decodedArgs"]["amount"], "1500000");
+
+    p["Keys"] = keys;
+    let sent = request(h, &json!({"path":"Transaction:signAndSend","params":p}));
+    assert_eq!(sent["result"], "success", "{sent}");
+    assert_eq!(sent["data"]["to"].as_str().unwrap().to_lowercase(), TOKEN);
+    assert_eq!(sent["data"]["data"], calldata);
+    assert_eq!(sent["data"]["value"]["v"], "0");
+    let est = calls(&log, "eth_estimateGas");
+    let last = &est.last().expect("gas estimated")["params"][0];
+    assert_eq!(last["to"].as_str().unwrap().to_lowercase(), TOKEN);
+    assert_eq!(last["data"], calldata);
+    assert_eq!(last["value"], "0x0");
+    LibwalletDestroy(h);
+}
+
+// An asset that resolves to no registered token is refused, not sent as ETH.
+#[test]
+fn evm_transfer_of_unknown_asset_is_refused() {
+    let h = new_env();
+    let (from, keys) = account(h, "secp256k1", "ethereum");
+    let (rpc, log) = mock_node();
+    let p = json!({"type":"transfer","from":from,"to":TO,"asset":"evm.1.0x00000000000000000000000000000000000000cc",
+        "amount":{"v":"1000","e":0},"RPC":rpc,"Keys":keys});
+    let sent = request(h, &json!({"path":"Transaction:signAndSend","params":p}));
+    assert_ne!(sent["result"], "success", "{sent}");
+    assert!(calls(&log, "eth_sendRawTransaction").is_empty());
+    let sim = request(h, &json!({"path":"Transaction:simulate","params":p}));
+    assert_ne!(sim["result"], "success", "{sim}");
+    LibwalletDestroy(h);
+}
+
+// Bitcoin has no tokens: a non-native asset is refused before anything is built.
+#[test]
+fn bitcoin_transfer_of_a_token_is_refused() {
+    let h = new_env();
+    let (from, keys) = account(h, "secp256k1", "bitcoin");
+    let (rpc, log) = mock_node();
+    let sent = request(
+        h,
+        &json!({"path":"Transaction:signAndSend","params":{"type":"transfer","from":from,
+            "to":"bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq","asset":format!("evm.1.{TOKEN}"),
+            "amount":{"v":"1000","e":0},"RPC":rpc,"Keys":keys}}),
+    );
+    assert_ne!(sent["result"], "success", "{sent}");
+    assert!(sent.to_string().contains("only support native transfers"), "{sent}");
+    assert!(log.lock().unwrap().is_empty(), "nothing was asked of the node");
+    LibwalletDestroy(h);
+}
+
+// {v,e} is v × 10^-e: 1 ETH written at e=21 is signed as 1 ETH (not 1000),
+// matching the amount the preview shows.
+#[test]
+fn evm_amount_exponent_is_applied() {
+    let h = new_env();
+    let (from, keys) = account(h, "secp256k1", "ethereum");
+    let (rpc, log) = mock_node();
+    let one_eth = "0xde0b6b3a7640000";
+    let mut p = json!({"type":"transfer","from":from,"to":TO,"asset":"evm.1.NATIVE",
+        "amount":{"v":"1000000000000000000000","e":21},"RPC":rpc});
+
+    let sim = request(h, &json!({"path":"Transaction:simulate","params":p}));
+    assert_eq!(sim["result"], "success", "{sim}");
+    assert_eq!(sim["data"]["decodedMethod"], "native_transfer");
+    assert_eq!(sim["data"]["decodedArgs"]["amount"], "1.000000000000000000000");
+
+    p["Keys"] = keys.clone();
+    let sent = request(h, &json!({"path":"Transaction:signAndSend","params":p}));
+    assert_eq!(sent["result"], "success", "{sent}");
+    assert_eq!(sent["data"]["value"]["v"], "1000000000000000000");
+    assert_eq!(sent["data"]["amount"]["v"], "1000000000000000000");
+    assert_eq!(sent["data"]["amount"]["e"], 18);
+    let est = calls(&log, "eth_estimateGas");
+    assert_eq!(est.last().unwrap()["params"][0]["value"], one_eth);
+
+    // Precision below 1 wei can't be signed: refused, not rounded.
+    let p = json!({"type":"transfer","from":from,"to":TO,"asset":"evm.1.NATIVE",
+        "amount":{"v":"1000000000000000000001","e":21},"RPC":rpc,"Keys":keys});
+    let before = calls(&log, "eth_sendRawTransaction").len();
+    let sent = request(h, &json!({"path":"Transaction:signAndSend","params":p}));
+    assert_ne!(sent["result"], "success", "{sent}");
+    assert_eq!(calls(&log, "eth_sendRawTransaction").len(), before);
+    LibwalletDestroy(h);
+}
