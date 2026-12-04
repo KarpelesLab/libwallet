@@ -321,9 +321,20 @@ pub extern "C" fn LibwalletSetEventCallback(h: usize, cb: Option<EventCallback>,
 
         // Wire the env broadcast sink to the C event callback: env.broadcast()
         // from any handler forwards the event JSON to the host.
+        // The sink re-checks shutdown on every delivery (through a Weak, so it
+        // doesn't keep the handle alive): a racing LibwalletDestroy may clear
+        // the sink between the check above and the install below, and this
+        // keeps such a stale sink from ever reaching the host's user_data.
+        // Destroy clears the sink again after setting the flag, which waits
+        // out any delivery that saw the flag still unset.
         let sink: Option<Box<dyn Fn(&str) + Send + Sync>> = cb.map(|c| {
             let ud = user_data;
+            let owner = Arc::downgrade(&handle);
             Box::new(move |json: &str| {
+                match owner.upgrade() {
+                    Some(h) if !h.shutdown.load(Ordering::SeqCst) => {}
+                    _ => return, // don't call back after shutdown
+                }
                 let cstr = CString::new(json)
                     .unwrap_or_else(|_| CString::new(r#"{"result":"event"}"#).unwrap());
                 let ptr = cstr.into_raw();
@@ -354,6 +365,10 @@ pub extern "C" fn LibwalletDestroy(h: usize) {
             handle.env.spot_close(); // disconnect the Spot client if running
             handle.env.set_event_sink(None);
             handle.shutdown_and_wait();
+            // A LibwalletSetEventCallback racing this may have re-installed a
+            // sink after the clear above; clear it again now that the flag is
+            // set, which also waits for a delivery still in progress.
+            handle.env.set_event_sink(None);
         }
     }));
 }
@@ -363,7 +378,10 @@ pub extern "C" fn LibwalletDestroy(h: usize) {
 pub extern "C" fn LibwalletFree(ptr: *mut c_char) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
         if !ptr.is_null() {
-            unsafe { drop(CString::from_raw(ptr)) };
+            // Responses can carry exported keys and mnemonics: wipe the
+            // bytes before handing the buffer back to the allocator.
+            let mut bytes = unsafe { CString::from_raw(ptr) }.into_bytes_with_nul();
+            purecrypto::zeroize::Zeroize::zeroize(&mut bytes);
         }
     }));
 } // end of ffi_boundary::LibwalletFree
