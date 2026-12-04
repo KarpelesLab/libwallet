@@ -177,10 +177,21 @@ fn established(seed: u8) -> Session {
     Session { p, topic, sym }
 }
 
+/// A request acting as the session's approved account `0xabc`.
 fn session_request(id: i64, chain: &str, method: &str) -> serde_json::Value {
+    session_request_as(id, chain, method, "0xabc")
+}
+
+/// A request naming `account` where the method carries one.
+fn session_request_as(id: i64, chain: &str, method: &str, account: &str) -> serde_json::Value {
+    let params = match method {
+        "eth_sendTransaction" => serde_json::json!([{ "from": account, "to": "0xdef", "value": "0x0" }]),
+        "eth_signTypedData_v4" => serde_json::json!([account, "{}"]),
+        _ => serde_json::json!(["0xdeadbeef", account]),
+    };
     serde_json::json!({
         "id": id, "jsonrpc": "2.0", "method": "wc_sessionRequest",
-        "params": { "request": { "method": method, "params": ["0xdeadbeef", "0xabc"] }, "chainId": chain },
+        "params": { "request": { "method": method, "params": params }, "chainId": chain },
     })
 }
 
@@ -415,6 +426,42 @@ fn requests_outside_approved_namespaces_are_auto_rejected() {
     s.p.relay.deliver_rpc(&s.topic, &s.sym, session_request(43, "eip155:1", "eth_sendTransaction"));
     assert!(matches!(s.p.mgr.pump(&s.p.env).unwrap(), Some((_, wc::WcInbound::Request { id: 43, .. }))));
     assert_eq!(errors(&s).len(), 2);
+}
+
+/// A request acting as an account the session did not approve is answered with
+/// UNSUPPORTED_ACCOUNTS and never forwarded; the approved one (any casing) is.
+#[test]
+fn requests_for_unapproved_accounts_are_auto_rejected() {
+    let mut s = established(33);
+    let errors = |s: &Session| -> Vec<serde_json::Value> {
+        s.p.relay.published(&s.topic, &s.sym).into_iter().filter(|m| m.get("error").is_some()).collect()
+    };
+    let mut next = 50;
+    for (method, account) in [("personal_sign", "0xdef"), ("eth_sendTransaction", "0xdef"), ("eth_sendTransaction", "")] {
+        next += 1;
+        s.p.relay.deliver_rpc(&s.topic, &s.sym, session_request_as(next, "eip155:1", method, account));
+        assert!(s.p.mgr.pump(&s.p.env).unwrap().is_none(), "{method} as {account:?} was forwarded");
+        let e = errors(&s);
+        assert_eq!(e.last().unwrap()["id"], next);
+        assert_eq!(e.last().unwrap()["error"]["code"], 5103, "{method} as {account:?}");
+    }
+    let rejected = errors(&s).len();
+    s.p.relay.deliver_rpc(&s.topic, &s.sym, session_request_as(60, "eip155:1", "personal_sign", "0xABC"));
+    assert!(matches!(s.p.mgr.pump(&s.p.env).unwrap(), Some((_, wc::WcInbound::Request { id: 60, .. }))));
+    assert_eq!(errors(&s).len(), rejected);
+}
+
+/// The proposer's metadata is stored on the approved session, and attached to
+/// the host event for its requests.
+#[test]
+fn approved_session_keeps_the_peer_metadata() {
+    let s = established(34);
+    let row = wc_session::fetch_by_topic(&s.p.env, &s.topic).unwrap().unwrap();
+    let meta: serde_json::Value = serde_json::from_str(&row.peer_metadata).expect("metadata stored as JSON");
+    assert_eq!(meta["name"], "dApp");
+    let req = wc::WcInbound::Request { id: 1, method: "personal_sign".into(), chain_id: "eip155:1".into(), params: serde_json::json!([]) };
+    let ev: serde_json::Value = serde_json::from_str(&libwallet::wcmanager::inbound_event_for(&s.p.env, &s.topic, &req)).unwrap();
+    assert_eq!(ev["data"]["peerMetadata"]["name"], "dApp", "{ev}");
 }
 
 /// A legacy session row with no recorded namespaces keeps forwarding requests.

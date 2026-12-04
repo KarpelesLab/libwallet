@@ -538,6 +538,74 @@ pub fn request_violation(namespaces_json: &str, chain_id: &str, method: &str) ->
     None
 }
 
+/// WalletConnect v2 error: the request names an account the session did not
+/// approve (`UNSUPPORTED_ACCOUNTS`).
+pub const ERR_UNSUPPORTED_ACCOUNTS: i64 = 5103;
+
+/// The account a `wc_sessionRequest` asks the wallet to act as, by method:
+/// `Some(Some(addr))` when the request names one, `Some(None)` when the method
+/// requires one and it is missing, `None` for methods that name no account (or
+/// where naming one is optional and it was left out).
+fn request_account<'a>(method: &str, params: &'a serde_json::Value) -> Option<Option<&'a str>> {
+    use serde_json::Value;
+    let at = |i: usize| params.get(i).and_then(Value::as_str);
+    match method {
+        "eth_sendTransaction" | "eth_signTransaction" => {
+            Some(params.get(0).and_then(|t| t.get("from")).and_then(Value::as_str))
+        }
+        "personal_sign" => Some(at(1)),
+        "eth_sign" | "eth_signTypedData" | "eth_signTypedData_v3" | "eth_signTypedData_v4" => Some(at(0)),
+        // Solana: `pubkey` is optional in the WalletConnect Solana RPC spec.
+        m if m.starts_with("solana_") => params.get("pubkey").and_then(Value::as_str).map(Some),
+        _ => None,
+    }
+}
+
+/// Check that the account a `wc_sessionRequest` names (the `from` of
+/// `eth_sendTransaction`, the address of `personal_sign` / `eth_sign` /
+/// `eth_signTypedData*`, a Solana `pubkey`) is one of the session's approved
+/// CAIP-10 accounts on `chain_id`. Returns the WalletConnect error to answer
+/// with, or `None` when allowed.
+///
+/// Sessions whose namespaces are not recorded, or record no `accounts` list for
+/// the chain's namespace (legacy rows), are not enforced. EVM addresses compare
+/// case-insensitively (EIP-55 checksums are only a casing).
+pub fn request_account_violation(
+    namespaces_json: &str,
+    chain_id: &str,
+    method: &str,
+    params: &serde_json::Value,
+) -> Option<(i64, &'static str)> {
+    use serde_json::Value;
+    const BAD_ACCOUNT: (i64, &str) = (ERR_UNSUPPORTED_ACCOUNTS, "Unsupported accounts");
+
+    let wanted = request_account(method, params)?;
+    let parsed: Value = serde_json::from_str(namespaces_json).ok()?;
+    let namespaces = parsed.as_object().filter(|m| !m.is_empty())?;
+    let namespace = chain_id.split(':').next().unwrap_or("");
+    let lists: Vec<&Vec<Value>> = [chain_id, namespace]
+        .iter()
+        .filter_map(|k| namespaces.get(*k))
+        .filter_map(|e| e.get("accounts").and_then(Value::as_array))
+        .collect();
+    if lists.is_empty() {
+        return None;
+    }
+    let Some(wanted) = wanted.filter(|a| !a.is_empty()) else { return Some(BAD_ACCOUNT) };
+    let evm = namespace == "eip155";
+    let approved = lists.iter().flat_map(|l| l.iter()).filter_map(Value::as_str).any(|caip10| {
+        caip10
+            .strip_prefix(chain_id)
+            .and_then(|rest| rest.strip_prefix(':'))
+            .is_some_and(|addr| if evm { addr.eq_ignore_ascii_case(wanted) } else { addr == wanted })
+    });
+    if approved {
+        None
+    } else {
+        Some(BAD_ACCOUNT)
+    }
+}
+
 /// A JSON-RPC 2.0 success reply `{id, jsonrpc, result}` (Go response payload).
 pub fn build_jsonrpc_result(id: i64, result: serde_json::Value) -> serde_json::Value {
     serde_json::json!({ "id": id, "jsonrpc": "2.0", "result": result })

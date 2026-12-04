@@ -121,8 +121,10 @@ impl<T: wc::RelayTransport> WcManager<T> {
             // …and only for the chains + methods that session approved. Anything
             // else is answered here with the WalletConnect error and never
             // reaches the host.
-            wc::WcInbound::Request { id, method, chain_id, .. } => {
-                if let Some((code, msg)) = wc::request_violation(&s.namespaces, chain_id, method) {
+            wc::WcInbound::Request { id, method, chain_id, params } => {
+                let violation = wc::request_violation(&s.namespaces, chain_id, method)
+                    .or_else(|| wc::request_account_violation(&s.namespaces, chain_id, method, params));
+                if let Some((code, msg)) = violation {
                     let rpc = wc::build_jsonrpc_error(*id, code, msg);
                     let env0 = wc::seal_type0(&sym, rpc.to_string().as_bytes());
                     self.client.publish(&topic, &env0, wc::TAG_SESSION_RESPONSE, 0)?;
@@ -200,6 +202,15 @@ impl<T: wc::RelayTransport> WcManager<T> {
         let expiry = now + SESSION_TTL_SECS;
         self.client.subscribe(&session_topic)?;
 
+        // The dApp's self-described metadata (name / url / icons), shown with
+        // its later requests.
+        let peer_metadata = proposal
+            .get("proposer")
+            .and_then(|p| p.get("metadata"))
+            .filter(|m| m.is_object())
+            .map(|m| m.to_string())
+            .unwrap_or_default();
+
         // Persist the active session.
         wc_session::create_active(
             env,
@@ -209,6 +220,7 @@ impl<T: wc::RelayTransport> WcManager<T> {
             &b64url(&self_priv),
             &b64url(&self_pub),
             &b64url(&peer_pub),
+            &peer_metadata,
             &namespaces.to_string(),
             &crate::db::unix_to_rfc3339(expiry),
         )?;

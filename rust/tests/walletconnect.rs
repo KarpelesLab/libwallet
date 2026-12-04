@@ -400,3 +400,34 @@ fn request_violation_enforces_approved_namespaces() {
         assert_eq!(wc::request_violation(legacy, "eip155:56", "eth_sendTransaction"), None, "{legacy:?}");
     }
 }
+
+/// The account a request acts as must be one the session approved on that chain.
+#[test]
+fn request_account_violation_enforces_approved_accounts() {
+    use serde_json::json;
+    let ns = r#"{"eip155":{"accounts":["eip155:1:0xAbC","eip155:137:0xdef"],"methods":[],"events":[]},"solana":{"accounts":["solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp:So1Key"],"methods":[],"events":[]}}"#;
+    let bad = Some((wc::ERR_UNSUPPORTED_ACCOUNTS, "Unsupported accounts"));
+    let v = |chain: &str, method: &str, params: serde_json::Value| wc::request_account_violation(ns, chain, method, &params);
+
+    // Approved account on its chain (EVM casing ignored).
+    assert_eq!(v("eip155:1", "personal_sign", json!(["0x00", "0xabc"])), None);
+    assert_eq!(v("eip155:1", "eth_sendTransaction", json!([{ "from": "0xABC" }])), None);
+    assert_eq!(v("eip155:1", "eth_signTypedData_v4", json!(["0xabc", "{}"])), None);
+    // Another account, an account approved only on another chain, or none at all.
+    assert_eq!(v("eip155:1", "personal_sign", json!(["0x00", "0xdef"])), bad);
+    assert_eq!(v("eip155:1", "eth_sendTransaction", json!([{ "from": "0xdef" }])), bad);
+    assert_eq!(v("eip155:1", "eth_sendTransaction", json!([{ "to": "0xdef" }])), bad);
+    assert_eq!(v("eip155:1", "eth_sign", json!(["0xabcd", "0x00"])), bad);
+    assert_eq!(v("eip155:1", "eth_signTypedData", json!([])), bad);
+    // Methods that name no account are not affected.
+    assert_eq!(v("eip155:1", "wallet_switchEthereumChain", json!([{ "chainId": "0x1" }])), None);
+    // Solana: an optional pubkey, checked exactly when present.
+    let sol = "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp";
+    assert_eq!(v(sol, "solana_signMessage", json!({ "message": "x", "pubkey": "So1Key" })), None);
+    assert_eq!(v(sol, "solana_signMessage", json!({ "message": "x", "pubkey": "so1key" })), bad);
+    assert_eq!(v(sol, "solana_signTransaction", json!({ "transaction": "x" })), None);
+    // Legacy rows / entries without an accounts list are not enforced.
+    for legacy in ["", "{}", "not json", r#"{"eip155":{"methods":[]}}"#] {
+        assert_eq!(wc::request_account_violation(legacy, "eip155:1", "personal_sign", &json!(["0x", "0xdef"])), None, "{legacy:?}");
+    }
+}

@@ -118,6 +118,7 @@ pub fn create_pairing(
 
 /// Persist a new active session row (Go `ApproveProposal`'s `newSess.save`): a
 /// distinct row on the derived session topic, keyed by the session symKey.
+/// `peer_metadata_json` is the proposer's metadata object as JSON ("" if none).
 #[allow(clippy::too_many_arguments)]
 pub fn create_active(
     env: &Env,
@@ -127,6 +128,7 @@ pub fn create_active(
     self_priv_b64: &str,
     self_pub_b64: &str,
     peer_pub_b64: &str,
+    peer_metadata_json: &str,
     namespaces_json: &str,
     expiry: &str,
 ) -> Result<WcSession> {
@@ -140,7 +142,7 @@ pub fn create_active(
         self_priv: self_priv_b64.to_owned(),
         self_pub: self_pub_b64.to_owned(),
         peer_pub: peer_pub_b64.to_owned(),
-        peer_metadata: String::new(),
+        peer_metadata: peer_metadata_json.to_owned(),
         namespaces: namespaces_json.to_owned(),
         expiry: expiry.to_owned(),
         created: now.clone(),
