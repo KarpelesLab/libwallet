@@ -193,7 +193,11 @@ load (the host's event stream is the same across navigations).
 Whenever a dApp asks for something that needs a human decision
 (connect, sign, add network, etc.) libwallet puts a `PendingRequest`
 on `client.pendingRequests`. The full request payload is attached to
-the event, so you can render the prompt on first paint:
+the event, so you can render the prompt on first paint.
+An origin may have at most 3 unanswered prompts at a time; further
+requests from it fail immediately with the EIP-1193 error `-32002`
+(request already pending) and raise no `PendingRequest`.
+
 
 ```dart
 client.pendingRequests.listen((req) async {

@@ -21,6 +21,9 @@ const APPROVAL_TIMEOUT: Duration = Duration::from_secs(120);
 /// waiting for it to finish (signing + broadcast) before giving up — without
 /// declaring a timeout it can no longer vouch for.
 const PROCESSING_GRACE: Duration = Duration::from_secs(600);
+/// How many unanswered prompts one origin may have open at once; further
+/// requests get the EIP-1193 -32002 "request already pending" error.
+const MAX_PENDING_PER_ORIGIN: usize = 3;
 /// Re-check interval while waiting on a claimed request.
 const PROCESSING_POLL: Duration = Duration::from_secs(1);
 
@@ -45,6 +48,17 @@ pub fn run_approved(env: &Env, req: Request) -> Result<Request, ApiError> {
 }
 
 fn run_with_timeout(env: &Env, mut req: Request, timeout: Duration) -> Result<Request, ApiError> {
+    // A page must not bury the user under prompts: past a few unanswered
+    // ones, further requests from the same origin are refused outright.
+    if !req.host.is_empty() {
+        let pending = request::pending_ids_for_host(env, &req.host).map_err(ApiError::internal)?;
+        // Only rows still awaiting an answer in this process count: a row left
+        // `pending` by a previous run can never be answered and must not lock
+        // the origin out.
+        if pending.iter().filter(|id| env.request_pending(id)).count() >= MAX_PENDING_PER_ORIGIN {
+            return Err(ApiError::new(-32002, "Too many requests from this site are already pending. Please wait."));
+        }
+    }
     if req.id.is_empty() {
         req.id = xuid::Xuid::new("req").to_string();
     }
@@ -799,6 +813,58 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         panic!("request {id} never appeared");
+    }
+
+    /// One origin may hold at most MAX_PENDING_PER_ORIGIN open prompts; the next
+    /// is refused at once with -32002, other origins are unaffected, and a stale
+    /// `pending` row nobody waits on does not count.
+    #[test]
+    fn pending_prompts_are_capped_per_origin() {
+        let env = env();
+        let host = "https://spam.example";
+        // A leftover row from a previous run (no waiter).
+        request::save(&env, &Request { id: "req-stale".into(), kind: "test".into(), host: host.into(), status: "pending".into(), ..Default::default() }).unwrap();
+        let runners: Vec<_> = (0..MAX_PENDING_PER_ORIGIN)
+            .map(|i| {
+                let env = env.clone();
+                let id = format!("req-cap-{i}");
+                let handle = std::thread::spawn({
+                    let id = id.clone();
+                    move || run_with_timeout(&env, Request { id, kind: "test".into(), host: host.into(), ..Default::default() }, Duration::from_secs(30))
+                });
+                (id, handle)
+            })
+            .collect();
+        for (id, _) in &runners {
+            wait_for_row(&env, id);
+        }
+
+        let err = run_with_timeout(&env, Request { id: "req-cap-x".into(), kind: "test".into(), host: host.into(), ..Default::default() }, Duration::from_secs(30)).unwrap_err();
+        assert_eq!(err.code, -32002, "{}", err.message);
+        assert!(request::fetch(&env, "req-cap-x").unwrap().is_none(), "a refused request must not be stored");
+
+        // Another origin still gets its prompt.
+        let other = {
+            let env = env.clone();
+            std::thread::spawn(move || run_with_timeout(&env, Request { id: "req-other".into(), kind: "test".into(), host: "https://other.example".into(), ..Default::default() }, Duration::from_secs(30)))
+        };
+        wait_for_row(&env, "req-other");
+        reject(&env, &json!({ "Id": "req-other" })).unwrap();
+        other.join().unwrap().unwrap();
+
+        // Once one is answered, the origin may ask again.
+        let (first, handle) = runners.into_iter().next().unwrap();
+        reject(&env, &json!({ "Id": first })).unwrap();
+        handle.join().unwrap().unwrap();
+        let again = {
+            let env = env.clone();
+            std::thread::spawn(move || run_with_timeout(&env, Request { id: "req-cap-y".into(), kind: "test".into(), host: host.into(), ..Default::default() }, Duration::from_secs(30)))
+        };
+        wait_for_row(&env, "req-cap-y");
+        for id in ["req-cap-1", "req-cap-2", "req-cap-y"] {
+            reject(&env, &json!({ "Id": id })).unwrap();
+        }
+        again.join().unwrap().unwrap();
     }
 
     /// An unanswered request times out, and cannot be approved afterwards.

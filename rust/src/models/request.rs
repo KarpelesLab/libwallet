@@ -55,6 +55,15 @@ pub fn list(env: &Env) -> Result<Vec<Request>> {
     Ok(rows.iter().map(|r| row_to_request(r)).collect())
 }
 
+/// Ids of the `pending` requests raised for `host`.
+pub fn pending_ids_for_host(env: &Env, host: &str) -> Result<Vec<String>> {
+    let rows = env.query(
+        r#"SELECT "Id" FROM "Request" WHERE "Host" = ?1 AND "Status" = 'pending'"#,
+        vec![SqlValue::Text(host.to_owned())],
+    )?;
+    Ok(rows.iter().filter_map(|r| r.first().and_then(|v| v.as_text()).map(str::to_owned)).collect())
+}
+
 /// How long a finished (accepted / rejected / timed-out) request is kept.
 pub const FINISHED_RETENTION_SECS: i64 = 7 * 24 * 60 * 60;
 
