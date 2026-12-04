@@ -1529,6 +1529,41 @@ fn keys_are_read_by_their_path_and_may_sign() {
     assert!(q(json!({ "Paths": [] })).unwrap().paths.is_empty());
 }
 
+#[test]
+fn a_shared_account_does_not_vouch_for_its_other_keys() {
+    let env = env();
+    let device = FakeCatCard::new(MNEMONIC);
+    let query = KeyQuery::from_params(&json!({ "Paths": ["m/44'/60'/0'/0/1"] })).unwrap();
+    let imported = import(&env, &run(keys(&env, &device, &query)).unwrap(), &ImportOptions { protocol: Some("catcard".into()), ..Default::default() }).unwrap();
+    let (eth, eth_info) = account_of(&env, &imported, "ethereum", "");
+    assert_eq!(eth_info.path, "m/44'/60'/0'/0/1");
+
+    // A device with other keys shares account 0 of Ethereum, whose address
+    // is …/0/0: that says nothing of the key at …/0/1, which is read by its
+    // path and found not to be the account's before anything is signed.
+    let other = FakeCatCard::new(OTHER);
+    run(keys(&env, &other, &all_scripts())).unwrap();
+    assert_eq!(other.count(&other.sealed_ops, op::HOST_ADDRESSES), 1);
+    let err = run(sign_message(&env, &other, &eth, &eth_info, SIGN_IN, None)).unwrap_err();
+    assert_eq!(err.code, 409, "{}", err.message);
+    let err = run(sign_transaction(&env, &other, &eth, &eth_info, &json!({ "Transaction": evm_tx(), "Offline": true }))).unwrap_err();
+    assert_eq!(err.code, 409, "{}", err.message);
+    assert_eq!(other.count(&other.sealed_ops, op::HOST_SIGN_MESSAGE) + other.count(&other.sealed_ops, op::HOST_SIGN_BEGIN), 0);
+
+    // The right device, in the same situation, signs.
+    device.replug();
+    run(keys(&env, &device, &all_scripts())).unwrap();
+    run(sign_message(&env, &device, &eth, &eth_info, SIGN_IN, None)).unwrap();
+
+    // A firmware that cannot be asked for one key still signs, and what it
+    // signs is checked afterwards.
+    let old = old_firmware(OTHER);
+    run(keys(&env, &old, &all_scripts())).unwrap();
+    let err = run(sign_transaction(&env, &old, &eth, &eth_info, &json!({ "Transaction": evm_tx(), "Offline": true }))).unwrap_err();
+    assert_eq!(err.code, 409, "{}", err.message);
+    assert_eq!(old.count(&old.sealed_ops, op::HOST_SIGN_BEGIN), 1);
+}
+
 // ── Signing ──────────────────────────────────────────────────────────────────
 
 fn evm_tx() -> Value {

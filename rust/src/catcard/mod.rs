@@ -690,12 +690,20 @@ async fn require_key<T: Transport>(env: &Env, link: &T, s: &mut Session, account
     if let Some(k) = s.by_path.iter().find(|k| k.chain == key.chain && k.path == key.path) {
         return check(&k.pubkey);
     }
-    if let Some(known) = covered(env, s, key)? {
-        return known.map_or(Ok(()), |pubkey| check(&pubkey));
+    let known = covered(env, s, key)?;
+    if let Some(Some(pubkey)) = &known {
+        return check(pubkey);
     }
+    // Not shared, or shared as part of an account whose reported address is
+    // another key: the key itself is read by its path, when the firmware can.
     if host_info(link, s, false).await?.is_some_and(|i| i.features & feature::ADDRESS_AT != 0 && i.can(key.chain) & can::ADDRESSES != 0) {
         let a = address_at(env, link, s, key.chain, key.format, &key.path, false).await?;
         return check(&a.pubkey);
+    }
+    if known.is_some() {
+        // The device will sign with it, and nothing says which key it holds
+        // there: what it signs is checked against the account afterwards.
+        return Ok(());
     }
     let Some(root) = account_root(&key.path) else {
         return Err(bad(format!("{} is not below a standard account path (m/purpose'/coin'/account'), and this device's firmware is too old to share a key by its path", proto::path_text(&key.path))));
