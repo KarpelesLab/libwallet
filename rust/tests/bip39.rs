@@ -33,6 +33,16 @@ fn trezor_vector_entropy_and_seed() {
     assert!(mnemonic_to_entropy("zzzz abandon about").is_err());
 }
 
+#[test]
+fn an_unknown_word_is_reported_by_position_only() {
+    // The error must not echo the word: it is part of a secret (often a typo
+    // of the real word) and errors reach logs and UI.
+    let m = "abandon abandon abandon abandon abandon abandon abandon abandon abandon secretish abandon about";
+    let e = mnemonic_to_entropy(m).unwrap_err().to_string();
+    assert!(e.contains("word #10"), "{e}");
+    assert!(!e.contains("secretish"), "{e}");
+}
+
 // BIP-39 mandates NFKD for the mnemonic and the passphrase. ASCII is
 // unaffected; everything else converges only if we normalize.
 #[test]
