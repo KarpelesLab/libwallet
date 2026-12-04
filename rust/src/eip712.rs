@@ -5,7 +5,7 @@
 use std::collections::{BTreeSet, HashMap};
 
 use num_bigint::{BigInt, Sign};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use purecrypto::hash::keccak256;
@@ -22,7 +22,7 @@ pub struct TypedData {
     pub message: Map<String, Value>,
 }
 
-#[derive(Deserialize, Debug, Clone)]
+#[derive(Deserialize, Serialize, Debug, Clone)]
 pub struct Field {
     pub name: String,
     #[serde(rename = "type")]
@@ -76,6 +76,42 @@ impl TypedData {
         raw.extend_from_slice(&domain_sep);
         raw.extend_from_slice(&msg_hash);
         Ok(keccak256(&raw))
+    }
+
+    /// The document reduced to what is signed: `domain` and `message` keep only
+    /// the fields their types declare (recursively), so a prompt rendered from
+    /// it cannot show values the signature does not cover. Hashes the same as
+    /// the original. Undeclared keys are dropped rather than refused, as other
+    /// wallets (eth-sig-util) ignore them and some dApp libraries send them.
+    pub fn declared_only(&self) -> Value {
+        serde_json::json!({
+            "types": self.types,
+            "primaryType": self.primary_type,
+            "domain": self.prune("EIP712Domain", &Value::Object(self.domain.clone()), 0),
+            "message": self.prune(&self.primary_type, &Value::Object(self.message.clone()), 0),
+        })
+    }
+
+    /// `val` (of type `typ`) with undeclared struct fields removed, at any depth
+    /// up to [`MAX_DEPTH`] (deeper values fail to hash anyway).
+    fn prune(&self, typ: &str, val: &Value, depth: usize) -> Value {
+        if depth > MAX_DEPTH {
+            return val.clone();
+        }
+        if let Some((elem, _)) = array_elem_type(typ) {
+            if let Some(arr) = val.as_array() {
+                return Value::Array(arr.iter().map(|v| self.prune(&elem, v, depth + 1)).collect());
+            }
+        } else if let (Some(fields), Some(obj)) = (self.types.get(typ), val.as_object()) {
+            let mut out = Map::new();
+            for f in fields {
+                if let Some(v) = obj.get(&f.name) {
+                    out.insert(f.name.clone(), self.prune(&f.typ, v, depth + 1));
+                }
+            }
+            return Value::Object(out);
+        }
+        val.clone()
     }
 
     /// `keccak256(typeHash || encodeData(value))`.
@@ -174,12 +210,21 @@ impl TypedData {
         }
         // Atomic types.
         match typ {
-            "string" => Ok(keccak256(val.as_str().unwrap_or("").as_bytes()).to_vec()),
+            // An absent field encodes as the empty string / false (compat); a
+            // value of the wrong JSON type is refused, never coerced.
+            "string" => match val {
+                Value::Null => Ok(keccak256(b"").to_vec()),
+                Value::String(s) => Ok(keccak256(s.as_bytes()).to_vec()),
+                _ => Err("string value must be a JSON string".into()),
+            },
             "bytes" => {
                 let s = val.as_str().ok_or("bytes value must be hex string")?;
                 Ok(keccak256(&hex_decode(s)?).to_vec())
             }
-            "bool" => Ok(pad_left32(&[bool_to_byte(val)])),
+            "bool" => match val {
+                Value::Null | Value::Bool(_) => Ok(pad_left32(&[bool_to_byte(val)])),
+                _ => Err("bool value must be true or false".into()),
+            },
             // An absent field keeps encoding as the zero address; a value that
             // is there must be exactly 20 bytes — never truncated to fit.
             "address" => match val {
@@ -557,6 +602,49 @@ mod tests {
         }
         let td = parse(MAIL).unwrap();
         assert!(td.encode_value("bytes", &Value::String("0x\u{e9}\u{e9}".into()), 0).is_err());
+    }
+
+    /// A `string` / `bool` field holding another JSON type is refused instead of
+    /// hashing as "" / false; absent ones keep their old encoding.
+    #[test]
+    fn string_and_bool_fields_must_have_their_json_type() {
+        let td = parse(MAIL).unwrap();
+        let enc = |typ: &str, val: Value| td.encode_value(typ, &val, 0).map(|b| hex(&b));
+        assert_eq!(enc("string", serde_json::json!("Hello")).unwrap(), hex(&keccak256(b"Hello")));
+        assert_eq!(enc("string", Value::Null).unwrap(), hex(&keccak256(b"")));
+        for bad in [serde_json::json!(1), serde_json::json!(true), serde_json::json!(["a"]), serde_json::json!({ "a": 1 })] {
+            assert!(enc("string", bad.clone()).is_err(), "string {bad}");
+        }
+        assert_eq!(enc("bool", serde_json::json!(true)).unwrap(), format!("{:0>64}", "1"));
+        assert_eq!(enc("bool", serde_json::json!(false)).unwrap(), "0".repeat(64));
+        assert_eq!(enc("bool", Value::Null).unwrap(), "0".repeat(64));
+        for bad in [serde_json::json!(1), serde_json::json!("true"), serde_json::json!("false"), serde_json::json!([])] {
+            assert!(enc("bool", bad.clone()).is_err(), "bool {bad}");
+        }
+        // A whole document: a struct's string field given a number fails to hash.
+        let mut doc: Value = serde_json::from_str(MAIL).unwrap();
+        doc["message"]["contents"] = serde_json::json!(42);
+        assert!(parse(&doc.to_string()).unwrap().hash().unwrap_err().contains("Mail.contents"));
+    }
+
+    /// `declared_only` drops keys the types do not declare (at any depth), and
+    /// hashes exactly like the original.
+    #[test]
+    fn declared_only_shows_just_what_is_signed() {
+        let mut doc: Value = serde_json::from_str(MAIL).unwrap();
+        doc["domain"]["salt"] = serde_json::json!("0x01"); // not in EIP712Domain
+        doc["message"]["amount"] = serde_json::json!("1000000"); // not in Mail
+        doc["message"]["from"]["note"] = serde_json::json!("hidden"); // not in Person
+        let td = parse(&doc.to_string()).unwrap();
+        let clean = td.declared_only();
+        assert!(clean["domain"].get("salt").is_none());
+        assert!(clean["message"].get("amount").is_none());
+        assert!(clean["message"]["from"].get("note").is_none());
+        assert_eq!(clean["message"]["from"]["name"], "Cow");
+        assert_eq!(clean["domain"]["chainId"], 1);
+        let reparsed = parse(&clean.to_string()).unwrap();
+        assert_eq!(reparsed.hash().unwrap(), td.hash().unwrap());
+        assert_eq!(hex(&reparsed.hash().unwrap()), "be609aee343fb3c4b28e1df9e632fca64fcfaede20f02e86244efddf30957bd2");
     }
 
     #[test]

@@ -681,6 +681,11 @@ fn sign_typed_data(env: &Env, host: &str, method: &str, q_params: &[Value]) -> A
             ));
         }
     }
+    // It must hash (every value of its declared type), and the prompt gets the
+    // document reduced to its declared fields: keys the types do not declare
+    // are not signed, so they are not shown either.
+    typed.hash().map_err(|e| ApiError::new(400, e))?;
+    let typed_data_str = typed.declared_only().to_string();
 
     let conn = crate::models::connected_site::for_host(env, host).map_err(ApiError::internal)?;
     if conn.is_empty() {
@@ -1266,6 +1271,26 @@ mod tests {
                 assert_eq!(r.kind, "message_sign", "chainId {chain:?}");
             });
         }
+    }
+
+    /// The prompt shows only what is signed (undeclared keys dropped), and a
+    /// value of the wrong JSON type is refused before any prompt.
+    #[test]
+    fn sign_typed_data_prompts_with_declared_fields_only() {
+        let (env, host, addr) = connected_env();
+        let mut bad = typed_data(None);
+        bad["message"]["contents"] = json!(7);
+        let err = request(&env, &json!({ "origin": host, "query": { "method": "eth_signTypedData_v4", "params": [addr, bad] } })).unwrap_err();
+        assert_eq!(err.code, 400, "{}", err.message);
+        assert!(crate::models::request::list(&env).unwrap().is_empty(), "no approval may be raised");
+
+        let mut extra = typed_data(None);
+        extra["message"]["amount"] = json!("1000000");
+        let body = json!({ "origin": host, "query": { "method": "eth_signTypedData_v4", "params": [addr, extra] } });
+        with_pending_request(env, body, |r| {
+            let shown: Value = serde_json::from_str(r.value.as_ref().unwrap()["typedData"].as_str().unwrap()).unwrap();
+            assert_eq!(shown["message"], json!({ "contents": "hi" }), "{shown}");
+        });
     }
 
     fn add_chain(env: &Env, host: &str, param: Value) -> ApiResult {
