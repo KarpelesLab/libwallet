@@ -417,7 +417,9 @@ fn sign_tx_bitcoin(env: &Env, account: &crate::models::account::Account, params:
     if is_planned_bitcoin(tx) {
         let bad = |e: crate::Error| ApiError::new(400, e.to_string());
         let (chain_id, inputs, outputs, memo) = crate::bitcoin::parse_planned(account, tx, None).map_err(bad)?;
-        let raw = crate::bitcoin::sign_planned(env, &account.id, &unlock, &chain_id, &inputs, &outputs, memo.as_deref()).map_err(bad)?;
+        // Legacy inputs' amounts are checked against `PrevTxs`.
+        let prev = crate::bitcoin::prev_txs_from_json(tx.get("PrevTxs")).map_err(bad)?;
+        let raw = crate::bitcoin::sign_planned_with(env, &account.id, &unlock, &chain_id, &inputs, &outputs, memo.as_deref(), &prev).map_err(bad)?;
         let hex: String = raw.iter().map(|b| format!("{b:02x}")).collect();
         return Ok(serde_json::json!({ "raw": format!("0x{hex}") }));
     }
@@ -454,10 +456,12 @@ fn sign_tx_bitcoin(env: &Env, account: &crate::models::account::Account, params:
     // With `Transaction.ChainId` the outputs must be addresses of that chain (an
     // `ltc1q…` address on a BTC spend is refused). Without it the offline path
     // has no chain context and the address network is auto-detected, as before.
+    // An input with a `script` (legacy) is checked against `PrevTxs`.
+    let prev = crate::bitcoin::prev_txs_from_json(tx.get("PrevTxs")).map_err(|e| ApiError::new(400, e.to_string()))?;
     let raw = match tx.get("ChainId").and_then(Value::as_str).filter(|s| !s.is_empty()) {
-        Some(chain_id) => crate::bitcoin::sign_transfer_on_chain(env, &account.id, &unlock, chain_id, &utxos, &outputs)
+        Some(chain_id) => crate::bitcoin::sign_transfer_with_prev(env, &account.id, &unlock, Some(chain_id), &utxos, &outputs, &prev)
             .map_err(|e| ApiError::new(400, e.to_string()))?,
-        None => crate::bitcoin::sign_transfer(env, &account.id, &unlock, &utxos, &outputs).map_err(ApiError::internal)?,
+        None => crate::bitcoin::sign_transfer_with_prev(env, &account.id, &unlock, None, &utxos, &outputs, &prev).map_err(ApiError::internal)?,
     };
     let hex: String = raw.iter().map(|b| format!("{b:02x}")).collect();
     Ok(serde_json::json!({ "raw": format!("0x{hex}") }))
@@ -593,6 +597,7 @@ pub async fn prepare_transaction_impl(env: &Env, params: &Value) -> ApiResult {
     let control = coin_control(tx)?;
 
     // The account's coins: supplied, or asked of the node.
+    let mut node = None;
     let all: Vec<crate::bitcoin::DiscoveredUtxo> = match tx.get("UTXOs").and_then(Value::as_array).filter(|a| !a.is_empty()) {
         Some(list) => list.iter().map(|u| crate::bitcoin::utxo_from_json(u, script_kind)).collect::<Result<_, _>>().map_err(bad)?,
         None => {
@@ -601,6 +606,7 @@ pub async fn prepare_transaction_impl(env: &Env, params: &Value) -> ApiResult {
             let assets = crate::rpc::call_async(&url, "modchain_assets", serde_json::json!([xpub]))
                 .await
                 .map_err(ApiError::internal)?;
+            node = Some(url);
             crate::bitcoin::parse_native_utxos(&assets).map_err(ApiError::internal)?
         }
     };
@@ -627,8 +633,22 @@ pub async fn prepare_transaction_impl(env: &Env, params: &Value) -> ApiResult {
     };
     let plan = crate::bitcoin::plan_transfer_with(&account, &chain_id, script.as_deref(), &spend, fee_rate, &all, &control, &options).map_err(bad)?;
     let available = all.iter().fold(0u64, |sum, u| sum.saturating_add(u.amount_sats));
+    // A legacy input's amount is signed only against its previous transaction:
+    // carry the host's `PrevTxs`, the rest asked of the node the coins came from.
+    let mut transaction = plan.to_json();
+    let inputs: Vec<crate::bitcoin::DiscoveredUtxo> = plan.inputs.iter().map(|i| i.utxo.clone()).collect();
+    let legacy = crate::bitcoin::legacy_txids(&chain_id, &inputs);
+    if !legacy.is_empty() {
+        let mut prev = crate::bitcoin::prev_txs_from_json(tx.get("PrevTxs")).map_err(bad)?;
+        prev.retain(|txid, _| legacy.contains(txid));
+        let missing: Vec<String> = legacy.iter().filter(|t| !prev.contains_key(*t)).cloned().collect();
+        if let (Some(url), false) = (&node, missing.is_empty()) {
+            prev.extend(crate::bitcoin::fetch_prev_txs_async(url, &missing).await.map_err(ApiError::internal)?);
+        }
+        transaction["PrevTxs"] = crate::bitcoin::prev_txs_to_json(&prev);
+    }
     Ok(serde_json::json!({
-        "Transaction": plan.to_json(),
+        "Transaction": transaction,
         "Chain": chain_id,
         "Amount": plan.amount(),
         "Fee": plan.fee,
@@ -983,9 +1003,10 @@ async fn bitcoin_send_async(env: &Env, account: &crate::models::account::Account
                 .map_err(ApiError::internal)?;
             let all = crate::bitcoin::parse_native_utxos(&assets).map_err(ApiError::internal)?;
             let control = coin_control(tx)?;
-            let raw = crate::bitcoin::build_and_sign_controlled(
-                env, &account.id, &unlock, &chain_id, to, amount, fee_rate, &all, &control,
+            let raw = crate::bitcoin::build_and_sign_controlled_async(
+                env, &account.id, &unlock, &chain_id, to, amount, fee_rate, url, &all, &control,
             )
+            .await
             .map_err(ApiError::internal)?;
             let hex: String = raw.iter().map(|b| format!("{b:02x}")).collect();
             let txid = crate::rpc::call_async(url, "sendrawtransaction", serde_json::json!([hex]))

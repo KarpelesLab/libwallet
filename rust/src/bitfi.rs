@@ -305,23 +305,52 @@ pub fn spend_bitcoin(
     to: &str,
     amount: Amount,
     fee_rate: u64,
+    prev_txs: &crate::bitcoin::PrevTxs,
 ) -> Result<Spend, String> {
-    let Family::Bitcoin { network, segwit, .. } = coin.family else {
+    let Family::Bitcoin { network, .. } = coin.family else {
         return Err(format!("{} is not a Bitcoin-family coin", coin.symbol));
     };
-    let scheme = match kind {
-        "legacy" => "p2pukh",
-        "segwit" if segwit => "p2wpkh",
-        _ => return Err(format!("{} has no {kind} address", coin.symbol)),
+    let scheme = scheme_of(coin, kind)?;
+    spend_utxos(coin.chain, network, &coin.symbol.to_uppercase(), key, scheme, utxos, to, amount, fee_rate, prev_txs)
+}
+
+/// The script type of a Bitcoin-family coin's `kind` (`legacy`, `segwit`)
+/// address.
+pub fn scheme_of(coin: &Coin, kind: &str) -> Result<&'static str, String> {
+    let Family::Bitcoin { segwit, .. } = coin.family else {
+        return Err(format!("{} is not a Bitcoin-family coin", coin.symbol));
     };
-    spend_utxos(coin.chain, network, &coin.symbol.to_uppercase(), key, scheme, utxos, to, amount, fee_rate)
+    match kind {
+        "legacy" => Ok("p2pukh"),
+        "segwit" if segwit => Ok("p2wpkh"),
+        _ => Err(format!("{} has no {kind} address", coin.symbol)),
+    }
+}
+
+/// The txids whose previous transaction [`spend_utxos`] needs to spend `utxos`
+/// of `scheme` on `chain`: all of them for a legacy address (its signatures
+/// don't commit to the amounts), none otherwise.
+pub fn prev_txids(chain: &str, scheme: &str, utxos: &[crate::bitcoin::DiscoveredUtxo]) -> Vec<String> {
+    if !crate::bitcoin::amount_unsigned(chain, scheme) {
+        return Vec::new();
+    }
+    let mut out: Vec<String> = Vec::new();
+    for u in utxos {
+        let txid = u.txo.split_once(':').map_or(u.txo.as_str(), |(t, _)| t).to_ascii_lowercase();
+        if !out.contains(&txid) {
+            out.push(txid);
+        }
+    }
+    out
 }
 
 /// Build and sign, without broadcasting, a transaction on Bitcoin-family
 /// `chain` (outscript network tag `network`) sending the given outputs of
 /// `key`'s `scheme` address (`p2pkh`, `p2pukh`, `p2wpkh`, `p2sh:p2wpkh`) to
 /// `to`. Any change goes back to that same address. `to` must be an address on
-/// `chain` itself. `symbol` only labels error messages.
+/// `chain` itself. `symbol` only labels error messages. A legacy input's
+/// amount is checked against its previous transaction in `prev_txs` (see
+/// [`prev_txids`]), and the spend refused when it can't be.
 #[allow(clippy::too_many_arguments)]
 pub fn spend_utxos(
     chain: &str,
@@ -333,6 +362,7 @@ pub fn spend_utxos(
     to: &str,
     amount: Amount,
     fee_rate: u64,
+    prev_txs: &crate::bitcoin::PrevTxs,
 ) -> Result<Spend, String> {
     if !matches!(scheme, "p2pkh" | "p2pukh" | "p2wpkh" | "p2sh:p2wpkh") {
         return Err(format!("unsupported script type {scheme}"));
@@ -379,6 +409,13 @@ pub fn spend_utxos(
         tx.add_net_output(chain, &back, change).map_err(|e| e.to_string())?;
     }
     let previous = outscript::script::Script::new(signer.public_key()).out(scheme).map_err(|e| e.to_string())?.bytes().to_vec();
+    // A legacy signature doesn't commit to the amount spent: take it from the
+    // previous transaction, not from the node's word.
+    if crate::bitcoin::amount_unsigned(chain, scheme) {
+        for (u, i) in utxos.iter().zip(&tx.inputs) {
+            crate::bitcoin::check_prev_output(prev_txs, &i.txid, i.vout, u.amount_sats, &previous).map_err(|e| e.to_string())?;
+        }
+    }
     let signs: Vec<BtcTxSign> = utxos
         .iter()
         .map(|u| BtcTxSign::new(&signer, scheme).amount(u.amount_sats).sighash(sighash).prev_script(previous.clone()))

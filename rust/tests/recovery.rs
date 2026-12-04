@@ -372,6 +372,31 @@ fn utxos(sats: f64) -> Value {
     ]}]})
 }
 
+/// [`utxos`] for `address`, the outputs real: their transactions (each paying
+/// `sats + hidden`, though the reply says `sats`) are put in `txs` by txid, for
+/// `getrawtransaction`.
+fn real_utxos(address: &str, sats: u64, hidden: u64, txs: &Mutex<std::collections::HashMap<String, String>>) -> Option<Value> {
+    use outscript::btctx::{BtcTx, BtcTxInput, BtcTxOutput};
+    let mut probe = BtcTx::default();
+    probe.add_output(address, 1000).ok()?;
+    let script = probe.outputs[0].script.clone();
+    let mut list = Vec::new();
+    for (n, vout) in [(1u8, 0usize), (2, 1)] {
+        let mut tx = BtcTx { version: 1, ..BtcTx::default() };
+        tx.inputs.push(BtcTxInput { txid: [n; 32], vout: 0, script: vec![0x51], sequence: 0xffff_ffff, witnesses: Vec::new() });
+        for i in 0..=vout {
+            let script = if i == vout { script.clone() } else { vec![0x51] };
+            tx.outputs.push(BtcTxOutput { amount: outscript::BtcAmount(sats + hidden), n: i, script });
+        }
+        let txid: String = tx.hash().iter().map(|b| format!("{b:02x}")).collect();
+        let raw: String = tx.to_bytes().iter().map(|b| format!("{b:02x}")).collect();
+        txs.lock().unwrap().insert(txid.clone(), raw);
+        list.push(json!({ "txo": format!("{txid}:{vout}"), "amt": sats as f64 / 1e8, "height": 100 + n as u64 }));
+    }
+    list.push(json!({ "txo": format!("{}:0", "ef".repeat(32)), "amt": 1.0, "height": 102, "spent": { "tx": "x" } }));
+    Some(json!({ "assets": [{ "asset": "NATIVE", "balance": sats as f64 * 2.0 / 1e8, "decimals": 8, "type": "spendable_outputs", "txo": list }]}))
+}
+
 #[test]
 fn scan_reports_failures_rather_than_empty() {
     let h = new_env();
@@ -430,8 +455,10 @@ fn verify_bitcoin(raw: &str, key: &str, scheme: &str, amount: u64) {
 fn bitcoin_sweeps_sign_every_script_type() {
     let h = new_env();
     let s = open(h, json!({ "Type": "mnemonic", "Mnemonic": MNEMONIC }));
-    let (url, log) = mock_node(|method, _| match method {
-        "modchain_assets" => Some(utxos(100_000_000.0)),
+    let txs: Arc<Mutex<std::collections::HashMap<String, String>>> = Arc::default();
+    let (url, log) = mock_node(move |method, params| match method {
+        "modchain_assets" => real_utxos(params[0].as_str()?, 100_000_000, 0, &txs),
+        "getrawtransaction" => txs.lock().unwrap().get(params[0].as_str()?).cloned().map(Value::String),
         "estimatesmartfee" => Some(json!({ "feerate": 0.00010000, "blocks": 6 })),
         "sendrawtransaction" => Some(json!("feedfacefeedface")),
         _ => None,
@@ -474,6 +501,24 @@ fn bitcoin_sweeps_sign_every_script_type() {
 
     let sent = ok(h, "Recovery:broadcast", json!({ "Chain": "bitcoin", "Raw": p["Raw"], "RPC": url }));
     assert_eq!(sent["Txid"], "feedfacefeedface");
+
+    // A node under-stating a legacy address's outputs (the difference would go
+    // to the miners) is caught by their previous transactions; one that can't
+    // produce them isn't taken at its word. SegWit signatures cover the amount.
+    let txs: Arc<Mutex<std::collections::HashMap<String, String>>> = Arc::default();
+    let (liar, _) = mock_node(move |method, params| match method {
+        "modchain_assets" => real_utxos(params[0].as_str()?, 100_000_000, 50_000_000, &txs),
+        "getrawtransaction" => txs.lock().unwrap().get(params[0].as_str()?).cloned().map(Value::String),
+        _ => None,
+    });
+    let e = err(h, "Recovery:prepareSweep", json!({ "Session": s, "Address": "bitcoin:p2pkh:m/44'/0'/0'/0/0", "To": to, "RPC": liar, "FeeRate": 2 }));
+    assert!(e.contains("refusing to sign"), "{e}");
+    ok(h, "Recovery:prepareSweep", json!({ "Session": s, "Address": "bitcoin:p2wpkh:m/84'/0'/0'/0/0", "To": to, "RPC": liar, "FeeRate": 2 }));
+    let (mute, _) = mock_node(|method, _| match method {
+        "modchain_assets" => Some(utxos(100_000_000.0)),
+        _ => None,
+    });
+    err(h, "Recovery:prepareSweep", json!({ "Session": s, "Address": "bitcoin:p2pkh:m/44'/0'/0'/0/0", "To": to, "RPC": mute, "FeeRate": 2 }));
     LibwalletDestroy(h);
 }
 

@@ -1173,7 +1173,8 @@ fn sign_failed(signers: &[TssSigner], e: outscript::Error) -> Error {
 /// shares. Returns the raw signed transaction bytes.
 ///
 /// Each UTXO's spend flavor follows its `script_pubkey`: a supplied script is
-/// spent as legacy P2PKH (the caller vouches for the prevout); an EMPTY script
+/// spent as legacy P2PKH, which needs its previous transaction to check the
+/// amount (see [`sign_transfer_with_prev`]; refused here); an EMPTY script
 /// means "a self-spend of the account's own coins", so we derive the account's
 /// native-SegWit (P2WPKH) scriptPubKey from its key — this is the offline path
 /// the browser drives with only `{txid, vout, amount}` (no RPC, no script
@@ -1190,7 +1191,7 @@ pub fn sign_transfer(
     utxos: &[Utxo],
     outputs: &[(String, u64)],
 ) -> Result<Vec<u8>> {
-    sign_transfer_inner(env, account_id, unlock, None, utxos, outputs)
+    sign_transfer_inner(env, account_id, unlock, None, utxos, outputs, &PrevTxs::new())
 }
 
 /// [`sign_transfer`] for a known chain: every output address must be an address
@@ -1204,7 +1205,24 @@ pub fn sign_transfer_on_chain(
     utxos: &[Utxo],
     outputs: &[(String, u64)],
 ) -> Result<Vec<u8>> {
-    sign_transfer_inner(env, account_id, unlock, Some(chain_id), utxos, outputs)
+    sign_transfer_inner(env, account_id, unlock, Some(chain_id), utxos, outputs, &PrevTxs::new())
+}
+
+/// [`sign_transfer`] (or, with a `chain_id`, [`sign_transfer_on_chain`]) with
+/// the previous transactions of its legacy inputs: an input with a supplied
+/// `script_pubkey` is signed only once `prev_txs` shows that output holding
+/// exactly `amount` under that script (a legacy signature does not commit to
+/// the amount, so a wrong one would silently become fee).
+pub fn sign_transfer_with_prev(
+    env: &Env,
+    account_id: &str,
+    unlock: &[(String, String)],
+    chain_id: Option<&str>,
+    utxos: &[Utxo],
+    outputs: &[(String, u64)],
+    prev_txs: &PrevTxs,
+) -> Result<Vec<u8>> {
+    sign_transfer_inner(env, account_id, unlock, chain_id, utxos, outputs, prev_txs)
 }
 
 fn sign_transfer_inner(
@@ -1214,7 +1232,13 @@ fn sign_transfer_inner(
     chain_id: Option<&str>,
     utxos: &[Utxo],
     outputs: &[(String, u64)],
+    prev_txs: &PrevTxs,
 ) -> Result<Vec<u8>> {
+    // A legacy input's amount is not covered by its signature: take it only
+    // from its (txid-checked) previous transaction.
+    for u in utxos.iter().filter(|u| !u.script_pubkey.is_empty()) {
+        check_prev_output(prev_txs, &u.txid, u.vout, u.amount, &u.script_pubkey)?;
+    }
     let acct = crate::models::account::fetch(env, account_id)?
         .ok_or_else(|| Error::Env("account not found".into()))?;
     let pub_bytes = {
@@ -1292,6 +1316,136 @@ pub(crate) fn parse_txo_ref(ref_: &str) -> Result<([u8; 32], u32)> {
     Ok((txid, vout))
 }
 
+/// Raw previous transactions, by txid (lowercase display hex) — what a legacy
+/// input's amount is checked against. As JSON, `Transaction.PrevTxs`
+/// (`{txid: raw hex}`).
+pub type PrevTxs = std::collections::HashMap<String, Vec<u8>>;
+
+/// Whether an input of `scheme` on `chain_id` is signed without its signature
+/// committing to the amount it spends: a legacy (non-witness) input, unless
+/// Bitcoin Cash's SIGHASH_FORKID covers the amount. Such an input's amount
+/// must come from its previous transaction, not from what a node (or host)
+/// claims: an under-stated amount would silently go to the miners as fee.
+pub fn amount_unsigned(chain_id: &str, scheme: &str) -> bool {
+    !matches!(scheme, "p2wpkh" | "p2sh:p2wpkh" | "p2sh-p2wpkh" | "p2tr") && chain_id != "bitcoin-cash"
+}
+
+/// The txids (display hex) whose previous transaction must be known to sign
+/// `inputs` on `chain_id`: those of inputs [`amount_unsigned`] (an input
+/// without a script kind being the chain's own kind), each listed once.
+pub fn legacy_txids(chain_id: &str, inputs: &[DiscoveredUtxo]) -> Vec<String> {
+    let default_script = hd_address_kind(chain_id).map(|(s, _)| s).unwrap_or("p2pkh");
+    let mut out: Vec<String> = Vec::new();
+    for u in inputs {
+        let scheme = if u.script.is_empty() { default_script } else { u.script.as_str() };
+        if !amount_unsigned(chain_id, scheme) {
+            continue;
+        }
+        let txid = u.txo.split_once(':').map_or(u.txo.as_str(), |(t, _)| t).to_ascii_lowercase();
+        if !out.contains(&txid) {
+            out.push(txid);
+        }
+    }
+    out
+}
+
+fn txid_hex(txid: &[u8; 32]) -> String {
+    txid.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn unhex(s: &str) -> Option<Vec<u8>> {
+    let s = s.trim().trim_start_matches("0x");
+    if s.len() % 2 != 0 {
+        return None;
+    }
+    (0..s.len()).step_by(2).map(|i| u8::from_str_radix(s.get(i..i + 2)?, 16).ok()).collect()
+}
+
+/// Read `Transaction.PrevTxs` (`{txid: raw hex}`); absent is empty. Nothing is
+/// trusted here: [`prev_output`] checks each against its txid when it is used.
+pub fn prev_txs_from_json(v: Option<&serde_json::Value>) -> Result<PrevTxs> {
+    let mut out = PrevTxs::new();
+    match v {
+        None | Some(serde_json::Value::Null) => {}
+        Some(serde_json::Value::Object(m)) => {
+            for (txid, raw) in m {
+                let raw = raw.as_str().and_then(unhex).ok_or_else(|| Error::Env(format!("PrevTxs.{txid}: raw transaction hex expected")))?;
+                out.insert(txid.to_ascii_lowercase(), raw);
+            }
+        }
+        Some(_) => return Err(Error::Env("Transaction.PrevTxs must be an object {txid: raw hex}".into())),
+    }
+    Ok(out)
+}
+
+/// `prev` as `Transaction.PrevTxs` JSON.
+pub fn prev_txs_to_json(prev: &PrevTxs) -> serde_json::Value {
+    let hex = |b: &[u8]| b.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    serde_json::Value::Object(prev.iter().map(|(k, v)| (k.clone(), serde_json::Value::String(hex(v)))).collect())
+}
+
+/// The output `vout` of transaction `txid` (display order) as `(amount,
+/// scriptPubKey)`, read from `prev` — and only once the transaction found
+/// there hashes to `txid`, so nothing in it can be made up.
+pub fn prev_output(prev: &PrevTxs, txid: &[u8; 32], vout: u32) -> Result<(u64, Vec<u8>)> {
+    let id = txid_hex(txid);
+    let raw = prev
+        .get(&id)
+        .ok_or_else(|| Error::Env(format!("input {id}:{vout} is a legacy input: its previous transaction is needed to check its amount")))?;
+    let tx = BtcTx::from_bytes(raw).map_err(|e| Error::Env(format!("previous transaction {id}: {e}")))?;
+    if tx.hash() != *txid {
+        return Err(Error::Env(format!("the previous transaction given for {id} is another transaction")));
+    }
+    let out = tx
+        .outputs
+        .get(vout as usize)
+        .ok_or_else(|| Error::Env(format!("previous transaction {id} has no output {vout}")))?;
+    Ok((out.amount.into(), out.script.clone()))
+}
+
+/// Refuse to sign a legacy input whose stated `amount` or `script` is not what
+/// its previous transaction (in `prev`, checked against the txid) says.
+pub(crate) fn check_prev_output(prev: &PrevTxs, txid: &[u8; 32], vout: u32, amount: u64, script: &[u8]) -> Result<()> {
+    let (real, real_script) = prev_output(prev, txid, vout)?;
+    let id = txid_hex(txid);
+    if real != amount {
+        return Err(Error::Env(format!("input {id}:{vout} is said to hold {amount} satoshi but its transaction gives it {real}: refusing to sign")));
+    }
+    if real_script != script {
+        return Err(Error::Env(format!("input {id}:{vout} is not locked to the key signing it: refusing to sign")));
+    }
+    Ok(())
+}
+
+/// Ask the node `rpc` for the previous transactions `txids`
+/// (`getrawtransaction`). Every one must be had: a legacy input is not signed
+/// on an amount the node merely claims.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn fetch_prev_txs(rpc: &str, txids: &[String]) -> Result<PrevTxs> {
+    let mut out = PrevTxs::new();
+    for txid in txids {
+        let raw = crate::rpc::call(rpc, "getrawtransaction", serde_json::json!([txid]))?;
+        out.insert(txid.clone(), raw_tx_reply(txid, &raw)?);
+    }
+    Ok(out)
+}
+
+/// [`fetch_prev_txs`] over `rpc::call_async` (native and browser).
+pub async fn fetch_prev_txs_async(url: &str, txids: &[String]) -> Result<PrevTxs> {
+    let mut out = PrevTxs::new();
+    for txid in txids {
+        let raw = crate::rpc::call_async(url, "getrawtransaction", serde_json::json!([txid])).await?;
+        out.insert(txid.clone(), raw_tx_reply(txid, &raw)?);
+    }
+    Ok(out)
+}
+
+fn raw_tx_reply(txid: &str, raw: &serde_json::Value) -> Result<Vec<u8>> {
+    raw.as_str()
+        .and_then(unhex)
+        .ok_or_else(|| Error::Env(format!("getrawtransaction {txid}: no raw transaction in the reply")))
+}
+
 /// Reduce (account_il + child_tweak) mod n into a 32-byte tweak — the total
 /// derivation from the wallet root to an input's key (Go `finalIL`).
 fn combine_tweak(account_il: &BigInt, child_tweak: &[u8; 32]) -> [u8; 32] {
@@ -1325,7 +1479,7 @@ pub fn build_and_sign_auto(
         .ok_or_else(|| Error::Env("account not found".into()))?;
     let xpub = acct.xpub()?;
     let all = list_utxos(rpc, &xpub)?;
-    build_and_sign_from_utxos(env, account_id, unlock, chain_id, recipient, want_sats, fee_rate_sat_vb, &all)
+    build_and_sign_controlled_rpc(env, account_id, unlock, chain_id, recipient, want_sats, fee_rate_sat_vb, rpc, &all, &CoinControl::default())
 }
 
 /// Offline core of the auto-input send: given the account's discovered UTXOs
@@ -1333,6 +1487,8 @@ pub fn build_and_sign_auto(
 /// (TssSigner self-verifies), and return the raw signed tx. NO RPC — the browser
 /// fetches `all` via `modchain_assets`/`call_async` and calls this, so native
 /// and wasm share one Bitcoin builder. `fee_rate_sat_vb` is the pinned rate.
+/// Legacy inputs are refused here (see [`sign_planned`]): coins from a node go
+/// through [`build_and_sign_controlled_async`] / [`build_and_sign_controlled_rpc`].
 /// It is [`plan_transfer`] followed by [`sign_planned`]; a caller that wants
 /// to show the transaction before it is signed runs the two itself.
 #[allow(clippy::too_many_arguments)]
@@ -1362,13 +1518,72 @@ pub fn build_and_sign_controlled(
     all: &[DiscoveredUtxo],
     control: &CoinControl,
 ) -> Result<Vec<u8>> {
+    let (inputs, outputs) = plan_controlled(env, account_id, chain_id, recipient, want_sats, fee_rate_sat_vb, all, control)?;
+    sign_planned(env, account_id, unlock, chain_id, &inputs, &outputs, None)
+}
+
+/// [`build_and_sign_controlled`] for coins listed by the node `rpc`: the
+/// previous transactions of the legacy inputs chosen are fetched from it, so
+/// their amounts are checked rather than taken on the node's word.
+#[allow(clippy::too_many_arguments)]
+#[cfg(not(target_arch = "wasm32"))]
+pub fn build_and_sign_controlled_rpc(
+    env: &Env,
+    account_id: &str,
+    unlock: &[(String, String)],
+    chain_id: &str,
+    recipient: &str,
+    want_sats: u64,
+    fee_rate_sat_vb: u64,
+    rpc: &str,
+    all: &[DiscoveredUtxo],
+    control: &CoinControl,
+) -> Result<Vec<u8>> {
+    let (inputs, outputs) = plan_controlled(env, account_id, chain_id, recipient, want_sats, fee_rate_sat_vb, all, control)?;
+    let prev = fetch_prev_txs(rpc, &legacy_txids(chain_id, &inputs))?;
+    sign_planned_with(env, account_id, unlock, chain_id, &inputs, &outputs, None, &prev)
+}
+
+/// [`build_and_sign_controlled_rpc`] over `rpc::call_async` (native and
+/// browser).
+#[allow(clippy::too_many_arguments)]
+pub async fn build_and_sign_controlled_async(
+    env: &Env,
+    account_id: &str,
+    unlock: &[(String, String)],
+    chain_id: &str,
+    recipient: &str,
+    want_sats: u64,
+    fee_rate_sat_vb: u64,
+    url: &str,
+    all: &[DiscoveredUtxo],
+    control: &CoinControl,
+) -> Result<Vec<u8>> {
+    let (inputs, outputs) = plan_controlled(env, account_id, chain_id, recipient, want_sats, fee_rate_sat_vb, all, control)?;
+    let prev = fetch_prev_txs_async(url, &legacy_txids(chain_id, &inputs)).await?;
+    sign_planned_with(env, account_id, unlock, chain_id, &inputs, &outputs, None, &prev)
+}
+
+/// The inputs and outputs [`plan_transfer`] picks for paying `want_sats` to
+/// `recipient`.
+#[allow(clippy::too_many_arguments)]
+fn plan_controlled(
+    env: &Env,
+    account_id: &str,
+    chain_id: &str,
+    recipient: &str,
+    want_sats: u64,
+    fee_rate_sat_vb: u64,
+    all: &[DiscoveredUtxo],
+    control: &CoinControl,
+) -> Result<(Vec<DiscoveredUtxo>, Vec<(String, u64)>)> {
     let acct = crate::models::account::fetch(env, account_id)?
         .ok_or_else(|| Error::Env("account not found".into()))?;
     let spend = Spend::Outputs(vec![(recipient.to_owned(), want_sats)]);
     let plan = plan_transfer(&acct, chain_id, None, &spend, fee_rate_sat_vb, all, control)?;
     let inputs: Vec<DiscoveredUtxo> = plan.inputs.iter().map(|i| i.utxo.clone()).collect();
     let outputs: Vec<(String, u64)> = plan.outputs.iter().map(|o| (o.address.clone(), o.amount)).collect();
-    sign_planned(env, account_id, unlock, chain_id, &inputs, &outputs, None)
+    Ok((inputs, outputs))
 }
 
 /// DKLs-sign a planned transfer: spend exactly `inputs` (each under its own
@@ -1377,6 +1592,10 @@ pub fn build_and_sign_controlled(
 /// address of `chain_id`. Nothing is selected or added here — this is what
 /// signs a transaction the user was shown (see [`plan_transfer`]). `memo`
 /// becomes a zero-value `OP_RETURN` output after the others.
+///
+/// A legacy input (see [`amount_unsigned`]) needs its previous transaction to
+/// check its amount, which this offline entry point doesn't have: such a
+/// transfer is refused here and signed by [`sign_planned_with`].
 pub fn sign_planned(
     env: &Env,
     account_id: &str,
@@ -1385,6 +1604,25 @@ pub fn sign_planned(
     selected: &[DiscoveredUtxo],
     outputs: &[(String, u64)],
     memo: Option<&str>,
+) -> Result<Vec<u8>> {
+    sign_planned_with(env, account_id, unlock, chain_id, selected, outputs, memo, &PrevTxs::new())
+}
+
+/// [`sign_planned`] with the previous transactions `prev_txs` of its legacy
+/// inputs: each such input is signed only once its (txid-checked) previous
+/// transaction shows the output holding exactly the stated amount, locked to
+/// the key that signs it. Segwit and Bitcoin Cash inputs, whose signatures
+/// commit to the amount, need none.
+#[allow(clippy::too_many_arguments)]
+pub fn sign_planned_with(
+    env: &Env,
+    account_id: &str,
+    unlock: &[(String, String)],
+    chain_id: &str,
+    selected: &[DiscoveredUtxo],
+    outputs: &[(String, u64)],
+    memo: Option<&str>,
+    prev_txs: &PrevTxs,
 ) -> Result<Vec<u8>> {
     use base64::Engine;
     let acct = crate::models::account::fetch(env, account_id)?
@@ -1421,6 +1659,7 @@ pub fn sign_planned(
         scheme: String,
         child_pub: [u8; 33],
         tweak: [u8; 32],
+        prev_script: Vec<u8>,
     }
     let mut plans = Vec::with_capacity(selected.len());
     for u in selected {
@@ -1430,6 +1669,16 @@ pub fn sign_planned(
             crate::hdderive::derive_pub_tweak(&account_pub, &account_cc, &[chain, index])
                 .map_err(|e| Error::Env(e.to_string()))?;
         let scheme = if u.script.is_empty() { default_script.to_owned() } else { u.script.clone() };
+        let prev_script = outscript::script::Script::new(
+            SecpPublicKey::from_sec1(&child_pub).map_err(|e| Error::Env(format!("{e:?}")))?,
+        )
+        .out(&scheme)
+        .map_err(oserr)?
+        .bytes()
+        .to_vec();
+        if amount_unsigned(chain_id, &scheme) {
+            check_prev_output(prev_txs, &txid, vout, u.amount_sats, &prev_script)?;
+        }
         plans.push(InputPlan {
             txid,
             vout,
@@ -1437,6 +1686,7 @@ pub fn sign_planned(
             scheme,
             child_pub,
             tweak: combine_tweak(&account_il, &child_tweak),
+            prev_script,
         });
     }
 
@@ -1490,18 +1740,11 @@ pub fn sign_planned(
         .iter()
         .zip(&signers)
         .map(|(p, signer)| {
-            let prev_script = outscript::script::Script::new(
-                SecpPublicKey::from_sec1(&p.child_pub).map_err(|e| Error::Env(format!("{e:?}")))?,
-            )
-            .out(&p.scheme)
-            .map_err(oserr)?
-            .bytes()
-            .to_vec();
-            let mut s = BtcTxSign::new(signer, &p.scheme).amount(p.amount).prev_script(prev_script);
+            let mut s = BtcTxSign::new(signer, &p.scheme).amount(p.amount).prev_script(p.prev_script.clone());
             s.sighash = sighash;
-            Ok(s)
+            s
         })
-        .collect::<Result<_>>()?;
+        .collect();
     tx.sign(&signs).map_err(|e| sign_failed(&signers, e))?;
     Ok(tx.to_bytes())
 }
@@ -1551,6 +1794,7 @@ pub fn sign_raw_tx(
         tweak: [u8; 32],
         amount: u64,
         scheme: String,
+        prev_script: Vec<u8>,
     }
     let mut plans = Vec::with_capacity(btx.inputs.len());
     for inp in &btx.inputs {
@@ -1561,7 +1805,25 @@ pub fn sign_raw_tx(
         let (child_pub, child_tweak) = crate::hdderive::derive_pub_tweak(&account_pub, &account_cc, &[chain, index])
             .map_err(|e| Error::Env(e.to_string()))?;
         let scheme = if u.script.is_empty() { "p2wpkh".to_owned() } else { u.script.clone() };
-        plans.push(Plan { child_pub, tweak: combine_tweak(&account_il, &child_tweak), amount: u.amount_sats, scheme });
+        let prev_script = outscript::script::Script::new(SecpPublicKey::from_sec1(&child_pub).map_err(|e| Error::Env(format!("{e:?}")))?)
+            .out(&scheme).map_err(oserr)?.bytes().to_vec();
+        plans.push(Plan { child_pub, tweak: combine_tweak(&account_il, &child_tweak), amount: u.amount_sats, scheme, prev_script });
+    }
+
+    // The node's amounts are not taken on its word for a legacy input, whose
+    // signature does not commit to it: check each against its previous tx.
+    let mut legacy: Vec<String> = Vec::new();
+    for (inp, p) in btx.inputs.iter().zip(&plans) {
+        let id = txid_hex(&inp.txid);
+        if amount_unsigned(chain_id, &p.scheme) && !legacy.contains(&id) {
+            legacy.push(id);
+        }
+    }
+    let prev = fetch_prev_txs(rpc, &legacy)?;
+    for (inp, p) in btx.inputs.iter().zip(&plans) {
+        if amount_unsigned(chain_id, &p.scheme) {
+            check_prev_output(&prev, &inp.txid, inp.vout, p.amount, &p.prev_script)?;
+        }
     }
 
     let signers: Vec<TssSigner> = plans
@@ -1587,13 +1849,11 @@ pub fn sign_raw_tx(
         .iter()
         .zip(&signers)
         .map(|(p, signer)| {
-            let prev_script = outscript::script::Script::new(SecpPublicKey::from_sec1(&p.child_pub).map_err(|e| Error::Env(format!("{e:?}")))?)
-                .out(&p.scheme).map_err(oserr)?.bytes().to_vec();
-            let mut s = BtcTxSign::new(signer, &p.scheme).amount(p.amount).prev_script(prev_script);
+            let mut s = BtcTxSign::new(signer, &p.scheme).amount(p.amount).prev_script(p.prev_script.clone());
             s.sighash = sighash;
-            Ok(s)
+            s
         })
-        .collect::<Result<_>>()?;
+        .collect();
     btx.sign(&signs).map_err(|e| sign_failed(&signers, e))?;
     Ok(btx.to_bytes())
 }
@@ -1640,6 +1900,48 @@ mod tests {
         KeyDescription { kind: "Password".into(), key: p.into(), id: String::new() }
     }
 
+    /// A transaction paying `outputs` (`(amount, scriptPubKey)`), and its txid.
+    fn prev_tx(outputs: &[(u64, Vec<u8>)]) -> (Vec<u8>, [u8; 32]) {
+        let mut tx = BtcTx { version: 1, ..BtcTx::default() };
+        tx.inputs.push(BtcTxInput { txid: [0x99; 32], vout: 0, script: vec![0x51], sequence: 0xffff_ffff, witnesses: Vec::new() });
+        for (n, (amount, script)) in outputs.iter().enumerate() {
+            tx.outputs.push(outscript::btctx::BtcTxOutput { amount: outscript::BtcAmount(*amount), n, script: script.clone() });
+        }
+        (tx.to_bytes(), tx.hash())
+    }
+
+    #[test]
+    fn a_previous_output_is_read_only_from_the_transaction_with_that_txid() {
+        let (raw, txid) = prev_tx(&[(1_000, vec![0x51]), (70_000, vec![0x52])]);
+        let prev = PrevTxs::from([(txid_hex(&txid), raw.clone())]);
+        assert_eq!(prev_output(&prev, &txid, 1).unwrap(), (70_000, vec![0x52]));
+        assert!(prev_output(&prev, &txid, 2).is_err());
+        check_prev_output(&prev, &txid, 1, 70_000, &[0x52]).unwrap();
+        // An under-stated amount (the rest would go to the miners), another
+        // script, a missing or a substituted transaction: all refused.
+        assert!(check_prev_output(&prev, &txid, 1, 60_000, &[0x52]).unwrap_err().to_string().contains("refusing"));
+        assert!(check_prev_output(&prev, &txid, 1, 70_000, &[0x51]).is_err());
+        assert!(check_prev_output(&PrevTxs::new(), &txid, 1, 70_000, &[0x52]).is_err());
+        let (forged, _) = prev_tx(&[(1_000, vec![0x51]), (60_000, vec![0x52])]);
+        let substituted = PrevTxs::from([(txid_hex(&txid), forged)]);
+        assert!(prev_output(&substituted, &txid, 1).unwrap_err().to_string().contains("another transaction"));
+        // Read back from JSON as a node or host writes it.
+        let json = prev_txs_to_json(&prev);
+        assert_eq!(prev_txs_from_json(Some(&json)).unwrap(), prev);
+        assert!(prev_txs_from_json(Some(&serde_json::json!({ "aa": "zz" }))).is_err());
+        assert!(prev_txs_from_json(None).unwrap().is_empty());
+
+        // Only inputs whose signature doesn't commit to the amount need one.
+        assert!(amount_unsigned("dogecoin", "p2pkh") && amount_unsigned("bitcoin", "p2pkh") && amount_unsigned("bitcoin", "p2pukh"));
+        assert!(!amount_unsigned("bitcoin-cash", "p2pkh") && !amount_unsigned("bitcoin", "p2wpkh") && !amount_unsigned("litecoin", "p2sh:p2wpkh"));
+        let coins = [coin(1, 5, "m/0/0", 1), coin(1, 5, "m/0/1", 1), coin(2, 5, "m/0/2", 1)];
+        let mut legacy = coins.clone();
+        legacy.iter_mut().for_each(|u| u.script = String::new());
+        assert_eq!(legacy_txids("dogecoin", &legacy), vec!["01".repeat(32), "02".repeat(32)]);
+        assert!(legacy_txids("bitcoin-cash", &legacy).is_empty());
+        assert!(legacy_txids("dogecoin", &coins).is_empty()); // p2wpkh coins
+    }
+
     #[test]
     fn btc_transfer_signs_and_self_verifies() {
         let env = Env::init_memory().unwrap();
@@ -1657,7 +1959,9 @@ mod tests {
         script.extend_from_slice(&h160);
         script.extend_from_slice(&[0x88, 0xac]);
 
-        let utxos = vec![Utxo { txid: [0x11; 32], vout: 0, amount: 100_000, script_pubkey: script }];
+        let (prev_raw, txid) = prev_tx(&[(5_000, vec![0x51]), (100_000, script.clone())]);
+        let prev = PrevTxs::from([(txid_hex(&txid), prev_raw)]);
+        let utxos = vec![Utxo { txid, vout: 1, amount: 100_000, script_pubkey: script.clone() }];
         let outputs = vec![(a.address.clone(), 90_000u64)]; // to self, 10k fee
 
         let unlock: Vec<(String, String)> = vec![
@@ -1666,9 +1970,19 @@ mod tests {
             (w.keys[2].id.clone(), "passwordthree".to_string()),
         ];
 
+        // A legacy input is not signed on its stated amount alone, nor on an
+        // amount its previous transaction doesn't give it.
+        let err = sign_transfer(&env, &a.id, &unlock, &utxos, &outputs).unwrap_err().to_string();
+        assert!(err.contains("previous transaction"), "{err}");
+        let short = vec![Utxo { txid, vout: 1, amount: 60_000, script_pubkey: script.clone() }];
+        let err = sign_transfer_with_prev(&env, &a.id, &unlock, None, &short, &[(a.address.clone(), 50_000)], &prev).unwrap_err().to_string();
+        assert!(err.contains("refusing to sign"), "{err}");
+        let other = vec![Utxo { txid, vout: 0, amount: 5_000, script_pubkey: script.clone() }];
+        assert!(sign_transfer_with_prev(&env, &a.id, &unlock, None, &other, &[(a.address.clone(), 1_000)], &prev).is_err());
+
         // If the DKLs signature didn't verify as valid ECDSA under the derived
         // key, the signer errors and sign_transfer fails.
-        let raw = sign_transfer(&env, &a.id, &unlock, &utxos, &outputs).expect("sign+self-verify");
+        let raw = sign_transfer_with_prev(&env, &a.id, &unlock, None, &utxos, &outputs, &prev).expect("sign+self-verify");
         assert!(!raw.is_empty());
 
         let parsed = BtcTx::from_bytes(&raw).expect("valid tx");
@@ -2149,16 +2463,39 @@ mod tests {
         for (chain, script) in [("bitcoin", "p2wpkh"), ("litecoin", "p2wpkh"), ("dogecoin", "p2pkh"), ("bitcoin-cash", "p2pkh")] {
             let mut all = vec![coin(1, 40_000_000, "m/1/2", 7), coin(2, 100_000_000, "m/0/3", 9)];
             all.iter_mut().for_each(|u| u.script = script.into());
+            // Dogecoin's legacy inputs are signed against their previous
+            // transactions, which must be the ones the coins name.
+            let mut prev = PrevTxs::new();
+            if amount_unsigned(chain, script) {
+                for u in &mut all {
+                    let (_, cc) = account_keys(&a).unwrap();
+                    let (c, i) = u.hd_path().unwrap();
+                    let (child, _) = crate::hdderive::derive_pub_tweak(&account_pub, &cc, &[c, i]).unwrap();
+                    let own = outscript::script::Script::new(SecpPublicKey::from_sec1(&child).unwrap()).out(script).unwrap().bytes().to_vec();
+                    let (raw, txid) = prev_tx(&[(u.amount_sats, own)]);
+                    u.txo = format!("{}:0", txid_hex(&txid));
+                    prev.insert(txid_hex(&txid), raw);
+                }
+            }
+            let first = parse_txo_ref(&all[0].txo).unwrap().0;
             let to = hd_address(&account_pub, chain).unwrap();
             let control = CoinControl { inputs: vec![all[0].txo.clone(), all[1].txo.clone()], ..Default::default() };
             let plan = plan_transfer(&a, chain, None, &Spend::Outputs(vec![(to, 90_000_000)]), 3, &all, &control).unwrap();
             assert_eq!(plan.outputs.len(), 2, "{chain}");
             let (chain_id, inputs, outputs, _) = parse_planned(&a, &plan.to_json(), None).unwrap();
-            let raw = sign_planned(&env, &a.id, &unlock, &chain_id, &inputs, &outputs, None).unwrap_or_else(|e| panic!("{chain}: {e}"));
+            if !prev.is_empty() {
+                assert!(sign_planned(&env, &a.id, &unlock, &chain_id, &inputs, &outputs, None).is_err(), "{chain}: signed without its previous transactions");
+                // A node that under-states a coin is caught.
+                let mut short = inputs.clone();
+                short[1].amount_sats -= 1_000_000;
+                let err = sign_planned_with(&env, &a.id, &unlock, &chain_id, &short, &outputs, None, &prev).unwrap_err().to_string();
+                assert!(err.contains("refusing to sign"), "{chain}: {err}");
+            }
+            let raw = sign_planned_with(&env, &a.id, &unlock, &chain_id, &inputs, &outputs, None, &prev).unwrap_or_else(|e| panic!("{chain}: {e}"));
             let parsed = BtcTx::from_bytes(&raw).expect("valid tx");
             assert_eq!(parsed.inputs.len(), 2, "{chain}");
             assert_eq!(parsed.outputs.len(), 2, "{chain}");
-            assert_eq!(parsed.inputs[0].txid, [1u8; 32], "{chain}");
+            assert_eq!(parsed.inputs[0].txid, first, "{chain}");
             if script == "p2wpkh" {
                 assert!(parsed.inputs.iter().all(|i| !i.witnesses.is_empty()), "{chain}");
             } else {

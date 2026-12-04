@@ -569,8 +569,8 @@ fn sign_and_send_bitcoin(
     let bad = |e: crate::Error| ApiError::new(400, e.to_string());
     let xpub = account.xpub().map_err(bad)?;
     let all = crate::bitcoin::list_utxos(rpc, &xpub).map_err(bad)?;
-    let raw = crate::bitcoin::build_and_sign_controlled(
-        env, &account.id, &unlock, &net.chain_id, to, sats, fee_rate, &all, &control,
+    let raw = crate::bitcoin::build_and_sign_controlled_rpc(
+        env, &account.id, &unlock, &net.chain_id, to, sats, fee_rate, rpc, &all, &control,
     )
     .map_err(bad)?;
     let hex: String = raw.iter().map(|b| format!("{b:02x}")).collect();

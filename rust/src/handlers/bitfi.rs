@@ -208,7 +208,10 @@ pub async fn prepare_send(params: &Value) -> ApiResult {
     let raw = crate::rpc::call_async(&url, "modchain_assets", json!([from])).await.map_err(ApiError::internal)?;
     let utxos = crate::bitcoin::parse_native_utxos(&raw).map_err(ApiError::internal)?;
     let rate = fee_rate(&url, params).await?;
-    let spend = bitfi::spend_bitcoin(coin, &key, kind, &utxos, to, amount, rate).map_err(|e| ApiError::new(400, e))?;
+    // A legacy address's amounts are checked against the previous transactions.
+    let scheme = bitfi::scheme_of(coin, kind).map_err(|e| ApiError::new(400, e))?;
+    let prev = crate::bitcoin::fetch_prev_txs_async(&url, &bitfi::prev_txids(coin.chain, scheme, &utxos)).await.map_err(ApiError::internal)?;
+    let spend = bitfi::spend_bitcoin(coin, &key, kind, &utxos, to, amount, rate, &prev).map_err(|e| ApiError::new(400, e))?;
     let hex: String = spend.raw.iter().map(|b| format!("{b:02x}")).collect();
     Ok(json!({
         "From": from, "To": to.trim(), "Amount": spend.amount.to_string(), "Fee": spend.fee.to_string(),

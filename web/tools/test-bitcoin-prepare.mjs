@@ -77,6 +77,13 @@ for (const [ChainId, script, prefix] of [['bitcoin', 'p2wpkh', /^bc1q/], ['litec
     const to = await addressOn(ChainId);
     assert.match(to, prefix);
     const plan = await prepare({ ChainId, To: to, Amount: 60000, FeeRate: 3, UTXOs: coins(script), Inputs: [txo('22', 1), txo('11', 0)] });
+    if (ChainId === 'dogecoin') {
+      // Legacy inputs: their amounts are not covered by the signature, so they
+      // are signed only against their previous transactions (Transaction.PrevTxs),
+      // which these made-up coins don't have.
+      await refused(request('Account:signTransaction', 'POST', { Id: account.Id, Keys: keys, Transaction: plan.Transaction }), /previous transaction/);
+      return;
+    }
     const signed = await request('Account:signTransaction', 'POST', { Id: account.Id, Keys: keys, Transaction: plan.Transaction });
     assert.match(signed.raw, /^0x0[12]000000/);
     // Both inputs, in the planned order (txids are little-endian on the wire).

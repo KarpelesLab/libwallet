@@ -93,7 +93,11 @@ pub async fn prepare(env: &Env, slot: &Slot, key: SlotKey, req: &Request<'_>) ->
                 None => bitfi::Amount::Max,
                 Some(n) => bitfi::Amount::Exact(n),
             };
-            let spend = bitfi::spend_utxos(slot.chain.name, network, slot.chain.symbol, &key, slot.scheme, &utxos, to, amount, rate)
+            // A legacy address's amounts are checked against the previous transactions.
+            let prev = crate::bitcoin::fetch_prev_txs_async(&url, &bitfi::prev_txids(slot.chain.name, slot.scheme, &utxos))
+                .await
+                .map_err(ApiError::internal)?;
+            let spend = bitfi::spend_utxos(slot.chain.name, network, slot.chain.symbol, &key, slot.scheme, &utxos, to, amount, rate, &prev)
                 .map_err(|e| ApiError::new(400, e))?;
             json!({
                 "Asset": "NATIVE", "Symbol": slot.chain.symbol, "Decimals": slot.chain.decimals,

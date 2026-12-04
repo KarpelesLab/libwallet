@@ -13,7 +13,11 @@ use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use std::collections::HashMap;
+
 use libwallet::{LibwalletDestroy, LibwalletFree, LibwalletInit, LibwalletRequest, ResponseCallback};
+use outscript::btctx::{BtcTx, BtcTxInput, BtcTxOutput};
+use outscript::BtcAmount;
 use serde_json::{json, Value};
 
 extern "C" fn capture(resp: *const c_char, user_data: usize) {
@@ -119,8 +123,41 @@ fn utxos(sats: f64) -> Value {
 }
 
 fn bitcoin_node(sats: f64) -> (String, Arc<Mutex<Vec<String>>>) {
-    mock_node(move |method, _| match method {
-        "modchain_assets" => Some(utxos(sats)),
+    lying_bitcoin_node(sats, 0)
+}
+
+/// [`bitcoin_node`] whose outputs really hold `hidden` satoshi more than it
+/// says. The two outputs are real: their transactions (paying the address
+/// asked about) are served by `getrawtransaction`, and hash to their txids.
+fn lying_bitcoin_node(sats: f64, hidden: u64) -> (String, Arc<Mutex<Vec<String>>>) {
+    let txs: Arc<Mutex<HashMap<String, String>>> = Arc::default();
+    mock_node(move |method, params| match method {
+        "modchain_assets" => {
+            // Monacoin before Litecoin: an `M…` address is Monacoin's P2PKH here.
+            let address = params[0].as_str()?;
+            let script = ["bitcoin", "monacoin", "litecoin", "dogecoin", "bitcoin-cash"].iter().find_map(|net| {
+                let mut probe = BtcTx::default();
+                probe.add_net_output(net, address, 1000).ok()?;
+                Some(probe.outputs[0].script.clone())
+            })?;
+            let real = sats as u64 + hidden;
+            let mut list = Vec::new();
+            for (n, vout) in [(1u8, 0usize), (2, 1)] {
+                let mut tx = BtcTx { version: 1, ..BtcTx::default() };
+                tx.inputs.push(BtcTxInput { txid: [n; 32], vout: 0, script: vec![0x51], sequence: 0xffff_ffff, witnesses: Vec::new() });
+                for i in 0..=vout {
+                    let script = if i == vout { script.clone() } else { vec![0x51] };
+                    tx.outputs.push(BtcTxOutput { amount: BtcAmount(real), n: i, script });
+                }
+                let txid: String = tx.hash().iter().map(|b| format!("{b:02x}")).collect();
+                let raw: String = tx.to_bytes().iter().map(|b| format!("{b:02x}")).collect();
+                txs.lock().unwrap().insert(txid.clone(), raw);
+                list.push(json!({ "txo": format!("{txid}:{vout}"), "amt": sats / 1e8, "height": 100 + n as u64 }));
+            }
+            list.push(json!({ "txo": format!("{}:0", "ef".repeat(32)), "amt": 1.0, "height": 102, "spent": { "tx": "x" } }));
+            Some(json!({ "assets": [{ "asset": "NATIVE", "balance": sats * 2.0 / 1e8, "decimals": 8, "type": "spendable_outputs", "txo": list }]}))
+        }
+        "getrawtransaction" => txs.lock().unwrap().get(params[0].as_str()?).cloned().map(Value::String),
         "estimatesmartfee" => Some(json!({ "feerate": 0.00010000, "blocks": 6 })),
         _ => None,
     })
@@ -180,6 +217,35 @@ fn exact_amount_returns_change() {
     assert_eq!(fee, (10 + 2 * 180 + 2 * 43) * 2);
     assert_eq!(d["Change"].as_str().unwrap().parse::<u64>().unwrap(), 50_000_000 - fee);
     dump("btc/legacy-change", d);
+    LibwalletDestroy(h);
+}
+
+/// A legacy signature doesn't commit to the amounts spent: a node under-stating
+/// them would have the difference paid to the miners. The amounts are taken
+/// from the previous transactions instead, and a disagreement refused.
+#[test]
+fn a_legacy_spend_refuses_amounts_the_node_understates() {
+    let h = new_env();
+    let session = open(h);
+    let (url, log) = lying_bitcoin_node(100_000_000.0, 50_000_000);
+    for (coin, to) in [("btc", "bc1q89ajfm8vw9j0lwjmjng9sp92yay3fx8xahdvn4"), ("doge", "DJtFzcEGr73unEKkyqfdmaG8ANog12MMCM")] {
+        let r = request(h, "Bitfi:prepareSend", json!({
+            "Session": session, "Coin": coin, "Position": 1, "Kind": "legacy", "To": to, "Amount": "max", "FeeRate": 2, "RPC": url,
+        }));
+        assert_eq!(r["result"], "error", "{coin}: {r}");
+        assert!(r["error"].as_str().unwrap().contains("refusing to sign"), "{coin}: {r}");
+    }
+    assert!(log.lock().unwrap().iter().any(|m| m == "getrawtransaction"));
+
+    // A node that can't produce the previous transactions isn't trusted either.
+    let (url, _) = mock_node(|method, _| match method {
+        "modchain_assets" => Some(utxos(100_000_000.0)),
+        _ => None,
+    });
+    let r = request(h, "Bitfi:prepareSend", json!({
+        "Session": session, "Coin": "doge", "Position": 1, "Kind": "legacy", "To": "DJtFzcEGr73unEKkyqfdmaG8ANog12MMCM", "Amount": "max", "FeeRate": 2, "RPC": url,
+    }));
+    assert_eq!(r["result"], "error", "{r}");
     LibwalletDestroy(h);
 }
 
