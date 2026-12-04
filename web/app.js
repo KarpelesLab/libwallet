@@ -79,7 +79,27 @@ const TX_ID_RE = /^(?:(?:0x)?[0-9a-fA-F]{64}|[1-9A-HJ-NP-Za-km-z]{43,88})$/;
 // Boot
 // ============================================================================
 
-boot();
+// Frame-buster. GitHub Pages can't send X-Frame-Options / CSP frame-ancestors
+// (and frame-ancestors is ignored in a <meta> CSP), so refuse to run at all
+// when embedded: a framing page could otherwise overlay or clickjack the
+// unlock / send / reveal-phrase UI. Nothing is wired and the WASM never loads.
+function isFramed() {
+  try { return window.top !== window.self; } catch { return true; }
+}
+
+if (isFramed()) {
+  const msg = document.createElement('p');
+  msg.textContent = 'For your security, this wallet cannot run inside a frame. ';
+  const open = document.createElement('a');
+  open.href = location.href;
+  open.target = '_blank';
+  open.rel = 'noopener noreferrer';
+  open.textContent = 'Open it in its own tab.';
+  msg.append(open);
+  document.body.replaceChildren(msg);
+} else {
+  boot();
+}
 
 async function boot() {
   wireStaticEvents();
@@ -966,6 +986,9 @@ function renderStrength(pw) {
 // ============================================================================
 
 function wireStaticEvents() {
+  // WASM load error → retry (was an inline onclick; the CSP forbids those)
+  $('#btnWasmRetry').addEventListener('click', () => location.reload());
+
   // Topbar lock
   $('#btnLock').onclick = lock;
 

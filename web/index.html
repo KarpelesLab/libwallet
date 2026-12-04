@@ -1,6 +1,12 @@
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
 <meta name="color-scheme" content="dark" />
+<!-- CSP: no inline/foreign script (wasm needs only 'wasm-unsafe-eval');
+     connect-src stays open to https:/wss: because RPC, API and relay
+     endpoints come from the Network model / user settings at runtime;
+     'unsafe-inline' in style-src only covers the static style="" attributes.
+     frame-ancestors can't be set from a meta tag: app.js refuses to run framed. -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' https: wss:; base-uri 'none'; form-action 'none'; object-src 'none'" />
 <meta name="description" content="A self-custodial cryptocurrency wallet that runs entirely in your browser. Keys are generated locally and never leave this device." />
 <title>libwallet — self-custodial browser wallet</title>
 <link rel="stylesheet" href="./styles.css" />
@@ -49,7 +55,7 @@
             with <span class="mono">wasm-pack build --target web</span> into <span class="mono">web/pkg/</span>.
           </p>
           <div class="panel mono" id="wasmErrDetail" style="font-size:12px"></div>
-          <button class="btn ghost block" type="button" onclick="location.reload()">Retry</button>
+          <button class="btn ghost block" type="button" id="btnWasmRetry">Retry</button>
         </div>
       </div>
     </section>
