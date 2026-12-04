@@ -3049,6 +3049,93 @@ fn wallet_export_secret_via_ffi() {
     LibwalletDestroy(h);
 }
 
+/// Account:exportPrivateKey hands back one seed-wallet account's key — never
+/// the phrase — in the form MetaMask / Phantom import, and that key re-imports
+/// to the same address. MPC wallets, bitcoin accounts and bad unlocks fail.
+#[test]
+fn account_export_private_key_via_ffi() {
+    let h = new_env();
+    let call = |path: &str, params: serde_json::Value| request(h, &serde_json::json!({"path": path, "params": params}).to_string());
+    let pw = serde_json::json!([{"Type": "Password", "Key": "password1"}]);
+    let m = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+    let account = |wallet: &serde_json::Value, typ: &str, index: i64| {
+        let a = request(h, &serde_json::json!({"path": "Account", "verb": "POST", "params": {"Wallet": wallet, "Type": typ, "Index": index, "Keys": pw}}).to_string());
+        assert_eq!(a["result"], "success", "{a}");
+        a["data"].clone()
+    };
+    let export = |acct: &serde_json::Value, key: &str| {
+        request(h, &serde_json::json!({"path": format!("Account/{}:exportPrivateKey", acct["Id"].as_str().unwrap()), "params": {"Keys": [{"Type": "Password", "Key": key}]}}).to_string())
+    };
+    // The exported key, imported on its own, must land on the same address.
+    let reimported_address = |curve: &str, typ: &str, pk: &str| {
+        let w = call("Wallet:importPrivateKey", serde_json::json!({"Curve": curve, "PrivateKey": pk, "Keys": pw}));
+        assert_eq!(w["result"], "success", "{w}");
+        let a = request(h, &serde_json::json!({"path": "Account", "verb": "POST", "params": {"Wallet": w["data"]["Id"], "Type": typ, "Index": 0}}).to_string());
+        a["data"]["Address"].as_str().unwrap().to_owned()
+    };
+
+    let ws = call("Wallet:importMnemonic", serde_json::json!({"Curve": "secp256k1", "Mnemonic": m, "Keys": pw}));
+    let we = call("Wallet:importMnemonic", serde_json::json!({"Curve": "ed25519", "Mnemonic": m, "Keys": pw}));
+    let eth0 = account(&ws["data"]["Id"], "ethereum", 0);
+    let eth1 = account(&ws["data"]["Id"], "ethereum", 1);
+    let sol0 = account(&we["data"]["Id"], "solana", 0);
+    let sol1 = account(&we["data"]["Id"], "solana", 1);
+
+    let e = export(&eth0, "password1");
+    assert_eq!(e["result"], "success", "{e}");
+    assert_eq!(e["data"]["format"], "hex");
+    assert_eq!(e["data"]["address"], "0x9858EfFD232B4033E47d90003D41EC34EcaEda94");
+    assert_eq!(e["data"]["privateKey"], "0x1ab42cc412b618bdea3a599e3c9bae199ebf030895b039e9db1e30dafb12b727", "MetaMask vector");
+    assert!(!e.to_string().contains("abandon"), "the phrase must not leak: {e}");
+
+    for a in [&eth0, &eth1] {
+        let e = export(a, "password1");
+        assert_eq!(e["result"], "success", "{e}");
+        let addr = reimported_address("secp256k1", "ethereum", e["data"]["privateKey"].as_str().unwrap());
+        assert_eq!(addr.to_lowercase(), a["Address"].as_str().unwrap().to_lowercase(), "{}", a["Path"]);
+    }
+    for a in [&sol0, &sol1] {
+        let e = export(a, "password1");
+        assert_eq!(e["result"], "success", "{e}");
+        assert_eq!(e["data"]["format"], "keypair");
+        assert_eq!(e["data"]["address"], a["Address"]);
+        assert!(!e.to_string().contains("abandon"), "the phrase must not leak: {e}");
+        let addr = reimported_address("ed25519", "solana", e["data"]["privateKey"].as_str().unwrap());
+        assert_eq!(addr, a["Address"].as_str().unwrap(), "{}", a["Path"]);
+    }
+    assert_ne!(export(&eth0, "password1")["data"]["privateKey"], export(&eth1, "password1")["data"]["privateKey"]);
+
+    // Tron: the same secp256k1 derivation as Ethereum, bare hex for TronLink.
+    let trx0 = account(&ws["data"]["Id"], "tron", 0);
+    let trx1 = account(&ws["data"]["Id"], "tron", 1);
+    for a in [&trx0, &trx1] {
+        let e = export(a, "password1");
+        assert_eq!(e["result"], "success", "{e}");
+        assert_eq!(e["data"]["format"], "hex");
+        assert_eq!(e["data"]["address"], a["Address"]);
+        let pk = e["data"]["privateKey"].as_str().unwrap();
+        assert!(pk.len() == 64 && !pk.starts_with("0x"), "{pk}");
+        assert!(!e.to_string().contains("abandon"), "the phrase must not leak: {e}");
+        assert_eq!(reimported_address("secp256k1", "tron", pk), a["Address"].as_str().unwrap(), "{}", a["Path"]);
+    }
+
+    assert_eq!(export(&sol0, "wrong-password")["result"], "error");
+    let btc = account(&ws["data"]["Id"], "bitcoin", 0);
+    assert_eq!(export(&btc, "password1")["result"], "error");
+
+    // MPC accounts have no single key.
+    let w = request(
+        h,
+        r#"{"path":"Wallet","verb":"POST","params":{"Name":"MPC","Curve":"ed25519","Keys":[
+            {"Type":"Password","Key":"passwordone"},
+            {"Type":"Password","Key":"passwordtwo"},
+            {"Type":"Password","Key":"passwordthree"}]}}"#,
+    );
+    let mpc = request(h, &serde_json::json!({"path": "Account", "verb": "POST", "params": {"Wallet": w["data"]["Id"], "Type": "solana", "Index": 0}}).to_string());
+    assert_eq!(export(&mpc["data"], "passwordone")["result"], "error");
+    LibwalletDestroy(h);
+}
+
 #[test]
 fn storekey_create_and_unlock_via_ffi() {
     let h = new_env();

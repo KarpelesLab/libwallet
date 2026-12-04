@@ -1,3 +1,15 @@
+## Unreleased
+
+- **`accounts.exportPrivateKey(accountId, keys:)`** reveals one account's
+  private key on a seed (mnemonic) wallet as an `AccountPrivateKey`, for
+  the default account and derived ones alike, without handing the recovery
+  phrase to the app: libwallet derives the key at the account's path itself.
+  Solana accounts export the base58 keypair Phantom / Solflare import,
+  Ethereum accounts the `0x` hex key MetaMask imports, Tron accounts the
+  bare hex key TronLink imports. The key is checked against the account's
+  address first. MPC wallets, private-key imports (see
+  `wallets.exportSecret`) and bitcoin accounts are refused.
+
 ## 0.5.15
 
 - **`Transaction:simulate` reports the fee on every chain.**

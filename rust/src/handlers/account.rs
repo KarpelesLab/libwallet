@@ -7,6 +7,23 @@ use crate::Env;
 
 use super::{ApiError, ApiResult};
 
+/// `Account:exportPrivateKey` {Id, Keys(1)} — reveal one Solana / Ethereum /
+/// Tron account's private key on a seed (mnemonic) wallet, without the recovery
+/// phrase (see [`crate::models::wallet::export_account_private_key`]).
+pub fn export_private_key(env: &Env, params: &Value) -> ApiResult {
+    let account_id = params.get("Id").and_then(Value::as_str).ok_or_else(|| ApiError::new(400, "Id (account) required"))?;
+    let keys: Vec<crate::sign::KeyDescription> =
+        params.get("Keys").and_then(|k| serde_json::from_value(k.clone()).ok()).unwrap_or_default();
+    if keys.len() != 1 {
+        return Err(ApiError::new(400, format!("exportPrivateKey requires exactly 1 KeyDescription (got {})", keys.len())));
+    }
+    let account = crate::models::account::fetch(env, account_id)
+        .map_err(ApiError::internal)?
+        .ok_or_else(|| ApiError::new(404, "account not found"))?;
+    let unlock = vec![(keys[0].id.clone(), keys[0].key.clone())];
+    crate::models::wallet::export_account_private_key(env, &account, &unlock).map_err(|e| ApiError::new(400, e.to_string()))
+}
+
 /// `Account:signMessage` — sign raw bytes with the account's wallet. For a
 /// Solana (ed25519) account this is a raw EdDSA signature over the message,
 /// returned base58-encoded (matching Go accountSignMessage). `Keys` carries the

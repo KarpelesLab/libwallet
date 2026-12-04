@@ -83,6 +83,7 @@ export 'src/models/remote_key_session.dart'
     show RemoteKeySession, RemoteKeyValidation;
 export 'src/models/wallet_backup.dart' show WalletBackupEntry;
 export 'src/models/wallet_secret.dart' show WalletSecret;
+export 'src/models/account_private_key.dart' show AccountPrivateKey;
 export 'src/models/device_transfer.dart'
     show DeviceTransferSession, DeviceShareEntry, DeviceTransferImportResult;
 export 'src/models/nft_listing.dart' show NftListing;

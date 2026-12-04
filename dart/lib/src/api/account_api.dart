@@ -3,7 +3,9 @@ import 'dart:typed_data';
 
 import '../client/transport.dart';
 import '../models/account.dart';
+import '../models/account_private_key.dart';
 import '../models/asset.dart';
+import '../models/key_description.dart';
 import '../models/signed_message.dart';
 
 /// Account CRUD and management.
@@ -193,6 +195,26 @@ class AccountApi {
       'Keys': keys,
     });
     return SignedMessage.fromJson(Map<String, dynamic>.from(data as Map));
+  }
+
+  /// Reveal the private key of one Solana, Ethereum or Tron account of a seed
+  /// (mnemonic) wallet — the default account or a derived one — without
+  /// exposing the wallet's recovery phrase: libwallet derives the key at the
+  /// account's path and returns only that. The key is checked against the
+  /// account's address before it is returned.
+  ///
+  /// [keys] is the wallet's single unlock [KeyDescription] (typically the
+  /// Password used at import). MPC wallets, wallets imported from a private
+  /// key (use `WalletApi.exportSecret`) and bitcoin accounts are refused.
+  /// Gate this behind an explicit user confirmation.
+  Future<AccountPrivateKey> exportPrivateKey(
+    String id, {
+    required List<KeyDescription> keys,
+  }) async {
+    final data = await _conn.request('Account/$id:exportPrivateKey', 'POST', {
+      'Keys': keys.map((k) => k.toJson()).toList(),
+    });
+    return AccountPrivateKey.fromJson(Map<String, dynamic>.from(data as Map));
   }
 
   /// Sign a serialized Solana transaction (legacy or v0, e.g. a swap or dApp

@@ -1990,14 +1990,7 @@ pub fn export_secret(env: &Env, wallet_id: &str, unlock: &[(String, String)]) ->
         return Err(Error::Env("only a single-key imported wallet has a secret to export (MPC wallets have none)".into()));
     }
     let wk = &wallet.keys[0];
-    let secret = unlock.first().map(|(_, s)| s.as_str()).unwrap_or("");
-    let payload = if wk.kind == "Plain" {
-        keystore::open(&wk.data, []).map_err(|e| Error::Env(e.to_string()))?
-    } else {
-        let xid: Xuid = wk.id.parse().map_err(|e| Error::Env(format!("bad walletkey id: {e}")))?;
-        let unlock_key = resolve_unlock_key(&wk.kind, secret, xid.uuid().as_bytes(), &wk.key, &wk.data)?;
-        keystore::open(&wk.data, [unlock_key]).map_err(|e| Error::Env(e.to_string()))?
-    };
+    let payload = open_single_share(wk, unlock)?;
     let hex = |b: &[u8]| format!("0x{}", hex_bytes(b));
 
     match wk.schema.as_str() {
@@ -2070,6 +2063,110 @@ pub fn export_secret(env: &Env, wallet_id: &str, unlock: &[(String, String)]) ->
             }))
         }
         other => Err(Error::Env(format!("wallet key schema {other:?} has no exportable secret"))),
+    }
+}
+
+/// Decrypt a single-key wallet's one share with the first `unlock` secret
+/// (Plain shares need none).
+fn open_single_share(wk: &WalletKey, unlock: &[(String, String)]) -> Result<Vec<u8>> {
+    if wk.kind == "Plain" {
+        return keystore::open(&wk.data, []).map_err(|e| Error::Env(e.to_string()));
+    }
+    let secret = unlock.first().map(|(_, s)| s.as_str()).unwrap_or("");
+    let xid: Xuid = wk.id.parse().map_err(|e| Error::Env(format!("bad walletkey id: {e}")))?;
+    let unlock_key = resolve_unlock_key(&wk.kind, secret, xid.uuid().as_bytes(), &wk.key, &wk.data)?;
+    keystore::open(&wk.data, [unlock_key]).map_err(|e| Error::Env(e.to_string()))
+}
+
+/// `Account:exportPrivateKey` — reveal the private key of ONE account of a
+/// mnemonic (seed) wallet, without the recovery phrase: the seed is decrypted
+/// and used here only to derive the key at the account's path (the same key
+/// signing uses — its IL tweak too on secp), and the result is checked
+/// against the account's stored public key before it is returned.
+/// - solana → `{type:"privateKey", curve:"ed25519", format:"keypair",
+///   privateKey: base58(seed ‖ pubkey), address, path}` (Phantom / Solflare);
+/// - ethereum → `{type:"privateKey", curve:"secp256k1", format:"hex",
+///   privateKey:"0x…", address, path}` (MetaMask "import account");
+/// - tron → the same key as bare hex, no `0x` (the form TronLink imports).
+///
+/// MPC and private-key wallets are refused (the former hold no single key;
+/// the latter export through `Wallet:exportSecret`).
+pub fn export_account_private_key(
+    env: &Env,
+    account: &crate::models::account::Account,
+    unlock: &[(String, String)],
+) -> Result<serde_json::Value> {
+    use serde_json::json;
+    let wallet = fetch(env, &account.wallet)?.ok_or_else(|| Error::Env("wallet not found".into()))?;
+    if wallet.protocol == "airgap" {
+        return Err(Error::Env("this account's keys live on an air-gapped signer and cannot be exported".into()));
+    }
+    if wallet.keys.len() != 1 || wallet.keys[0].schema != "mnemonic" {
+        return Err(Error::Env(
+            "only accounts of a seed (mnemonic) wallet have a private key to export (MPC wallets have none; use Wallet:exportSecret for an imported private key)".into(),
+        ));
+    }
+    let payload = open_single_share(&wallet.keys[0], unlock)?;
+    let (seed, curve) = mnemonic_share_seed(&payload)?;
+    let stored_pub = b64url_decode(&account.pubkey)?;
+    let mismatch = || Error::Env("derived key does not match the account's public key; refusing to export".into());
+
+    match account.kind.as_str() {
+        "solana" => {
+            if curve != "ed25519" {
+                return Err(Error::Env(format!("solana account on a {curve} seed wallet")));
+            }
+            // Mirrors sign_ed25519_mnemonic: the key at the account path, no IL.
+            let key = mnemonic_key_at(&seed, &curve, &account.path)?;
+            let pk = purecrypto::ec::Ed25519PrivateKey::from_bytes(key).public_key().to_bytes();
+            if pk[..] != stored_pub[..] {
+                return Err(mismatch());
+            }
+            let mut kp = key.to_vec();
+            kp.extend_from_slice(&pk);
+            Ok(json!({
+                "type": "privateKey",
+                "curve": "ed25519",
+                "format": "keypair",
+                "privateKey": bs58::encode(kp).into_string(),
+                "address": account.address,
+                "path": account.path,
+            }))
+        }
+        "ethereum" | "tron" => {
+            if curve != "secp256k1" {
+                return Err(Error::Env(format!("{} account on a {curve} seed wallet", account.kind)));
+            }
+            use purecrypto::ec::secp256k1::{ProjectivePoint, Scalar};
+            // Mirrors dkls_sign_digest_at: the key at the account path, plus
+            // the account's IL tweak (zero when Null).
+            let node = mnemonic_key_at(&seed, &curve, &account.path)?;
+            let mut sk = Scalar::from_bytes_be(&node).map_err(|_| Error::Env("derived key out of range".into()))?;
+            if let Some(il) = account.il.as_str() {
+                sk = sk.add(&Scalar::from_bytes_be_reduce(&il_decimal_to_32(il)?));
+            }
+            if bool::from(sk.is_zero()) {
+                return Err(Error::Env("derived key is zero".into()));
+            }
+            let pk = ProjectivePoint::mul_generator(&sk)
+                .to_affine()
+                .ok_or_else(|| Error::Env("derived pubkey is identity".into()))?
+                .to_sec1_compressed();
+            let addr = if account.kind == "tron" { crate::hdderive::tron_address(&pk) } else { crate::hdderive::evm_address(&pk) }
+                .map_err(|e| Error::Env(e.to_string()))?;
+            if pk[..] != stored_pub[..] || !addr.eq_ignore_ascii_case(&account.address) {
+                return Err(mismatch());
+            }
+            Ok(json!({
+                "type": "privateKey",
+                "curve": "secp256k1",
+                "format": "hex",
+                "privateKey": format!("{}{}", if account.kind == "tron" { "" } else { "0x" }, hex_bytes(&sk.to_bytes_be())),
+                "address": account.address,
+                "path": account.path,
+            }))
+        }
+        other => Err(Error::Env(format!("exportPrivateKey supports solana, ethereum and tron accounts, not {other}"))),
     }
 }
 
