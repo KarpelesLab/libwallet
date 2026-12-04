@@ -18,6 +18,9 @@ dependencies:
   ffi: ^2.0.0
   hooks: ^1.0.0
   code_assets: ^1.0.0
+  # SHA-256 for hook/build.dart's native-binary integrity check (already a
+  # transitive dependency through `hooks`).
+  crypto: ^3.0.0
   # AtOnline session is the host's responsibility. We accept it as an
   # argument in createAgentWallet so libwallet doesn't have to manage
   # bearer tokens or refresh — the host already does that.

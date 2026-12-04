@@ -18,17 +18,32 @@ on:
 jobs:
   publish:
     runs-on: ubuntu-latest
-    # 45-minute cap — far above the ~5-8 min a healthy publish takes,
-    # but tight enough that a hung `dart pub publish --force` doesn't
-    # burn the GitHub Actions 6-hour job ceiling before anyone notices.
-    # The per-attempt timeout below handles the same hang at a finer
-    # granularity (15 min × 3 attempts), this is the backstop.
-    timeout-minutes: 45
+    # 100-minute cap: up to 80 min waiting for the Build workflow's
+    # release assets (it takes ~40 min), plus the ~5-8 min a healthy
+    # publish takes. Still tight enough that a hung `dart pub publish
+    # --force` doesn't burn the GitHub Actions 6-hour job ceiling before
+    # anyone notices. The per-attempt timeout below handles the same hang
+    # at a finer granularity, this is the backstop.
+    timeout-minutes: 100
     # Wait for the native library release to be created with all binaries,
     # otherwise the Dart package's hook/build.dart would fail on install.
     needs: []
     permissions:
+      contents: read    # gh release view/download
       id-token: write   # Required for OIDC authentication with pub.dev
+    env:
+      # Every asset the Build workflow's release job uploads
+      # (.github/workflows/build.yml). Keep in sync with it.
+      EXPECTED_ASSETS: >-
+        liblibwallet-linux-x64.so
+        liblibwallet-macos-arm64.dylib
+        liblibwallet-macos-x64.dylib
+        liblibwallet-ios-arm64.a
+        liblibwallet-iossimulator-arm64.a
+        liblibwallet-iossimulator-x64.a
+        liblibwallet-android-arm64.so
+        liblibwallet-android-x64.so
+        liblibwallet-android-arm.so
     steps:
       - uses: actions/checkout@v6
         with:
@@ -38,9 +53,12 @@ jobs:
           ref: ${{ github.event.inputs.tag || github.ref }}
 
       # Two SDKs needed:
-      # - subosito/flutter-action installs Flutter (required because
-      #   `flutter.plugin.platforms` in pubspec.yaml pulls in the
-      #   Flutter SDK as a hard dependency for `dart pub get`).
+      # - Flutter (required because `flutter.plugin.platforms` in
+      #   pubspec.yaml pulls in the Flutter SDK as a hard dependency for
+      #   `dart pub get`). Installed by hand from the official release
+      #   archive (SHA-256 checked against Google's release manifest)
+      #   rather than via subosito/flutter-action, so no third-party
+      #   action beyond setup-dart runs in this id-token: write job.
       # - dart-lang/setup-dart wires the OIDC ↔ pub.dev credential
       #   plumbing that `dart pub publish` reads from. Flutter's
       #   bundled Dart does not do this, and without it `dart pub
@@ -48,10 +66,29 @@ jobs:
       #   auth flow that GitHub Actions has no terminal to provide.
       # Order matters: setup-dart runs second so its Dart binary wins
       # on PATH and the credentials it set up are the active ones.
-      - uses: subosito/flutter-action@v2
-        with:
-          channel: stable
-      - uses: dart-lang/setup-dart@v1
+      # FLUTTER_ROOT is how the standalone `dart pub` finds the Flutter SDK.
+      - name: Install Flutter SDK (stable)
+        run: |
+          set -euo pipefail
+          manifest=https://storage.googleapis.com/flutter_infra_release/releases/releases_linux.json
+          curl -fsSL "$manifest" -o "$RUNNER_TEMP/releases.json"
+          read -r archive sha < <(jq -r '
+            .current_release.stable as $h
+            | [.releases[] | select(.hash == $h and .channel == "stable"
+                                    and (.dart_sdk_arch // "x64") == "x64")][0]
+            | "\(.archive) \(.sha256)"' "$RUNNER_TEMP/releases.json")
+          if [ -z "$archive" ] || [ "$archive" = null ] || [ -z "$sha" ] || [ "$sha" = null ]; then
+            echo "Could not resolve the current stable Flutter archive"; exit 1
+          fi
+          base=$(jq -r .base_url "$RUNNER_TEMP/releases.json")
+          echo "Flutter archive: $archive"
+          curl -fsSL "$base/$archive" -o "$RUNNER_TEMP/flutter.tar.xz"
+          echo "$sha  $RUNNER_TEMP/flutter.tar.xz" | sha256sum -c -
+          tar -xJf "$RUNNER_TEMP/flutter.tar.xz" -C "$RUNNER_TEMP"
+          echo "FLUTTER_ROOT=$RUNNER_TEMP/flutter" >> "$GITHUB_ENV"
+          echo "$RUNNER_TEMP/flutter/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/flutter/bin/flutter" --version
+      - uses: dart-lang/setup-dart@2286a0c042b44434fe26d292bbce8d34f7ec662b # v1.8.2
 
       - name: Verify tag matches pubspec version
         working-directory: dart
@@ -89,15 +126,47 @@ jobs:
           TARGET_TAG: ${{ github.event.inputs.tag || github.ref_name }}
         run: |
           # The Build workflow must have already created the GitHub Release
-          # with the native FFI binaries. Poll for the release to exist.
-          for i in {1..60}; do
-            if gh release view "$TARGET_TAG" --json assets --jq '.assets[].name' 2>/dev/null | grep -q 'liblibwallet-'; then
-              echo "Release $TARGET_TAG has binary assets, proceeding"
-              break
+          # with the native FFI binaries. Poll until EVERY expected asset is
+          # there; never publish without them (the Build workflow takes
+          # ~40 min, so allow up to 80 min before giving up).
+          for i in {1..160}; do
+            names=$(gh release view "$TARGET_TAG" --json assets --jq '.assets[].name' 2>/dev/null || true)
+            missing=""
+            for a in $EXPECTED_ASSETS; do
+              grep -qxF "$a" <<<"$names" || missing="$missing $a"
+            done
+            if [ -z "$missing" ]; then
+              echo "Release $TARGET_TAG has all native assets, proceeding"
+              exit 0
             fi
-            echo "Waiting for release $TARGET_TAG binary assets... ($i/60)"
+            echo "Waiting for release $TARGET_TAG assets, missing:$missing ($i/160)"
             sleep 30
           done
+          echo "::error::Release $TARGET_TAG is still missing native assets:$missing"
+          exit 1
+
+      # Pin the release assets' SHA-256 inside the pub.dev package (which is
+      # immutable, unlike GitHub Release assets). hook/build.dart and
+      # ios/libwallet.podspec refuse any download that doesn't match.
+      # Untracked but not gitignored, so `dart pub publish` includes it.
+      - name: Generate native_checksums.json
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TARGET_TAG: ${{ github.event.inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          dl="$RUNNER_TEMP/native-assets"
+          rm -rf "$dl" && mkdir -p "$dl"
+          for a in $EXPECTED_ASSETS; do
+            gh release download "$TARGET_TAG" --pattern "$a" --dir "$dl"
+          done
+          (cd "$dl" && sha256sum $EXPECTED_ASSETS) \
+            | jq -Rn --arg v "${TARGET_TAG#v}" \
+                '{version: $v, assets: ([inputs | capture("^(?<h>[0-9a-f]{64})  (?<n>.+)$") | {(.n): .h}] | add)}' \
+            > dart/native_checksums.json
+          cat dart/native_checksums.json
+          test "$(jq '.assets | length' dart/native_checksums.json)" -eq "$(wc -w <<<"$EXPECTED_ASSETS")"
 
       - name: Install Dart dependencies
         working-directory: dart
