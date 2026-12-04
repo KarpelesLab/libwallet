@@ -47,10 +47,27 @@ pub fn fetch(env: &Env, id: &str) -> Result<Option<Request>> {
     Ok(rows.first().map(|r| row_to_request(r)))
 }
 
+/// The 50 most recent requests, newest first (so a pending prompt is never
+/// hidden behind old, finished ones).
 pub fn list(env: &Env) -> Result<Vec<Request>> {
-    let sql = format!(r#"SELECT {COLS} FROM "Request" ORDER BY "Created" ASC LIMIT 50"#);
+    let sql = format!(r#"SELECT {COLS} FROM "Request" ORDER BY "Created" DESC LIMIT 50"#);
     let rows = env.query(&sql, Vec::new())?;
     Ok(rows.iter().map(|r| row_to_request(r)).collect())
+}
+
+/// How long a finished (accepted / rejected / timed-out) request is kept.
+pub const FINISHED_RETENTION_SECS: i64 = 7 * 24 * 60 * 60;
+
+/// Delete finished requests last updated more than [`FINISHED_RETENTION_SECS`]
+/// ago. Pending / processing rows are never touched. (Timestamps are
+/// fixed-width RFC3339 UTC, so they compare as text.)
+pub fn prune_finished(env: &Env) -> Result<()> {
+    let cutoff = crate::db::unix_to_rfc3339(chrono::Utc::now().timestamp() - FINISHED_RETENTION_SECS);
+    env.exec(
+        r#"DELETE FROM "Request" WHERE "Status" IN ('accepted', 'rejected', 'timedout') AND "Updated" < ?1"#,
+        vec![SqlValue::Text(cutoff)],
+    )
+    .map(|_| ())
 }
 
 /// Insert or replace a request row (keyed on `Id`).
@@ -112,5 +129,45 @@ fn row_to_request(row: &[SqlValue]) -> Request {
         result: opt_json(7),
         created: text(8),
         updated: text(9),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(id: &str, status: &str, stamp: &str) -> Request {
+        Request { id: id.into(), kind: "test".into(), status: status.into(), created: stamp.into(), updated: stamp.into(), ..Default::default() }
+    }
+
+    /// The list is newest first, so 50 old rows cannot hide a new request.
+    #[test]
+    fn list_is_newest_first() {
+        let env = Env::init_memory().unwrap();
+        init(&env).unwrap();
+        for i in 0..60 {
+            save(&env, &row(&format!("req-old-{i:02}"), "accepted", &format!("2026-01-01T00:00:{i:02}.000000000Z"))).unwrap();
+        }
+        save(&env, &row("req-new", "pending", &crate::now_rfc3339())).unwrap();
+        let listed = list(&env).unwrap();
+        assert_eq!(listed.len(), 50);
+        assert_eq!(listed[0].id, "req-new");
+        assert_eq!(listed[1].id, "req-old-59");
+    }
+
+    /// Pruning drops only finished rows past the retention period.
+    #[test]
+    fn prune_drops_only_old_finished_rows() {
+        let env = Env::init_memory().unwrap();
+        init(&env).unwrap();
+        let old = "2020-01-01T00:00:00.000000000Z";
+        for status in ["accepted", "rejected", "timedout", "pending", "processing"] {
+            save(&env, &row(&format!("old-{status}"), status, old)).unwrap();
+        }
+        save(&env, &row("new-accepted", "accepted", &crate::now_rfc3339())).unwrap();
+        prune_finished(&env).unwrap();
+        let mut left: Vec<String> = list(&env).unwrap().into_iter().map(|r| r.id).collect();
+        left.sort();
+        assert_eq!(left, ["new-accepted", "old-pending", "old-processing"]);
     }
 }

@@ -54,6 +54,8 @@ fn run_with_timeout(env: &Env, mut req: Request, timeout: Duration) -> Result<Re
         req.created = now.clone();
     }
     req.updated = now;
+    // Old finished requests are history nobody reads; keep the table small.
+    let _ = request::prune_finished(env);
     request::save(env, &req).map_err(ApiError::internal)?;
 
     let rx = env.request_register(&req.id);

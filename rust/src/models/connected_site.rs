@@ -52,7 +52,9 @@ pub fn list(env: &Env, host: Option<&str>) -> Result<Vec<ConnectedSite>> {
     match host {
         Some(h) => for_host(env, h),
         None => {
-            let sql = format!(r#"SELECT {COLS} FROM "ConnectedSite" ORDER BY "Created" ASC LIMIT 50"#);
+            // Newest first: a just-approved connection is never cut off by the
+            // limit behind older ones.
+            let sql = format!(r#"SELECT {COLS} FROM "ConnectedSite" ORDER BY "Created" DESC LIMIT 50"#);
             let rows = env.query(&sql, Vec::new())?;
             Ok(rows.iter().map(|r| row_to_conn(r)).collect())
         }
