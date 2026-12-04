@@ -219,9 +219,15 @@ class FfiTransport implements Transport {
     });
 
     final reqPtr = reqJson.toNativeUtf8();
-    _requestFn(
-        _handle, reqPtr, _responseCallable.nativeFunction, id);
-    malloc.free(reqPtr);
+    try {
+      _requestFn(_handle, reqPtr, _responseCallable.nativeFunction, id);
+    } finally {
+      // The request may carry a private key, password or mnemonic: wipe the
+      // native copy (including its NUL terminator) before freeing it.
+      final len = reqPtr.length + 1;
+      reqPtr.cast<Uint8>().asTypedList(len).fillRange(0, len, 0);
+      malloc.free(reqPtr);
+    }
 
     return controller.stream;
   }
@@ -267,13 +273,27 @@ class FfiTransport implements Transport {
 
   /// Response callback — called from Go goroutine via NativeCallable.listener
   void _onResponse(Pointer<Utf8> jsonPtr, int userData) {
-    final jsonStr = jsonPtr.toDartString();
-    _freeFn(jsonPtr); // Free the C string allocated by Go
+    final String jsonStr;
+    try {
+      jsonStr = jsonPtr.toDartString();
+    } catch (e) {
+      _failPending(userData, e);
+      return;
+    } finally {
+      _freeFn(jsonPtr); // Free the C string allocated by Go
+    }
 
     if (_disposed) return; // Ignore callbacks after dispose
 
-    final json = jsonDecode(jsonStr) as Map<String, dynamic>;
-    final resp = LibwalletResponse.fromJson(json);
+    final LibwalletResponse resp;
+    try {
+      final json = jsonDecode(jsonStr) as Map<String, dynamic>;
+      resp = LibwalletResponse.fromJson(json);
+    } catch (e) {
+      // A malformed envelope must not leave the request's stream open forever.
+      _failPending(userData, e);
+      return;
+    }
 
     final controller = _pending[userData];
     if (controller == null) return;
@@ -287,21 +307,40 @@ class FfiTransport implements Transport {
     }
   }
 
+  /// Complete request [id]'s stream with [error], if it is still pending.
+  void _failPending(int id, Object error) {
+    if (_disposed) return;
+    final controller = _pending.remove(id);
+    if (controller == null) return;
+    controller.addError(LibwalletException(
+        message: 'Malformed response from libwallet: $error', code: '-1'));
+    controller.close();
+  }
+
   /// Event callback — called from Go goroutine via NativeCallable.listener
   void _onEvent(Pointer<Utf8> jsonPtr, int userData) {
-    final jsonStr = jsonPtr.toDartString();
-    _freeFn(jsonPtr);
+    final String jsonStr;
+    try {
+      jsonStr = jsonPtr.toDartString();
+    } catch (_) {
+      return; // Undecodable event: no request to fail, drop it
+    } finally {
+      _freeFn(jsonPtr);
+    }
 
     if (_disposed) return; // Ignore callbacks after dispose
 
-    final json = jsonDecode(jsonStr) as Map<String, dynamic>;
-
     // Events from BroadcastJson have {"result":"event","event":"...","data":{...}}
-    final result = json['result'] as String?;
-    if (result == 'event') {
-      if (!_eventController.isClosed) {
-        _eventController.add(LibwalletEvent.fromJson(json));
-      }
+    final LibwalletEvent event;
+    try {
+      final json = jsonDecode(jsonStr) as Map<String, dynamic>;
+      if (json['result'] != 'event') return;
+      event = LibwalletEvent.fromJson(json);
+    } catch (_) {
+      return; // Malformed event: no request to fail, drop it
+    }
+    if (!_eventController.isClosed) {
+      _eventController.add(event);
     }
     // Ignore non-event messages on the event channel (e.g., responses to
     // the dummy jsonclient requests — the event FD also receives those)
