@@ -547,6 +547,34 @@ fn coldcard_json_over_bbqr_and_generic_encode() {
     LibwalletDestroy(h);
 }
 
+#[test]
+fn private_key_exports_are_refused_and_not_kept_by_the_decoder() {
+    let h = new_env();
+    let private = HdKey { is_private: true, key_data: [[0u8].as_slice(), &[0x11; 32]].concat(), chain_code: Some([0x22; 32]), ..Default::default() };
+    let frames = ur_parts(registry::UR_HDKEY, &cbor::to_bytes(&private.to_cbor()).unwrap(), Some(20), Some(0)).unwrap();
+    assert!(frames.len() > 2);
+    let ctx = request(h, r#"{"path":"Airgap:decoderNew","params":{}}"#);
+    let id = ctx["data"]["Id"].as_str().unwrap().to_string();
+    let mut refused = None;
+    for f in &frames {
+        let r = request(h, &serde_json::json!({ "path": "Airgap:decoderFeed", "params": { "Id": id, "Part": f } }).to_string());
+        assert!(!r.to_string().contains(&"11".repeat(32)), "{r}");
+        if r["result"] != "success" {
+            refused = Some(r);
+            break;
+        }
+    }
+    let refused = refused.expect("the private hdkey was accepted");
+    assert!(refused.to_string().contains("PRIVATE"), "{refused}");
+    // The frames fed before the last one are gone from the cache too.
+    let status = request(h, &serde_json::json!({ "path": "Airgap:decoderStatus", "params": { "Id": id } }).to_string());
+    assert_eq!(status["result"], "success", "{status}");
+    assert_eq!(status["data"]["frames"], 0, "{status}");
+    let one_shot = request(h, &serde_json::json!({ "path": "Airgap:decode", "params": { "Parts": frames } }).to_string());
+    assert_eq!(one_shot["result"], "error", "{one_shot}");
+    LibwalletDestroy(h);
+}
+
 // ── Messages, typed data and Tron ────────────────────────────────────────────
 
 fn secp(path: &str) -> outscript::crypto::secp256k1::SecpPrivateKey {

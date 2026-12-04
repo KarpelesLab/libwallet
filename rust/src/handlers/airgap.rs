@@ -53,7 +53,13 @@ pub fn decoder_feed(env: &Env, params: &Value) -> ApiResult {
     let id = str_param(params, "Id").ok_or_else(|| ApiError::new(400, "Id (decoder context) required"))?;
     let part = str_param(params, "Part").ok_or_else(|| ApiError::new(400, "Part (scanned frame) required"))?;
     let mut ctx = decoder::store_load(env, id).map_err(|e| ApiError::new(404, e.to_string()))?;
-    let prog = ctx.feed(part).map_err(bad)?;
+    let fed = ctx.feed(part);
+    if fed.is_err() && ctx.frames.is_empty() {
+        // A payload refused for carrying secrets empties the context: the
+        // frames cached before the last one must go too.
+        decoder::store_save(env, id, &ctx).map_err(ApiError::internal)?;
+    }
+    let prog = fed.map_err(bad)?;
     decoder::store_save(env, id, &ctx).map_err(ApiError::internal)?;
     let mut j = progress_json(&prog);
     j["Id"] = Value::String(id.to_owned());

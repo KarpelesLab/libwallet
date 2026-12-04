@@ -177,7 +177,12 @@ impl Context {
         }
         // One decode pass with the new frame: rejects a frame from another
         // UR/BBQr before storing it, and yields the progress to return.
-        let (prog, _) = self.decode_inner(Some(kind), Some(&normalized))?;
+        let (prog, payload) = self.decode_inner(Some(kind), Some(&normalized))?;
+        if payload.as_ref().is_some_and(carries_secret) {
+            // Neither returned nor kept: the frames already held go too.
+            *self = Context::new();
+            return Err(Error::Env("the scanned payload contains a PRIVATE key or seed: refused and discarded — a signer must only ever show public keys".into()));
+        }
         self.kind = Some(kind);
         self.complete = prog.complete;
         self.frames.push(normalized);
@@ -287,6 +292,33 @@ impl Context {
             }
         }
     }
+}
+
+/// Whether a reassembled payload holds secret key material: a key export
+/// with an `is-private` hdkey, a seed UR, or text carrying an extended
+/// private key (any SLIP-132 version) or a BIP-39 mnemonic.
+fn carries_secret(payload: &Payload) -> bool {
+    match payload {
+        Payload::Ur { ur_type, cbor } => match ur_type.as_str() {
+            "crypto-seed" | "seed" | "crypto-bip39" | "bip39" => true,
+            super::registry::UR_BYTES => outscript::bcur::cbor_to_bytes(cbor).ok().and_then(|b| std::str::from_utf8(b).ok()).is_some_and(text_has_secret),
+            t => super::registry::carries_private_key(t, cbor),
+        },
+        Payload::Bbqr { data, .. } => std::str::from_utf8(data).is_ok_and(text_has_secret),
+        Payload::Raw(text) => text_has_secret(text),
+    }
+}
+
+fn text_has_secret(text: &str) -> bool {
+    if crate::bip39::mnemonic_to_entropy(&text.trim().to_lowercase()).is_ok() {
+        return true;
+    }
+    // An extended key: 82 base58 bytes, checksummed, whose key field is
+    // `0x00 ‖ k` (a private key) rather than a compressed point.
+    text.split(|c: char| !c.is_ascii_alphanumeric()).filter(|t| (100..120).contains(&t.len())).any(|t| {
+        let Ok(data) = bs58::decode(t).into_vec() else { return false };
+        data.len() == 82 && data[45] == 0 && purecrypto::hash::sha256(&purecrypto::hash::sha256(&data[..78]))[..4] == data[78..]
+    })
 }
 
 fn pct(received: usize, expected: usize, complete: bool) -> u8 {
@@ -501,5 +533,43 @@ mod tests {
         assert!(p.complete);
         assert_eq!(p.kind, Some(Kind::Raw));
         assert!(ctx.feed("something else").is_err());
+    }
+
+    #[test]
+    fn payloads_with_private_keys_are_refused_and_dropped() {
+        use super::super::registry::{self, HdKey};
+        let private = HdKey { is_private: true, key_data: [[0u8].as_slice(), &[0x11; 32]].concat(), chain_code: Some([0x22; 32]), ..Default::default() };
+        let cbor = super::super::cbor::to_bytes(&private.to_cbor()).unwrap();
+        // Several parts: the ones fed before completion are dropped as well.
+        let parts = super::super::ur_parts(registry::UR_HDKEY, &cbor, Some(20), Some(0)).unwrap();
+        assert!(parts.len() > 2);
+        let mut ctx = Context::new();
+        let mut refused = false;
+        for p in &parts {
+            match ctx.feed(p) {
+                Ok(prog) => assert!(!prog.complete && prog.payload.is_none()),
+                Err(e) => {
+                    assert!(e.to_string().contains("PRIVATE"), "{e}");
+                    refused = true;
+                    break;
+                }
+            }
+        }
+        assert!(refused);
+        assert!(ctx.frames.is_empty() && ctx.kind.is_none());
+        assert!(decode_all(&parts).is_err());
+        // Never echoed by the describer either.
+        let j = registry::describe(registry::UR_HDKEY, &cbor);
+        assert!(j["key"].is_null() && j["chainCode"].is_null() && j["isPrivate"] == true, "{j}");
+        let public = HdKey { is_private: false, ..private.clone() };
+        assert!(registry::describe(registry::UR_HDKEY, &super::super::cbor::to_bytes(&public.to_cbor()).unwrap())["key"].is_string());
+
+        // An extended private key or a mnemonic as text.
+        let xprv = "xprv9s21ZrQH143K3QTDL4LXw2F7HEK3wJUD2nW2nRk4stbPy6cq3jPPqjiChkVvvNKmPGJxWUtg6LnF5kejMRNNU3TGtRBeJgk33yuGBxrMPHi";
+        assert!(Context::new().feed(xprv).is_err());
+        assert!(Context::new().feed(&format!("{{\"xfp\":\"0F056943\",\"xprv\":\"{xprv}\"}}")).is_err());
+        assert!(Context::new().feed("ABANDON abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about").is_err());
+        let bytes = outscript::bcur::bytes_to_cbor(xprv.as_bytes());
+        assert!(decode_all(&super::super::ur_parts("bytes", &bytes, None, None).unwrap()).is_err());
     }
 }

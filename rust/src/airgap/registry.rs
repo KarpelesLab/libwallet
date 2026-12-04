@@ -749,9 +749,11 @@ fn fp_hex(fp: u32) -> String {
 }
 
 fn hdkey_json(k: &HdKey) -> serde_json::Value {
+    // A private hdkey's key and chain code are secrets: never echoed.
+    let public = !k.is_private;
     serde_json::json!({
-        "key": format!("0x{}", super::hex(&k.key_data)),
-        "chainCode": k.chain_code.map(|c| format!("0x{}", super::hex(&c))),
+        "key": public.then(|| format!("0x{}", super::hex(&k.key_data))),
+        "chainCode": k.chain_code.filter(|_| public).map(|c| format!("0x{}", super::hex(&c))),
         "curve": if k.is_ed25519() { "ed25519" } else { "secp256k1" },
         "coinType": k.coin_type(),
         "origin": k.origin.as_ref().map(|o| o.to_string()),
@@ -763,6 +765,19 @@ fn hdkey_json(k: &HdKey) -> serde_json::Value {
         "isMaster": k.is_master,
         "isPrivate": k.is_private,
     })
+}
+
+/// Whether a UR body is a key export (hdkey, account or multi-accounts)
+/// holding an hdkey flagged `is-private`: secret key material, which a signer
+/// never shows and nothing here keeps or echoes.
+pub fn carries_private_key(ur_type: &str, cbor_bytes: &[u8]) -> bool {
+    let Ok(v) = cbor::from_bytes(cbor_bytes) else { return false };
+    match ur_type {
+        UR_HDKEY => HdKey::from_cbor(&v).is_ok_and(|k| k.is_private),
+        UR_ACCOUNT => CryptoAccount::from_cbor(&v).is_ok_and(|a| a.outputs.iter().any(|o| o.key.is_private)),
+        UR_MULTI_ACCOUNTS => MultiAccounts::from_cbor(&v).is_ok_and(|m| m.keys.iter().any(|k| k.is_private)),
+        _ => false,
+    }
 }
 
 /// A JSON rendering of a UR body by type — structured for the types we know,
