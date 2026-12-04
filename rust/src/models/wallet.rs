@@ -1226,8 +1226,26 @@ pub fn restore_entry(env: &Env, data_b64url: &str) -> Result<String> {
     }
     if let Some(existing) = fetch(env, &id)? {
         // Already present — idempotent restore, but still bring back any
-        // backed-up account missing here.
-        restore_accounts(env, &existing, &wj)?;
+        // backed-up account missing here. The blob is untrusted and the stored
+        // row is the authority: a blob whose group key differs is not this
+        // wallet's backup and is refused, and accounts are only merged from a
+        // blob naming the very shares this device holds (an older backup from
+        // before a reshare/promote is left alone). Accounts are then checked
+        // against the STORED wallet, and seed-derived accounts of a mnemonic
+        // wallet — which cannot be checked without the seed — are not merged.
+        if s("Pubkey") != existing.pubkey || s("Chaincode") != existing.chaincode || s("Curve") != existing.curve {
+            return Err(Error::Env(format!("backup of wallet {id} does not match the wallet already on this device")));
+        }
+        let blob_keys: Vec<&str> = wj
+            .get("Keys")
+            .and_then(|k| k.as_array())
+            .map(|ks| ks.iter().map(|k| k.get("Id").and_then(|v| v.as_str()).unwrap_or("")).collect())
+            .unwrap_or_default();
+        let same_keys = blob_keys.len() == existing.keys.len()
+            && existing.keys.iter().all(|k| blob_keys.contains(&k.id.as_str()));
+        if same_keys {
+            restore_accounts(env, &existing, &wj, true)?;
+        }
         return Ok(id);
     }
     // The backup / transfer blob is untrusted input. Every key row is bound to
@@ -1279,20 +1297,21 @@ pub fn restore_entry(env: &Env, data_b64url: &str) -> Result<String> {
         keys,
     };
     persist(env, &w)?;
-    restore_accounts(env, &w, &wj)?;
+    restore_accounts(env, &w, &wj, false)?;
     Ok(id)
 }
 
 /// Recreate the accounts listed in a backup's `Accounts` (absent from backups
-/// made before it was added; those restore the wallet alone).
-fn restore_accounts(env: &Env, w: &Wallet, wj: &serde_json::Value) -> Result<()> {
+/// made before it was added; those restore the wallet alone). `merge`: `w`
+/// was already on this device (see [`crate::models::account::restore`]).
+fn restore_accounts(env: &Env, w: &Wallet, wj: &serde_json::Value, merge: bool) -> Result<()> {
     let Some(list) = wj.get("Accounts").and_then(|a| a.as_array()) else {
         return Ok(());
     };
     for a in list {
         let backed: crate::models::account::Account =
             serde_json::from_value(a.clone()).map_err(|e| Error::Env(format!("bad backed-up account: {e}")))?;
-        crate::models::account::restore(env, w, &backed)?;
+        crate::models::account::restore(env, w, &backed, merge)?;
     }
     Ok(())
 }

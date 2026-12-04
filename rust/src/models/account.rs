@@ -199,30 +199,17 @@ fn create_from_seed(env: &Env, wallet: &crate::models::wallet::Wallet, name: &st
         return Err(Error::Env(format!("{typ} account requires {need_curve} wallet, got {}", wallet.curve)));
     }
 
-    let (pubkey_b64, chaincode_b64, address, uri) = match typ {
+    let (pk, cc): (Vec<u8>, Vec<u8>) = match typ {
         "solana" => {
             let pk = crate::hdderive::derive_pubkey_for_path(seed, "ed25519", &path).map_err(|e| Error::Env(e.to_string()))?;
-            let addr = bs58::encode(&pk).into_string();
-            (b64url(&pk), wallet.chaincode.clone(), addr.clone(), format!("solana:{addr}"))
+            (pk, Vec::new())
         }
-        "ethereum" | "tron" => {
+        _ => {
             let (pk, cc) = seed_secp_node(seed, &path)?;
-            let addr = account_address(typ, &pk)?;
-            (b64url(&pk), b64url(&cc), addr.clone(), format!("{typ}:{addr}"))
+            (pk.to_vec(), cc.to_vec())
         }
-        "bitcoin" => {
-            // The BIP-84 account root; the display address is its first receive
-            // address m/0/0, encoded for the current bitcoin-family network when
-            // one is selected, else mainnet-BTC P2PKH.
-            let (root, cc) = seed_secp_node(seed, &path)?;
-            let addr = bitcoin_current_address(env, &root, &cc).unwrap_or_else(|| {
-                let child = crate::hdderive::derive_pub(&root, &cc, &[0, 0]).unwrap_or(root);
-                outscript::address::encode_base58_addr(0x00, &outscript::hash::hash160(&child))
-            });
-            (b64url(&root), b64url(&cc), addr.clone(), format!("bitcoin:{addr}"))
-        }
-        other => return Err(Error::Env(format!("unsupported account type {other}"))),
     };
+    let (pubkey_b64, chaincode_b64, address, uri) = seed_account_public(env, wallet, typ, &pk, &cc)?;
 
     let now = crate::now_rfc3339();
     let account = Account {
@@ -243,6 +230,90 @@ fn create_from_seed(env: &Env, wallet: &crate::models::wallet::Wallet, name: &st
     };
     persist(env, &account)?;
     Ok(account)
+}
+
+/// The public fields `(pubkey, chaincode, address, uri)` of a mnemonic
+/// wallet's seed-derived `typ` account whose node is `pk` (+ chain code `cc`,
+/// unused for solana): everything but the key itself follows from it.
+fn seed_account_public(
+    env: &Env,
+    wallet: &crate::models::wallet::Wallet,
+    typ: &str,
+    pk: &[u8],
+    cc: &[u8],
+) -> Result<(String, String, String, String)> {
+    Ok(match typ {
+        "solana" => {
+            if pk.len() != 32 {
+                return Err(Error::Env("solana account key must be 32 bytes".into()));
+            }
+            let addr = bs58::encode(pk).into_string();
+            (b64url(pk), wallet.chaincode.clone(), addr.clone(), format!("solana:{addr}"))
+        }
+        "ethereum" | "tron" => {
+            let addr = account_address(typ, pk)?;
+            (b64url(pk), b64url(cc), addr.clone(), format!("{typ}:{addr}"))
+        }
+        "bitcoin" => {
+            // The BIP-84 account root; the display address is its first receive
+            // address m/0/0, encoded for the current bitcoin-family network when
+            // one is selected, else mainnet-BTC P2PKH.
+            let root: [u8; 33] = pk.try_into().map_err(|_| Error::Env("bitcoin account key must be 33 bytes".into()))?;
+            if cc.len() != 32 {
+                return Err(Error::Env("bitcoin account chain code must be 32 bytes".into()));
+            }
+            let child = crate::hdderive::derive_pub(&root, cc, &[0, 0]).map_err(|e| Error::Env(e.to_string()))?;
+            let addr = bitcoin_current_address(env, &root, cc)
+                .unwrap_or_else(|| outscript::address::encode_base58_addr(0x00, &outscript::hash::hash160(&child)));
+            (b64url(&root), b64url(cc), addr.clone(), format!("bitcoin:{addr}"))
+        }
+        other => return Err(Error::Env(format!("unsupported account type {other}"))),
+    })
+}
+
+/// A backed-up seed-derived account of mnemonic `wallet`, rebuilt from its
+/// public key (see [`restore`]): standard path, Null IL, and an address that
+/// is recomputed from the key rather than taken from the backup.
+fn seed_account_from_backup(env: &Env, wallet: &crate::models::wallet::Wallet, backed: &Account) -> Result<Account> {
+    let bad = |why: &str| Error::Env(format!("backed-up account {} {why}", backed.id));
+    let path = mnemonic_account_path(&backed.kind, backed.index)
+        .ok_or_else(|| Error::Env(format!("unsupported account type {}", backed.kind)))?;
+    if backed.path != path {
+        return Err(bad(&format!("is not at its standard seed path {path:?}")));
+    }
+    if !backed.il.is_null() {
+        return Err(bad("carries a tweak on a seed-derived path"));
+    }
+    let need_curve = if backed.kind == "solana" { "ed25519" } else { "secp256k1" };
+    if wallet.curve != need_curve {
+        return Err(bad(&format!("requires a {need_curve} wallet, got {}", wallet.curve)));
+    }
+    let pk = b64url_decode(&backed.pubkey)?;
+    let cc = if backed.kind == "solana" { Vec::new() } else { b64url_decode(&backed.chaincode)? };
+    let (pubkey, chaincode, address, uri) = seed_account_public(env, wallet, &backed.kind, &pk, &cc)?;
+    // A bitcoin display address follows the current network; the others are
+    // fixed by the key, so a backup naming another one was altered.
+    if backed.kind != "bitcoin" && backed.address != address {
+        return Err(bad("does not match its own key"));
+    }
+    let name = if backed.name.is_empty() { format!("Account {}", backed.index + 1) } else { backed.name.clone() };
+    let now = crate::now_rfc3339();
+    Ok(Account {
+        id: backed.id.clone(),
+        wallet: wallet.id.clone(),
+        name,
+        index: backed.index,
+        kind: backed.kind.clone(),
+        curve: need_curve.to_owned(),
+        path,
+        address,
+        uri,
+        pubkey,
+        chaincode,
+        il: Value::Null,
+        created: now.clone(),
+        updated: now,
+    })
 }
 
 /// The address of a compressed secp256k1 key for an `ethereum` (EIP-55) or
@@ -477,20 +548,31 @@ fn derive(
 
 /// Recreate a backed-up account of `wallet` (from a `Wallet:backup` entry's
 /// `Accounts`), keeping its id, name, type, index and path. Returns `false`
-/// when it is already present (same id, or the same type + index). On a
-/// group-key wallet the address is re-derived from the wallet and must match
-/// the backup; a mnemonic wallet's accounts derive from the sealed seed (hardened
-/// paths), so their public fields are taken from the backup as-is — signing
-/// re-derives the key at `path` either way.
-pub fn restore(env: &Env, wallet: &crate::models::wallet::Wallet, backed: &Account) -> Result<bool> {
+/// when it is already present (same id, or the same type + index).
+///
+/// The backup is untrusted. An account on a non-hardened (or null) path is
+/// re-derived from `wallet`'s group key and must match the backup. A mnemonic
+/// wallet's seed-derived accounts sit at hardened paths, which can't be
+/// re-derived without the seed: those must be at their standard
+/// [`mnemonic_account_path`], and their address is recomputed from their own
+/// public key (an address not matching it is refused), but the key itself is
+/// taken from the backup. That is accepted only when the whole wallet comes
+/// from this backup (`merge == false`); merged into a wallet already on this
+/// device (`merge`) such an account is skipped — it can be derived again with
+/// the wallet's unlock key.
+pub fn restore(env: &Env, wallet: &crate::models::wallet::Wallet, backed: &Account, merge: bool) -> Result<bool> {
     if backed.wallet != wallet.id {
         return Err(Error::Env(format!("backed-up account {} belongs to another wallet", backed.id)));
     }
     if fetch(env, &backed.id)?.is_some() || at_index(env, &wallet.id, &backed.kind, backed.index)?.is_some() {
         return Ok(false);
     }
-    let mut account = if wallet.is_mnemonic() {
-        backed.clone()
+    let seed_derived = wallet.is_mnemonic() && backed.path.contains(['\'', 'h', 'H']);
+    let mut account = if seed_derived {
+        if merge {
+            return Ok(false);
+        }
+        seed_account_from_backup(env, wallet, backed)?
     } else {
         let path = Some(backed.path.as_str()).filter(|p| !p.is_empty() && *p != "m");
         let derived = derive(env, wallet, &backed.name, &backed.kind, backed.index, path)?;
