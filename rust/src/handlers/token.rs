@@ -284,7 +284,9 @@ fn be_u64(word: &[u8]) -> Option<u64> {
 }
 
 fn decode_hex_bytes(s: &str) -> Option<Vec<u8>> {
-    if s.len() % 2 != 0 {
+    // Hex digits only — RPC data is untrusted, and a non-ASCII character
+    // would put the two-byte slices below off a char boundary (a panic).
+    if s.len() % 2 != 0 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
     (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok()).collect()
@@ -447,5 +449,14 @@ mod tests {
         assert_eq!(out["type"], "spl-token");
         assert_eq!(out["decimals"], 6);
         assert_eq!(out["total_supply"], "5000000000");
+    }
+
+    // Non-ASCII RPC data is refused, not sliced mid-character (a panic).
+    #[test]
+    fn decode_hex_bytes_refuses_non_hex() {
+        assert_eq!(decode_hex_bytes("0aFF"), Some(vec![0x0a, 0xff]));
+        for bad in ["\u{e9}\u{e9}", "a\u{e9}b", "+f", "zz", "abc"] {
+            assert_eq!(decode_hex_bytes(bad), None, "{bad:?}");
+        }
     }
 }
