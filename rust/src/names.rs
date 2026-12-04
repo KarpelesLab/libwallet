@@ -60,12 +60,49 @@ fn is_invisible_format_char(c: char) -> bool {
 /// exactly the inputs where hashing the raw string yields a different node
 /// than the name the user reads, i.e. somebody else's registration.
 ///
+/// A label mixing Latin, Greek and Cyrillic letters is refused too: that is
+/// how a homograph (a Cyrillic "о" in an otherwise Latin name) passes for the
+/// name the user meant ([`label_mixes_scripts`]).
+///
 /// What comes back is the string that gets hashed. Plain ASCII and ordinary
 /// Unicode names pass unchanged apart from case; some names valid under
 /// ENSIP-15 (emoji sequences that need a ZWJ or U+FE0F) are refused.
 pub fn normalize_ens_name(name: &str) -> Result<String> {
+    normalize_name("ENS", name)
+}
+
+/// The script of a letter, for the confusable scripts the mixed-script check
+/// covers (0 Latin, 1 Greek, 2 Cyrillic); `None` for anything else (digits,
+/// `-`, `_`, combining marks, other scripts, emoji).
+fn confusable_script(c: char) -> Option<u8> {
+    match u32::from(c) {
+        0x41..=0x5A | 0x61..=0x7A | 0xC0..=0xD6 | 0xD8..=0xF6 | 0xF8..=0x24F | 0x1E00..=0x1EFF
+        | 0x2C60..=0x2C7F | 0xA720..=0xA7FF | 0xAB30..=0xAB6F => Some(0),
+        0x370..=0x3FF | 0x1F00..=0x1FFF => Some(1),
+        0x400..=0x52F | 0x1C80..=0x1C8F | 0x2DE0..=0x2DFF | 0xA640..=0xA69F => Some(2),
+        _ => None,
+    }
+}
+
+/// Whether a label holds letters of more than one of Latin, Greek and
+/// Cyrillic — a conservative stand-in for the ENSIP-15 / UTS #39 confusable
+/// checks, whose tables this crate does not carry.
+pub fn label_mixes_scripts(label: &str) -> bool {
+    let mut seen: Option<u8> = None;
+    for s in label.chars().filter_map(confusable_script) {
+        match seen {
+            Some(prev) if prev != s => return true,
+            _ => seen = Some(s),
+        }
+    }
+    false
+}
+
+/// [`normalize_ens_name`] for a name of the `kind` naming system (the kind
+/// only words the error).
+fn normalize_name(kind: &str, name: &str) -> Result<String> {
     use unicode_normalization::UnicodeNormalization;
-    let bad = |why: &str| Error::Env(format!("unsupported ENS name {name:?}: {why}"));
+    let bad = |why: &str| Error::Env(format!("unsupported {kind} name {name:?}: {why}"));
 
     let trimmed = name.trim();
     if trimmed.is_empty() {
@@ -102,8 +139,23 @@ pub fn normalize_ens_name(name: &str) -> Result<String> {
                 return Err(bad("contains an alternative full stop"));
             }
         }
+        if label_mixes_scripts(label) {
+            return Err(bad("mixes Latin, Greek or Cyrillic letters in one label"));
+        }
     }
     Ok(folded)
+}
+
+/// Normalize a Solana `.sol` name the way [`normalize_ens_name`] does an ENS
+/// one (invisible, bidi, compatibility and mixed-script names refused), and
+/// require a single label under `.sol`.
+pub fn normalize_sns_name(name: &str) -> Result<String> {
+    let name = normalize_name("SNS", name)?;
+    let label = name.strip_suffix(".sol").ok_or_else(|| Error::Env("SNS names must end with .sol".into()))?;
+    if label.is_empty() || label.contains('.') {
+        return Err(Error::Env("SNS supports single-label .sol names only".into()));
+    }
+    Ok(name)
 }
 
 /// EIP-137 namehash of a domain, hashing `name` exactly as given: callers
@@ -211,13 +263,11 @@ fn create_program_address(name_hash: &[u8; 32], parent: &[u8; 32], program: &[u8
 }
 
 /// Resolve a Solana `.sol` name to its owner address (base58), via the SNS
-/// domain PDA + getAccountInfo. Port of Go ResolveSNS.
+/// domain PDA + getAccountInfo. Port of Go ResolveSNS. The name is normalized
+/// first ([`normalize_sns_name`]) and refused when that fails.
 pub fn resolve_sns(rpc_url: &str, name: &str) -> Result<String> {
-    let name = name.trim().to_lowercase();
-    let label = name.strip_suffix(".sol").ok_or_else(|| Error::Env("SNS names must end with .sol".into()))?;
-    if label.is_empty() || label.contains('.') {
-        return Err(Error::Env("SNS supports single-label .sol names only".into()));
-    }
+    let name = normalize_sns_name(name)?;
+    let label = name.strip_suffix(".sol").unwrap_or(&name);
 
     let name_hash = sha256(format!("{SNS_PREFIX}{label}").as_bytes());
     let parent = b58_32(SNS_PARENT)?;
@@ -374,6 +424,26 @@ mod sns_tests {
     #[test]
     fn resolve_sns_rejects_non_sol() {
         assert!(resolve_sns("http://unused", "foo.eth").is_err());
+    }
+
+    #[test]
+    fn sns_names_are_normalized_like_ens() {
+        assert_eq!(normalize_sns_name("  Bonfida.SOL ").unwrap(), "bonfida.sol");
+        assert_eq!(normalize_sns_name("банк.sol").unwrap(), "банк.sol");
+        for bad in [
+            "bon\u{200b}fida.sol", // zero width space
+            "\u{202e}adifnob.sol", // bidi override
+            "bonfida\u{feff}.sol", // BOM
+            "bon\u{ad}fida.sol",   // soft hyphen
+            "\u{ff42}onfida.sol",  // fullwidth b
+            "b\u{43e}nfida.sol",   // Cyrillic o among Latin letters
+            "a.b.sol",
+            ".sol",
+        ] {
+            assert!(normalize_sns_name(bad).is_err(), "{bad:?} must be refused");
+            // Refused before any RPC (an unroutable endpoint proves it).
+            assert!(resolve_sns("http://127.0.0.1:1/", bad).unwrap_err().to_string().contains("SNS"), "{bad:?}");
+        }
     }
 }
 

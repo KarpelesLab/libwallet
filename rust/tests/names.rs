@@ -76,6 +76,10 @@ fn ens_names_are_normalized_before_hashing() {
     assert_eq!(normalize_ens_name("БАНК.eth").unwrap(), "банк.eth");
     assert_eq!(normalize_ens_name("日本.eth").unwrap(), "日本.eth");
     assert_eq!(normalize_ens_name("\u{1F680}.eth").unwrap(), "\u{1F680}.eth");
+    // One script per label; labels may differ, digits and emoji mix freely.
+    assert_eq!(normalize_ens_name("банк.wallet.eth").unwrap(), "банк.wallet.eth");
+    assert_eq!(normalize_ens_name("банк2024.eth").unwrap(), "банк2024.eth");
+    assert_eq!(normalize_ens_name("ab\u{1F680}.eth").unwrap(), "ab\u{1F680}.eth");
     // Normalizing twice changes nothing.
     for n in ["Foo.ETH", "CAFE\u{301}.eth", "БАНК.eth", "ΟΔΟΣ.eth", "İstanbul.eth"] {
         let once = normalize_ens_name(n).unwrap();
@@ -119,6 +123,9 @@ fn ens_names_that_would_hash_to_someone_elses_node_are_refused() {
         "foo\u{ff0e}eth",      // fullwidth full stop
         "foo\u{2024}eth",      // one dot leader
         "\u{1d400}.eth",       // mathematical bold capital A
+        "vit\u{430}lik.eth",   // Cyrillic a among Latin letters
+        "\u{3bf}pensea.eth",   // Greek omicron among Latin letters
+        "б\u{3b1}нк.eth",      // Greek alpha among Cyrillic letters
     ] {
         assert!(normalize_ens_name(bad).is_err(), "{bad:?} must be refused");
         // …and resolution never reaches the node for it (unroutable RPC).

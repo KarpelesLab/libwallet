@@ -19,9 +19,9 @@ pub fn resolve(_env: &Env, params: &Value) -> ApiResult {
     // stored network RPC (https, or http for localhost only; no internal hosts).
     crate::models::network::validate_rpc_url(rpc).map_err(|e| ApiError::new(400, e.to_string()))?;
     // `name` in the reply is the name as it was actually resolved (trimmed,
-    // lowercased, and for ENS normalized), so the UI shows what was looked up.
+    // lowercased and normalized), so the UI shows what was looked up.
     let (name, address) = if name.trim().to_lowercase().ends_with(".sol") {
-        let name = name.trim().to_lowercase();
+        let name = crate::names::normalize_sns_name(name).map_err(|e| ApiError::new(400, e.to_string()))?;
         let address = crate::names::resolve_sns(rpc, &name).map_err(ApiError::internal)?;
         (name, address)
     } else {
