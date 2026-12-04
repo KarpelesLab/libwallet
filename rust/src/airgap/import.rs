@@ -542,12 +542,16 @@ pub fn account_key_info(env: &Env, account_id: &str) -> Result<Option<AccountKey
     Ok(env.config_get(&format!("airgap:account:{account_id}"))?.and_then(|b| serde_json::from_slice(&b).ok()))
 }
 
+/// Most leaf accounts [`import`] creates per ethereum / tron xpub.
+pub const MAX_ETH_ACCOUNTS: u32 = 100;
+
 /// Options for [`import`].
 #[derive(Debug, Clone, Default)]
 pub struct ImportOptions {
     /// Wallet name; defaults to the device name or "Air-gapped signer".
     pub name: Option<String>,
-    /// How many leaf accounts (…/0/i) to create per ethereum xpub (default 1).
+    /// How many leaf accounts (…/0/i) to create per ethereum xpub (default 1,
+    /// at most [`MAX_ETH_ACCOUNTS`]).
     pub eth_accounts: Option<u32>,
     /// Only import keys whose `path` is in this list (default: all usable).
     pub select_paths: Option<Vec<String>>,
@@ -580,6 +584,9 @@ pub fn import(env: &Env, export: &Export, opts: &ImportOptions) -> Result<Import
     use crate::models::wallet::Wallet;
     use xuid::Xuid;
 
+    if opts.eth_accounts.is_some_and(|n| !(1..=MAX_ETH_ACCOUNTS).contains(&n)) {
+        return Err(Error::Env(format!("EthAccounts must be 1 to {MAX_ETH_ACCOUNTS}")));
+    }
     let usable: Vec<&DiscoveredKey> = export
         .keys
         .iter()
@@ -992,6 +999,12 @@ mod tests {
         assert_eq!(export.keys[3].chain, "unsupported");
         assert!(export.keys[3].reason.as_deref().unwrap().contains("118"));
 
+        // Out-of-range leaf counts are refused before anything is stored.
+        for n in [0, MAX_ETH_ACCOUNTS + 1, u32::MAX] {
+            let e = import(&env, &export, &ImportOptions { eth_accounts: Some(n), ..Default::default() }).unwrap_err().to_string();
+            assert!(e.contains("EthAccounts"), "{e}");
+        }
+        assert!(crate::models::wallet::list(&env).unwrap().is_empty());
         let imported = import(&env, &export, &ImportOptions { eth_accounts: Some(2), ..Default::default() }).unwrap();
         assert_eq!(imported.wallet.name, "Keystone 3 Pro");
         assert_eq!(imported.skipped.len(), 1);

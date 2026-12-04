@@ -70,13 +70,19 @@ pub const DEFAULT_UR_FRAGMENT_LEN: usize = 200;
 /// Default BBQr part size in characters (the BBQr reference uses up to ~2000;
 /// smaller parts scan better off small screens).
 pub const DEFAULT_BBQR_PART_LEN: usize = 1000;
+/// Most redundant UR parts [`ur_parts`] adds, as a multiple of the minimum…
+pub const MAX_EXTRA_UR_PARTS_FACTOR: usize = 10;
+/// …and in absolute terms.
+pub const MAX_EXTRA_UR_PARTS: usize = 1000;
 
 /// Encode `cbor` as UR frames of type `ur_type`, uppercase (QR alphanumeric
 /// mode). A payload that fits `max_fragment_len` is one part; otherwise the
 /// first `fragment_count` parts carry the payload in order and the rest are
 /// fountain mixes so a receiver can finish from whichever frames it catches.
 /// `extra` is how many redundant parts to add beyond the minimum (hosts loop
-/// the returned list as an animated QR; the default is 50% more frames).
+/// the returned list as an animated QR; the default is 50% more frames). It is
+/// capped at [`MAX_EXTRA_UR_PARTS_FACTOR`] times the minimum and at
+/// [`MAX_EXTRA_UR_PARTS`].
 pub fn ur_parts(ur_type: &str, cbor: &[u8], max_fragment_len: Option<usize>, extra: Option<usize>) -> Result<Vec<String>> {
     let frag = max_fragment_len.unwrap_or(DEFAULT_UR_FRAGMENT_LEN).max(10);
     let mut enc = outscript::bcur::Encoder::new(ur_type, cbor, frag).map_err(|e| Error::Env(format!("ur encode: {e}")))?;
@@ -84,7 +90,8 @@ pub fn ur_parts(ur_type: &str, cbor: &[u8], max_fragment_len: Option<usize>, ext
         return Ok(vec![enc.next_part().to_ascii_uppercase()]);
     }
     let n = enc.fragment_count();
-    let total = n + extra.unwrap_or(n.div_ceil(2));
+    let extra = extra.unwrap_or(n.div_ceil(2)).min(n.saturating_mul(MAX_EXTRA_UR_PARTS_FACTOR)).min(MAX_EXTRA_UR_PARTS);
+    let total = n.saturating_add(extra);
     Ok((0..total).map(|_| enc.next_part().to_ascii_uppercase()).collect())
 }
 
@@ -248,6 +255,11 @@ mod tests {
         let n = outscript::bcur::Encoder::new("bytes", &cbor, 50).unwrap().fragment_count();
         assert!(n > 10);
         assert_eq!(parts.len(), n + n.div_ceil(2));
+        // Redundancy is capped: 10× the minimum, and an absolute ceiling.
+        assert_eq!(ur_parts("bytes", &cbor, Some(50), Some(usize::MAX)).unwrap().len(), n + MAX_EXTRA_UR_PARTS_FACTOR * n);
+        let n10 = outscript::bcur::Encoder::new("bytes", &cbor, 10).unwrap().fragment_count();
+        assert!(n10 * MAX_EXTRA_UR_PARTS_FACTOR > MAX_EXTRA_UR_PARTS);
+        assert_eq!(ur_parts("bytes", &cbor, Some(10), Some(usize::MAX)).unwrap().len(), n10 + MAX_EXTRA_UR_PARTS);
         // Decoder finishes from a shuffled subset (drop a few early frames: the
         // fountain mixes make up for them).
         let mut dec = outscript::bcur::Decoder::new();

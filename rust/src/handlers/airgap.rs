@@ -35,7 +35,8 @@ fn str_param<'a>(params: &'a Value, key: &str) -> Option<&'a str> {
 }
 
 fn usize_param(params: &Value, key: &str) -> Option<usize> {
-    params.get(key).and_then(Value::as_u64).map(|n| n as usize)
+    // Saturating, not truncating (usize is 32 bits on wasm): callers clamp.
+    params.get(key).and_then(Value::as_u64).map(|n| usize::try_from(n).unwrap_or(usize::MAX))
 }
 
 fn progress_json(p: &decoder::Progress) -> Value {
@@ -165,7 +166,8 @@ pub fn import_keys(env: &Env, params: &Value) -> ApiResult {
     let export = import::parse(env, &payload).map_err(bad)?;
     let opts = import::ImportOptions {
         name: str_param(params, "Name").map(str::to_owned),
-        eth_accounts: params.get("EthAccounts").and_then(Value::as_u64).map(|n| n as u32),
+        // Out of range (import checks 1..=MAX_ETH_ACCOUNTS) rather than truncated.
+        eth_accounts: params.get("EthAccounts").and_then(Value::as_u64).map(|n| u32::try_from(n).unwrap_or(u32::MAX)),
         select_paths: params.get("Select").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect()),
         ..Default::default()
     };
