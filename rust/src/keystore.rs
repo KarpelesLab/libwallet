@@ -63,8 +63,8 @@ pub fn seed_to_b64url_64(store: &[u8; 64]) -> String {
 /// key it derives to (Go `StoreKey:create`).
 pub fn create_store_key() -> Result<(String, String), KeystoreError> {
     use purecrypto::rng::RngCore;
-    let mut raw = [0u8; 64];
-    purecrypto::rng::OsRng.fill_bytes(&mut raw);
+    let mut raw = Zeroizing::new([0u8; 64]);
+    purecrypto::rng::OsRng.fill_bytes(&mut *raw);
     let store_b64 = seed_to_b64url_64(&raw);
     let pk = store_key_to_ed25519(&store_b64)?;
     let pub_b64 = public_key_to_pkix_b64(&pk.public())?;
@@ -202,14 +202,19 @@ impl PasswordKdf {
         Ok(kdf)
     }
 
-    /// Bounds a share's parameters must sit in (the same Argon2 bounds as a
-    /// vault blob).
+    /// Bounds a share's parameters must sit in. The header is unauthenticated,
+    /// so they are kept tight: wide enough for every set libwallet has sealed
+    /// with ([`Self::LEGACY`], [`Self::V0_5_11`], [`Self::CURRENT`]) plus room
+    /// to raise the cost, narrow enough that a planted header can't make a
+    /// phone or browser spend a GiB of memory or minutes of CPU, and never
+    /// below the legacy PBKDF2 count (a near-free derivation would make the
+    /// key `StoreKey:derivePassword` reports trivially brute-forceable).
     fn check(self) -> Result<(), KeystoreError> {
         let bad = |what: &str| Err(KeystoreError::Decode(format!("password share: unsupported {what}")));
         match self {
-            PasswordKdf::Pbkdf2 { iterations } if !(1..=10_000_000).contains(&iterations) => bad("PBKDF2 iteration count"),
-            PasswordKdf::Argon2id { p, t, .. } if !(1..=8).contains(&p) || !(1..=16).contains(&t) => bad("Argon2 parameters"),
-            PasswordKdf::Argon2id { m_kib, p, .. } if m_kib < 8 * p || m_kib > 1024 * 1024 => bad("Argon2 memory cost"),
+            PasswordKdf::Pbkdf2 { iterations } if !(4096..=1_000_000).contains(&iterations) => bad("PBKDF2 iteration count"),
+            PasswordKdf::Argon2id { p, t, .. } if !(1..=4).contains(&p) || !(1..=6).contains(&t) => bad("Argon2 parameters"),
+            PasswordKdf::Argon2id { m_kib, p, .. } if m_kib < 8 * p || m_kib > 256 * 1024 => bad("Argon2 memory cost"),
             _ => Ok(()),
         }
     }

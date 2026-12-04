@@ -82,7 +82,15 @@ fn reseal(env: &Env, key_id: &str, open_with: &str, password: &str, kdf: Passwor
 
 #[test]
 fn kdf_header_roundtrips_and_is_bounded() {
-    for k in [PasswordKdf::CURRENT, PasswordKdf::LEGACY, PasswordKdf::Argon2id { m_kib: 8192, t: 1, p: 2 }] {
+    // Every set libwallet has sealed with (and the ceiling) still parses, so
+    // existing shares keep opening.
+    for k in [
+        PasswordKdf::CURRENT,
+        PasswordKdf::LEGACY,
+        PasswordKdf::V0_5_11,
+        PasswordKdf::Argon2id { m_kib: 8192, t: 1, p: 2 },
+        PasswordKdf::Argon2id { m_kib: 256 * 1024, t: 6, p: 4 },
+    ] {
         assert_eq!(PasswordKdf::parse(&k.to_header()).unwrap(), k);
     }
     assert_eq!(PasswordKdf::CURRENT.to_header(), "argon2id$v=19$m=65536,t=3,p=1");
@@ -94,7 +102,14 @@ fn kdf_header_roundtrips_and_is_bounded() {
         "argon2id$v=19$m=65536,t=3,t=4,p=1", // repeated parameter
         "argon2id$v=19$m=2097152,t=3,p=1",   // 2 GiB: refused before allocating
         "argon2id$v=19$m=65536,t=0,p=1",
+        "argon2id$v=19$m=1048576,t=3,p=1",   // 1 GiB: too much for a phone/browser
+        "argon2id$v=19$m=262145,t=3,p=1",    // just over 256 MiB
+        "argon2id$v=19$m=65536,t=7,p=1",
+        "argon2id$v=19$m=65536,t=3,p=5",
         "pbkdf2-sha256$i=0",
+        "pbkdf2-sha256$i=1",                 // near-free: brute-forceable key
+        "pbkdf2-sha256$i=4095",              // below the legacy count
+        "pbkdf2-sha256$i=10000000",
         "",
     ] {
         let e = PasswordKdf::parse(bad).unwrap_err().to_string();
