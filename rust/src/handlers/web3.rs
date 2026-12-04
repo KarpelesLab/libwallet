@@ -582,6 +582,15 @@ fn solana_sign_message(env: &Env, host: &str, q_params: &[Value]) -> ApiResult {
             .ok_or_else(|| ApiError::new(400, "requested pubkey not connected"))?
     };
 
+    // A serialized transaction for this account is not a message: refuse it
+    // before the user is ever prompted (the approve arm re-checks).
+    let raw = base64::engine::general_purpose::STANDARD
+        .decode(msg_b64)
+        .map_err(|e| ApiError::new(400, format!("solana_signMessage: message must be base64: {e}")))?;
+    if super::request::solana_message_is_tx(&account, &raw) {
+        return Err(super::request::solana_message_is_tx_error());
+    }
+
     let mut value = json!({
         "method": "solana_signMessage",
         "chain": "solana",
@@ -590,11 +599,7 @@ fn solana_sign_message(env: &Env, host: &str, q_params: &[Value]) -> ApiResult {
         "messageBytes": msg_b64, // already base64 from the dApp
     });
     // The dApp sends base64; decode to recover the printable text (if any).
-    if let Some(t) = base64::engine::general_purpose::STANDARD
-        .decode(msg_b64)
-        .ok()
-        .and_then(|raw| message_text(&raw))
-    {
+    if let Some(t) = message_text(&raw) {
         value["messageText"] = Value::String(t);
     }
     let req = crate::models::request::Request {
@@ -1113,6 +1118,49 @@ mod tests {
         // (What the parked call returns for a rejection differs per method and
         // is not what these tests are about.)
         let _ = parked.join().unwrap();
+    }
+
+    /// `solana_signMessage` refuses a payload that is really a Solana
+    /// transaction (bare legacy / v0 message or full tx) naming the account as a
+    /// signer, before any prompt; plain-text sign-in messages still prompt.
+    #[test]
+    fn solana_sign_message_refuses_serialized_transactions() {
+        use base64::Engine as _;
+        let (env, host, _) = connected_env();
+        let pk = [7u8; 32];
+        let sol_addr = bs58::encode(pk).into_string();
+        env.exec(
+            r#"INSERT INTO "Account" ("Id","Wallet","Name","Index","Type","Curve","Path","Address","URI","Pubkey","Chaincode","IL","Created","Updated") VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)"#,
+            vec![
+                SqlValue::Text("acct-sol".into()), SqlValue::Text("wlt-1".into()), SqlValue::Text("S".into()),
+                SqlValue::Int(0), SqlValue::Text("solana".into()), SqlValue::Text("ed25519".into()),
+                SqlValue::Text("m".into()), SqlValue::Text(sol_addr.clone()), SqlValue::Text("".into()),
+                SqlValue::Text("".into()), SqlValue::Text("".into()), SqlValue::Text("".into()),
+                SqlValue::Text(crate::now_rfc3339()), SqlValue::Text(crate::now_rfc3339()),
+            ],
+        ).unwrap();
+        crate::models::connected_site::connect(&env, &host, "acct-sol").unwrap();
+        let b64 = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
+        let ask = |msg: &[u8]| json!({ "origin": host, "query": { "method": "solana_signMessage", "params": [{
+            "message": b64(msg), "pubkey": sol_addr,
+        }] } });
+
+        let legacy = crate::solana::build_transfer_message(&pk, &[9u8; 32], 1_000_000, &[3u8; 32]);
+        let mut v0 = vec![0x80];
+        v0.extend_from_slice(&legacy);
+        v0.push(0); // no address-table lookups
+        let full_tx = crate::solana::assemble_tx(&legacy, &[0u8; 64]);
+        for (name, payload) in [("legacy", &legacy), ("v0", &v0), ("full tx", &full_tx)] {
+            let err = request(&env, &ask(payload)).expect_err(name);
+            assert_eq!(err.code, -32602, "{name}: {}", err.message);
+        }
+        assert!(crate::models::request::list(&env).unwrap().is_empty(), "no prompt may be raised");
+
+        let sign_in = b"dapp.example wants you to sign in with your Solana account:\n".to_vec();
+        with_pending_request(env, ask(&sign_in), |r| {
+            assert_eq!(r.kind, "message_sign");
+            assert_eq!(r.account.as_deref(), Some("acct-sol"));
+        });
     }
 
     /// Audit F11: the network is pinned on the request when it is created, and

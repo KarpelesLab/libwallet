@@ -467,6 +467,9 @@ fn approve_message_sign(env: &Env, req: &Request, params: &Value) -> Result<(), 
         let message = base64::engine::general_purpose::STANDARD
             .decode(value.get("messageBytes").and_then(Value::as_str).unwrap_or(""))
             .map_err(|e| ApiError::new(400, format!("decode message bytes: {e}")))?;
+        if method == "solana_signMessage" && solana_message_is_tx(&account, &message) {
+            return Err(solana_message_is_tx_error());
+        }
         let asked = if typed { Message::TypedData(value.get("typedData").and_then(Value::as_str).unwrap_or("")) } else { Message::Plain(&message) };
         let out = crate::rt::block_on(super::signer::sign_message(env, &account, &protocol, params, asked))?;
         let signature = out.get("signature").cloned().unwrap_or(Value::Null);
@@ -515,6 +518,9 @@ fn approve_message_sign(env: &Env, req: &Request, params: &Value) -> Result<(), 
             let account = crate::models::account::find(env, account_id)
                 .map_err(ApiError::internal)?
                 .ok_or_else(|| ApiError::new(404, "account not found"))?;
+            if solana_message_is_tx(&account, &message) {
+                return Err(solana_message_is_tx_error());
+            }
             let sig = crate::models::wallet::sign_ed25519_for_account(env, &account, &unlock, &message)
                 .map_err(|e| ApiError::new(400, e.to_string()))?;
             json!({ "signature": bs58::encode(&sig).into_string(), "publicKey": account.address })
@@ -543,6 +549,28 @@ fn approve_message_sign(env: &Env, req: &Request, params: &Value) -> Result<(), 
         request::save(env, &r).map_err(ApiError::internal)?;
     }
     Ok(())
+}
+
+/// Blind-signing guard for `solana_signMessage`: whether `message` parses as a
+/// Solana transaction (a bare legacy / v0 message, or a full serialized
+/// transaction) that names `account` as a required signer. Signing it as a
+/// "message" would hand the dApp a valid signature for that transaction. Plain
+/// text never matches: it would have to embed the account's 32-byte public key
+/// at a signer slot.
+pub(super) fn solana_message_is_tx(account: &crate::models::account::Account, message: &[u8]) -> bool {
+    let mut keys: Vec<[u8; 32]> = Vec::with_capacity(2);
+    if let Some(pk) = bs58::decode(&account.address).into_vec().ok().and_then(|v| <[u8; 32]>::try_from(v).ok()) {
+        keys.push(pk);
+    }
+    if let Some(pk) = crate::solana::pubkey_from_b64url(&account.pubkey) {
+        keys.push(pk);
+    }
+    keys.iter().any(|pk| crate::solana::payload_is_signable_tx(message, pk))
+}
+
+/// The error a `solana_signMessage` carrying a transaction is refused with.
+pub(super) fn solana_message_is_tx_error() -> ApiError {
+    ApiError::new(-32602, "refusing to sign: message parses as a Solana transaction for this account — use signTransaction")
 }
 
 /// Atomically move a still-pending request into `processing` so approve/reject
