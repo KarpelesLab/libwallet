@@ -596,7 +596,8 @@ async fn approve(env: &Env, params: &Value, entry: &Cached, rpc: &str, router: &
 ///   sender and the memo in an `OP_RETURN` — planned by
 ///   `Account:prepareTransaction`, so `Inputs` / `Exclude` / `ConfirmedOnly`
 ///   apply. The fee rate is the higher of the node's estimate and THORChain's
-///   recommendation, unless `FeeRate` says otherwise.
+///   recommendation, unless `FeeRate` says otherwise; an implausible rate is
+///   refused rather than paid ([`deposit_fee_rate`]).
 /// - EVM: a call of the THORChain router's `depositWithExpiry`, which reverts
 ///   if mined after the quote's expiry. A token needs an allowance first: it
 ///   is approved for exactly the amount here (`approve: false` refuses
@@ -643,11 +644,7 @@ pub async fn execute_impl(env: &Env, params: &Value) -> ApiResult {
                 None => {
                     let rpc = source_rpc(params, &net)?;
                     let estimate = crate::recovery::sweep::fee_rate_for(&rpc, 2).await.unwrap_or(0);
-                    let rate = estimate.max(entry.gas_rate);
-                    if rate == 0 {
-                        return Err(swap_err(502, "provider_unavailable", "no fee estimate; pass FeeRate"));
-                    }
-                    json!(rate)
+                    json!(deposit_fee_rate(&entry.code, estimate, entry.gas_rate)?)
                 }
             };
             let prepared = Box::pin(super::account::prepare_transaction_impl(env, &send_params(params, &entry, plan))).await?;
@@ -789,10 +786,75 @@ pub async fn assets_impl(_env: &Env, params: &Value) -> ApiResult {
     Ok(json!({ "provider": thorchain::PROVIDER, "assets": assets }))
 }
 
+/// How far above the node's own estimate THORChain's recommended deposit fee
+/// rate may sit. THORChain pads its rate so deposits confirm promptly; beyond
+/// this the node answer (`recommended_gas_rate`) is treated as bogus.
+const GAS_RATE_ESTIMATE_MULTIPLE: u64 = 3;
+
+/// The highest fee rate (sat/vB) a deposit is sent at without the caller's own
+/// `FeeRate`. Deliberately generous for real congestion, while stopping a
+/// tampered recommendation from turning the deposit into a fee burn:
+/// - DOGE: its relay floor is 0.01 DOGE/kB (1000 sat/vB); 50× that.
+/// - BTC / LTC / BCH: 1000 sat/vB, above Bitcoin's worst congestion spikes
+///   (hundreds of sat/vB); LTC and BCH normally sit at a few.
+fn deposit_fee_rate_ceiling(code: &str) -> u64 {
+    match code {
+        "DOGE" => 50_000,
+        _ => 1_000,
+    }
+}
+
+/// The fee rate of a UTXO-chain deposit when the caller sets none: the higher
+/// of the node's `estimate` and THORChain's `recommended` rate, refused (fail
+/// closed, the caller can still pass `FeeRate`) when the recommendation is
+/// over [`GAS_RATE_ESTIMATE_MULTIPLE`]× the estimate or the rate is over the
+/// chain's [`deposit_fee_rate_ceiling`].
+fn deposit_fee_rate(code: &str, estimate: u64, recommended: u64) -> Result<u64, ApiError> {
+    if estimate > 0 && recommended > estimate.saturating_mul(GAS_RATE_ESTIMATE_MULTIPLE) {
+        return Err(swap_err(
+            502,
+            "provider_unavailable",
+            format!(
+                "THORChain's recommended fee rate {recommended} sat/vB is over {GAS_RATE_ESTIMATE_MULTIPLE}x the node's estimate {estimate}; pass FeeRate"
+            ),
+        ));
+    }
+    let rate = estimate.max(recommended);
+    let ceiling = deposit_fee_rate_ceiling(code);
+    if rate > ceiling {
+        return Err(swap_err(
+            502,
+            "provider_unavailable",
+            format!("fee rate {rate} sat/vB is over the {ceiling} sat/vB ceiling for {code}; pass FeeRate"),
+        ));
+    }
+    if rate == 0 {
+        return Err(swap_err(502, "provider_unavailable", "no fee estimate; pass FeeRate"));
+    }
+    Ok(rate)
+}
+
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
     use crate::sign::KeyDescription;
+
+    #[test]
+    fn deposit_fee_rate_is_bounded() {
+        // The higher of the two while they agree.
+        assert_eq!(deposit_fee_rate("BTC", 2, 3).unwrap(), 3);
+        assert_eq!(deposit_fee_rate("BTC", 5, 3).unwrap(), 5);
+        // No estimate: the recommendation, under the ceiling.
+        assert_eq!(deposit_fee_rate("BTC", 0, 40).unwrap(), 40);
+        assert_eq!(deposit_fee_rate("DOGE", 0, 2_000).unwrap(), 2_000);
+        // A recommendation far above the node's estimate is refused.
+        assert!(deposit_fee_rate("BTC", 2, 7).unwrap_err().message.contains("pass FeeRate"));
+        assert!(deposit_fee_rate("BTC", 1, u64::MAX).is_err());
+        // Above the chain's ceiling, from either side.
+        assert!(deposit_fee_rate("BTC", 0, 5_000).is_err());
+        assert!(deposit_fee_rate("LTC", 2_000, 2_000).is_err());
+        assert!(deposit_fee_rate("BTC", 0, 0).is_err());
+    }
     use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::sync::{Arc, Mutex};
