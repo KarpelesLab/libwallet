@@ -1,4 +1,71 @@
-## Unreleased
+## 0.5.16
+
+Security hardening release. Behaviour changes apps may notice are marked
+**(change)**.
+
+- **Transfers sign what the amount says.**
+  - A `transfer` with an ERC-20 `asset` on EVM now sends the token
+    (`transfer(to, amount)` on the contract) instead of the native coin.
+  - Bitcoin-family transfers refuse any non-native asset.
+  - An amount's exponent is honoured: `{v, e}` is rescaled exactly to the
+    asset's decimals, and refused if that would drop digits. `e` equal to
+    the decimals, or `e = 0`, still means base units.
+  - SPL sends to a token account (not a wallet) are refused, so the tokens
+    can't be stranded.
+- **Legacy Bitcoin inputs are checked against their previous transaction**
+  (Dogecoin's default P2PKH, and legacy addresses on BTC/LTC/MONA). A node can
+  no longer under-report a coin's value and turn the difference into miner
+  fee. **(change)** Offline signing of such inputs needs
+  `Transaction.PrevTxs` (`{txid: raw hex}`); when the node supplies the coins,
+  libwallet fetches them itself.
+- **Swaps fail closed.**
+  - OKX EVM swaps must target OKX's contract for the chain, including
+    native-in swaps.
+  - OKX Solana swaps are refused when they carry instructions that use the
+    wallet's authority outside the swap (approvals, authority changes, SOL
+    or tokens sent elsewhere).
+  - **(change)** `Swap:execute` requires a `quoteId`.
+  - The THORChain Bitcoin deposit fee rate is capped.
+  - `RPC` and `Backend` overrides are validated, and quotes are cached per
+    backend.
+- **Web3 / WalletConnect.**
+  - **(change)** `js:accountsChanged` now carries `{host, accounts}`; forward
+    it only to frames of that origin. `accounts` lists EVM addresses only.
+  - `solana_signMessage` refuses a message that is a serialized transaction.
+  - **(change)** A site with 3 prompts waiting gets `-32002`.
+  - **(change)** Request and connected-site lists are newest first, and
+    finished requests older than 7 days are pruned.
+  - The transaction preview reports NFT transfers and approvals (ERC-721 and
+    ERC-1155, `nft_transfer` / `nft_approve` / `nft_approval_for_all`). The
+    unlimited-approval warning fires from 2^128.
+  - EIP-712: a `string` or `bool` field holding the wrong JSON type is
+    refused, and keys not declared in `types` are stripped before display.
+  - WalletConnect sessions keep the dApp's metadata. Requests must name a
+    CAIP-2 chain and an account the session approved.
+- **Keys and backups.**
+  - Restoring a backup into an existing wallet requires matching
+    Pubkey/Chaincode/curve and key ids. Restored accounts are re-derived
+    where possible, so a tampered file can't plant receive addresses.
+  - An unknown mnemonic word is reported by position, not echoed.
+  - KDF parameters read from a share are bounded.
+  - Seeds, keys and request params are wiped from memory after use, on both
+    the native and Dart sides of the FFI.
+  - A vault StoreKey's public key is checked against its sealed envelope.
+  - `Vault:changePassword` updates the entry in place.
+- **Threshold signing.** Inbound frames are bound to their party's key and to
+  the expected Spot peer, and unsigned frames are dropped. Keygen and
+  joinSign have an overall deadline. tsslib 0.2.18 (same wire).
+- **Hardware.**
+  - Ledger Bitcoin message signatures are verified.
+  - A scanned private key QR is refused and not cached.
+  - Air-gap Solana requests must be a transaction naming the account.
+  - **(change)** `EthAccounts` must be 1..100.
+  - CatCard checks the device key before signing on a shared account.
+- **FFI.** No event callback runs after `LibwalletDestroy`, and a malformed
+  callback payload fails its request instead of hanging.
+- **Native binaries are checksum-verified.** The published package carries
+  `native_checksums.json`. The build hook and the iOS podspec verify every
+  download against it, and fail on a mismatch or HTTP error.
 
 - **`accounts.exportPrivateKey(accountId, keys:)`** reveals one account's
   private key on a seed (mnemonic) wallet as an `AccountPrivateKey`, for
