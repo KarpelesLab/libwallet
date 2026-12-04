@@ -20,7 +20,7 @@ use tsslib::tss::{BrokerResult, Message as JsonMessage, MessageBroker, MessageRe
 
 use crate::env::Env;
 use crate::error::{Error, Result};
-use crate::reshare_common::{build_party_ids, open_local_share, sid_from_remote_key, JoinPeer};
+use crate::reshare_common::{build_party_ids, open_local_share, sid_from_remote_key, JoinPeer, CEREMONY_TIMEOUT_SECS};
 
 /// An addressed outbound frame queued for the drainer task.
 struct OutMsg { target: String, sender: String, body: Vec<u8> }
@@ -38,8 +38,10 @@ struct Inner {
 struct WasmBroker {
     self_id: String,
     sid: String,
-    /// tss PartyId.id -> wdrone spot id (for `single`/to-addressed routing).
-    peers: HashMap<String, String>,
+    /// tss PartyId.id -> (that registered party, its peer's spot id): the
+    /// spot id for `single`/to-addressed routing and for binding an inbound
+    /// frame to the peer that sent it, the party for its key.
+    peers: HashMap<String, (tsslib::tss::PartyId, String)>,
     out: UnboundedSender<OutMsg>,
     inner: Mutex<Inner>,
 }
@@ -47,7 +49,7 @@ struct WasmBroker {
 impl WasmBroker {
     fn distinct_peers(&self) -> Vec<String> {
         let mut seen = HashSet::new();
-        self.peers.values().filter(|p| seen.insert((*p).clone())).cloned().collect()
+        self.peers.values().map(|(_, p)| p).filter(|p| seen.insert((*p).clone())).cloned().collect()
     }
     fn enqueue_raw(&self, o: OutMsg) { let _ = self.out.unbounded_send(o); }
     fn enqueue_out(&self, msg: &JsonMessage) {
@@ -56,7 +58,7 @@ impl WasmBroker {
         let sender = format!("/{}/{}", self.sid, from_id);
         match msg.to.as_ref() {
             Some(to) => {
-                if let Some(peer) = self.peers.get(&to.id) {
+                if let Some((_, peer)) = self.peers.get(&to.id) {
                     self.enqueue_raw(OutMsg { target: format!("{peer}/walletsign/{}/single", self.sid), sender, body });
                 }
             }
@@ -74,19 +76,25 @@ impl WasmBroker {
             None => { self.inner.lock().unwrap().pending.entry(msg.typ.clone()).or_default().push(msg); }
         }
     }
-    /// Feed one inbound serialized frame; `Err(reason)` on a terminal
-    /// `walletsign:error`, `Ok` otherwise (non-tss diagnostics are ignored).
-    fn deliver_inbound_bytes(&self, bytes: &[u8]) -> std::result::Result<(), String> {
+    /// Feed one inbound serialized frame from the verified Spot sender
+    /// `sender`; `Err(reason)` on a terminal `walletsign:error`, `Ok` otherwise
+    /// (non-tss diagnostics and frames not from a committee peer are ignored).
+    fn deliver_inbound_bytes(&self, sender: &str, bytes: &[u8]) -> std::result::Result<(), String> {
+        let from_peer = |spot: &str| sender.split('/').next() == Some(spot.split('/').next().unwrap_or(""));
+        // Only a committee peer has a say here — a `walletsign:error` included.
+        if !self.peers.values().any(|(_, spot)| !spot.is_empty() && from_peer(spot)) { return Ok(()); }
         let jm: JsonMessage = match serde_json::from_slice(bytes) { Ok(m) => m, Err(_) => return Ok(()) };
         if jm.typ.is_empty() { return Ok(()); }
         if jm.typ == "walletsign:error" {
             let r = match &jm.data { tsslib::tss::Payload::Json(v) => v.as_str().unwrap_or("").to_string(), _ => String::new() };
             return Err(if r.is_empty() { "remote participant reported an unspecified failure".into() } else { r });
         }
-        // Untrusted network input: only a known remote party may be the sender.
-        // A frame claiming the local party (or an unknown / missing one) is
-        // dropped rather than handed to the local party.
-        if crate::reshare_common::check_inbound_sender(jm.from.as_ref(), |id| id == self.self_id, |id| self.peers.contains_key(id)).is_err() {
+        // Untrusted network input: only a known remote party may be the sender,
+        // with its own key, and only the peer playing it may speak for it. A
+        // frame claiming the local party (or an unknown / missing one, or one
+        // another peer plays) is dropped rather than handed to the local party.
+        let remote = |id: &str| self.peers.get(id).filter(|(_, spot)| from_peer(spot)).map(|(p, _)| p.clone());
+        if crate::reshare_common::check_inbound_sender(jm.from.as_ref(), |id| id == self.self_id, remote).is_err() {
             return Ok(());
         }
         self.dispatch_inbound(jm);
@@ -117,7 +125,8 @@ impl MessageBroker for WasmBroker {
 
 /// Wire the inbound handler + outbound drainer, then run tsslib rounds as inbound
 /// frames arrive, polling `poll` (a party's `try_result`) after each until it
-/// yields a result. Idle timeout: fail if no inbound frame for 120s.
+/// yields a result. One deadline bounds the whole ceremony
+/// ([`CEREMONY_TIMEOUT_SECS`]): inbound frames do not extend it.
 async fn run_ceremony<T>(
     client: Rc<spotlib::Client>,
     sid: String,
@@ -125,10 +134,14 @@ async fn run_ceremony<T>(
     mut out_rx: UnboundedReceiver<OutMsg>,
     mut poll: impl FnMut() -> Option<std::result::Result<T, tsslib::frosttss::Error>>,
 ) -> Result<T> {
-    let (in_tx, mut in_rx) = unbounded::<Vec<u8>>();
+    let (in_tx, mut in_rx) = unbounded::<(String, Vec<u8>)>();
     // Inbound: closure captures only the Send+Sync sender (never Client/Env).
+    // A message spotlib did not verify (not a bottle) is dropped here; the
+    // broker binds the verified sender to the committee.
     client.set_handler(&sid, Some(move |m: &spotlib::Message| {
-        let _ = in_tx.unbounded_send(m.body.clone());
+        if m.flags & spotlib::spotproto::MSG_FLAG_NOT_BOTTLE == 0 {
+            let _ = in_tx.unbounded_send((m.sender.clone(), m.body.clone()));
+        }
         Ok(None)
     }));
     // Outbound drainer owns the Client; FIFO await preserves frame order.
@@ -141,28 +154,28 @@ async fn run_ceremony<T>(
         });
     }
     if let Some(r) = poll() { return r.map_err(|e| Error::Env(format!("ceremony failed: {e:?}"))); }
+    let mut deadline = gloo_timers::future::TimeoutFuture::new((CEREMONY_TIMEOUT_SECS * 1000) as u32);
     loop {
-        let timeout = gloo_timers::future::TimeoutFuture::new(120_000);
-        match select(in_rx.next(), timeout).await {
-            Either::Left((Some(bytes), _)) => {
-                if let Err(reason) = broker.deliver_inbound_bytes(&bytes) {
+        match select(in_rx.next(), &mut deadline).await {
+            Either::Left((Some((sender, bytes)), _)) => {
+                if let Err(reason) = broker.deliver_inbound_bytes(&sender, &bytes) {
                     return Err(Error::Env(format!("ceremony failed: {reason}")));
                 }
                 if let Some(r) = poll() { return r.map_err(|e| Error::Env(format!("ceremony failed: {e:?}"))); }
             }
             Either::Left((None, _)) => return Err(Error::Env("ceremony inbound channel closed".into())),
-            Either::Right(_) => return Err(Error::Env("ceremony timed out (no progress for 120s)".into())),
+            Either::Right(_) => return Err(Error::Env(format!("ceremony timed out (not done after {CEREMONY_TIMEOUT_SECS}s)"))),
         }
     }
 }
 
-fn build_peer_map(sorted: &[tsslib::tss::PartyId], by_moniker: &HashMap<String, &JoinPeer>, me_idx: usize) -> Result<HashMap<String, String>> {
+fn build_peer_map(sorted: &[tsslib::tss::PartyId], by_moniker: &HashMap<String, &JoinPeer>, me_idx: usize) -> Result<HashMap<String, (tsslib::tss::PartyId, String)>> {
     let mut m = HashMap::new();
     for (i, id) in sorted.iter().enumerate() {
         if i == me_idx { continue; }
         let p = by_moniker.get(&id.moniker).ok_or_else(|| Error::Env(format!("peer {} missing", id.moniker)))?;
         if p.spot_id.is_empty() { return Err(Error::Env(format!("peer {} missing spot_id", id.moniker))); }
-        m.insert(id.id.clone(), p.spot_id.clone());
+        m.insert(id.id.clone(), (id.clone(), p.spot_id.clone()));
     }
     Ok(m)
 }
@@ -290,7 +303,8 @@ async fn select_peer(client: &spotlib::Client, client_id: Option<&str>) -> Resul
 /// The transport of a browser reshare: the frames the wdrones send back, the
 /// reason one of them gave for failing, and the ceremony's deadline.
 struct Rounds {
-    in_rx: UnboundedReceiver<Vec<u8>>,
+    /// Each frame with the one remote party its (verified) Spot sender plays.
+    in_rx: UnboundedReceiver<(String, Vec<u8>)>,
     fail: Arc<Mutex<Option<String>>>,
     deadline: gloo_timers::future::TimeoutFuture,
 }
@@ -306,7 +320,7 @@ async fn start_remotes(env: &Env, plan: &ResharePlan, threshold: usize, curve: &
             slot.lock().unwrap().get_or_insert(reason);
         }));
     }
-    let (in_tx, in_rx) = unbounded::<Vec<u8>>();
+    let (in_tx, in_rx) = unbounded::<(String, Vec<u8>)>();
     let deadline = gloo_timers::future::TimeoutFuture::new((RESHARE_ROUNDS_TIMEOUT_SECS * 1000) as u32);
     if plan.remotes.is_empty() {
         return Ok(Rounds { in_rx, fail, deadline });
@@ -320,14 +334,21 @@ async fn start_remotes(env: &Env, plan: &ResharePlan, threshold: usize, curve: &
 
     let (out_tx, mut out_rx) = unbounded::<OutMsg>();
     for r in &plan.remotes {
-        // Inbound first: the closure holds only the Send+Sync sender.
+        // Inbound first: the closure holds only Send+Sync state. Until the
+        // wdrone is picked nothing is taken; then only verified bottles from
+        // it, and only as this session's party (`walletsign:error` included).
         let tx = in_tx.clone();
+        let expected: Arc<Mutex<String>> = Arc::default();
+        let (want, party) = (expected.clone(), r.party.id.clone());
         client.set_handler(&r.sid, Some(move |m: &spotlib::Message| {
-            let _ = tx.unbounded_send(m.body.clone());
+            if crate::reshare_common::spot_sender_is(m, &want.lock().unwrap()) {
+                let _ = tx.unbounded_send((party.clone(), m.body.clone()));
+            }
             Ok(None)
         }));
         let peer = select_peer(&client, client_id.as_deref()).await?;
-        plan.hub.add_remote(&r.party.id, Arc::new(QueuedRemote { sid: r.sid.clone(), peer: peer.clone(), out: out_tx.clone() }));
+        *expected.lock().unwrap() = peer.clone();
+        plan.hub.add_remote(&r.party, Arc::new(QueuedRemote { sid: r.sid.clone(), peer: peer.clone(), out: out_tx.clone() }));
         let body = serde_json::to_vec(&plan.init_info(&r.party, threshold, curve, protocol)).map_err(|e| Error::Env(e.to_string()))?;
         client
             .query(&format!("{peer}/walletsign/{}/init", r.sid), &body, Duration::from_secs(15))
@@ -365,7 +386,7 @@ async fn run_rounds<K>(plan: &ResharePlan, mut rounds: Rounds, mut parties: Loca
             return Err(rounds_error(Some(reason), false, None, String::new()));
         }
         match select(rounds.in_rx.next(), &mut rounds.deadline).await {
-            Either::Left((Some(bytes), _)) => plan.hub.deliver_inbound_bytes(&bytes),
+            Either::Left((Some((party, bytes)), _)) => plan.hub.deliver_inbound_bytes_from(&bytes, |id| id == party),
             Either::Left((None, _)) => return Err(Error::Env("reshare: inbound channel closed".into())),
             Either::Right(_) => {
                 let (local_done, local_total) = parties.progress();

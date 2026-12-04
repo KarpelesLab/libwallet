@@ -75,7 +75,7 @@ pub fn build_party_ids<'a>(
 /// Gate for a TSS frame that arrived from OUTSIDE the process (the Spot
 /// `walletsign` channel) before it is handed to an in-process party. The
 /// claimed sender must be present and must be one of the ceremony's remote
-/// parties:
+/// parties, exactly as registered:
 ///
 /// - a frame claiming a LOCAL party as its sender is refused — a local party's
 ///   messages never arrive from the network, the brokers treat "from == self"
@@ -83,27 +83,52 @@ pub fn build_party_ids<'a>(
 ///   frame turns into unbounded recursion), and accepting it would let the
 ///   network speak as one in-process party to another;
 /// - a frame from an id that is not a registered remote party, or with no
-///   sender at all, has no place in the ceremony.
+///   sender at all, has no place in the ceremony;
+/// - a frame whose `from.key` is not the registered party's key is refused:
+///   tsslib files a message under the party whose KEY matches `from` (and
+///   keeps the first one per slot), so `{id: <remote>, key: <another
+///   party's>}` would let a remote party fill another party's slot.
 ///
-/// `is_local` / `is_remote` answer for a tss `PartyId.id`. This checks the
-/// sender the frame CLAIMS; it does not bind it to the Spot peer that
-/// delivered it.
+/// `is_local` answers for a tss `PartyId.id`; `remote` returns the registered
+/// remote party for one. This checks the sender the frame CLAIMS; binding it
+/// to the Spot peer that delivered it is the transport handler's job (see
+/// [`spot_sender_is`]).
 pub fn check_inbound_sender(
     from: Option<&PartyId>,
     is_local: impl Fn(&str) -> bool,
-    is_remote: impl Fn(&str) -> bool,
+    remote: impl Fn(&str) -> Option<PartyId>,
 ) -> std::result::Result<(), String> {
-    let id = match from {
-        Some(f) if !f.id.is_empty() => f.id.as_str(),
+    let from = match from {
+        Some(f) if !f.id.is_empty() => f,
         _ => return Err("inbound tss frame has no sender".into()),
     };
+    let id = from.id.as_str();
     if is_local(id) {
         return Err(format!("inbound tss frame claims local party {id} as its sender"));
     }
-    if !is_remote(id) {
-        return Err(format!("inbound tss frame from unknown party {id}"));
+    let registered = match remote(id) {
+        Some(p) => p,
+        None => return Err(format!("inbound tss frame from unknown party {id}")),
+    };
+    if registered.cmp_key(from) != std::cmp::Ordering::Equal {
+        return Err(format!("inbound tss frame from {id} carries another party's key"));
     }
     Ok(())
+}
+
+/// Whether a Spot message on a `walletsign` session really comes from the peer
+/// `spot_id` (`k.<hash>`) the ceremony expects there. spotlib hands a handler
+/// two kinds of message: a bottle, opened and checked to be signed by the
+/// identity named in the first segment of `m.sender`, and a
+/// `MSG_FLAG_NOT_BOTTLE` one, passed through with nothing verified. So a
+/// not-bottle message is refused outright, and a bottle must name the
+/// expected peer as its sender (`k.<hash>/<sid>/<party>`).
+pub fn spot_sender_is(m: &spotlib::Message, spot_id: &str) -> bool {
+    if m.flags & spotlib::spotproto::MSG_FLAG_NOT_BOTTLE != 0 {
+        return false;
+    }
+    let want = spot_id.split('/').next().unwrap_or("");
+    !want.is_empty() && m.sender.split('/').next() == Some(want)
 }
 
 /// Open a locally-held (Plain/Password/StoreKey) FROST share to its JSON.
@@ -142,7 +167,9 @@ pub trait RemoteParty: Send + Sync {
 /// peers, keyed by tss `PartyId.id` (Go `tssHub`).
 pub struct Hub {
     local: Mutex<HashMap<String, Arc<LocalBroker>>>,
-    remote: Mutex<HashMap<String, Arc<dyn RemoteParty>>>,
+    /// Each remote party as registered (its `PartyId`, whose key inbound
+    /// frames must carry) and the transport reaching it.
+    remote: Mutex<HashMap<String, (PartyId, Arc<dyn RemoteParty>)>>,
     /// Invoked (once) with the reason carried by a `walletsign:error` frame — a
     /// remote (wdrone) participant reporting a terminal ceremony failure (e.g.
     /// its resharing party failed to start on a stale share). Ceremony owners
@@ -203,8 +230,8 @@ impl Hub {
     }
 
     /// Register the remote party playing `id`.
-    pub fn add_remote(&self, id: &str, p: Arc<dyn RemoteParty>) {
-        self.remote.lock().unwrap().insert(id.to_string(), p);
+    pub fn add_remote(&self, id: &PartyId, p: Arc<dyn RemoteParty>) {
+        self.remote.lock().unwrap().insert(id.id.clone(), (id.clone(), p));
     }
 
     /// How many TSS frames remote parties have delivered so far.
@@ -242,7 +269,19 @@ impl Hub {
     /// anything that isn't a well-formed tss message is ignored. A
     /// `walletsign:error` frame is a remote participant reporting a terminal
     /// failure: it goes to [`Hub::fail`] rather than to a party.
+    ///
+    /// This trusts the channel: whoever wrote `bytes` may speak for any
+    /// remote party. A Spot transport uses [`Hub::deliver_inbound_bytes_from`].
     pub fn deliver_inbound_bytes(&self, bytes: &[u8]) {
+        self.deliver_inbound_bytes_from(bytes, |_| true)
+    }
+
+    /// [`Hub::deliver_inbound_bytes`] for a frame from an authenticated peer
+    /// (the caller has checked the Spot sender, see [`spot_sender_is`], before
+    /// this — `walletsign:error` included) that plays only the remote parties
+    /// `speaks_for` accepts: a frame naming any other party as its sender is
+    /// dropped, so one remote peer cannot stand in for another.
+    pub fn deliver_inbound_bytes_from(&self, bytes: &[u8], speaks_for: impl Fn(&str) -> bool) {
         let jm: JsonMessage = match serde_json::from_slice(bytes) {
             Ok(m) => m,
             Err(_) => return,
@@ -260,6 +299,9 @@ impl Hub {
         }
         // A frame the hub refuses (no / local / unknown sender, unknown
         // target) is dropped, like any other stray traffic on the channel.
+        if !jm.from.as_ref().is_some_and(|f| speaks_for(&f.id)) {
+            return;
+        }
         let _ = self.deliver(&jm);
     }
 
@@ -274,7 +316,7 @@ impl Hub {
             if let Some(lb) = lb {
                 return lb.receive(msg);
             }
-            let rp = self.remote.lock().unwrap().get(&to.id).cloned();
+            let rp = self.remote.lock().unwrap().get(&to.id).map(|(_, p)| p.clone());
             if let Some(rp) = rp {
                 return rp.send(msg);
             }
@@ -295,7 +337,7 @@ impl Hub {
             .unwrap()
             .iter()
             .filter(|(id, _)| from_id.as_deref() != Some(id.as_str()))
-            .map(|(_, p)| p.clone())
+            .map(|(_, (_, p))| p.clone())
             .collect();
         let mut first_err: BrokerResult = Ok(());
         for lb in locals {
@@ -327,7 +369,7 @@ impl Hub {
         check_inbound_sender(
             msg.from.as_ref(),
             |id| self.local.lock().unwrap().contains_key(id),
-            |id| self.remote.lock().unwrap().contains_key(id),
+            |id| self.remote.lock().unwrap().get(id).map(|(p, _)| p.clone()),
         )?;
         self.inbound.fetch_add(1, Ordering::SeqCst);
         let from_id = msg.from.as_ref().map(|f| f.id.clone());
@@ -408,6 +450,12 @@ impl MessageBroker for LocalBroker {
 /// headroom. Without a bound, a remote party that goes silent after init hangs
 /// the ceremony forever (Go `reshareRoundsTimeout`).
 pub const RESHARE_ROUNDS_TIMEOUT_SECS: u64 = 120;
+
+/// Bounds a whole multi-device keygen / signing ceremony (`initiateKeygen`,
+/// `joinSign`), in seconds: a peer that goes silent fails the request instead
+/// of holding it forever. One deadline from the start, not an idle timer — a
+/// trickle of frames (junk included) must not keep a ceremony alive.
+pub const CEREMONY_TIMEOUT_SECS: u64 = 120;
 
 /// The revision of the FROST wires this build speaks, sent to the wdrone in
 /// the `walletsign/<sid>/init` body (reshare, keygen) so it starts the
@@ -773,11 +821,11 @@ mod driver_tests {
 
         // The wdrone's side: its own hub, every other party across the wire.
         let (to_wdrone, to_wallet): (Queue, Queue) = Default::default();
-        plan.hub.add_remote(&me.id, Arc::new(Wire(to_wdrone.clone())));
+        plan.hub.add_remote(&me, Arc::new(Wire(to_wdrone.clone())));
         let far = Hub::new();
         let far_broker = far.add_local(&me);
         for p in plan.old_sorted.iter().chain(&plan.new_sorted).filter(|p| p.id != me.id) {
-            far.add_remote(&p.id, Arc::new(Wire(to_wallet.clone())));
+            far.add_remote(p, Arc::new(Wire(to_wallet.clone())));
         }
         let params = tsslib::tss::ReSharingParameters::new(
             plan.old_sorted.clone(),
@@ -884,7 +932,7 @@ mod driver_tests {
                 Ok(())
             }
         }
-        plan.hub.add_remote(&me.id, Arc::new(Pipe(stdin.clone())));
+        plan.hub.add_remote(&me, Arc::new(Pipe(stdin.clone())));
         let (tx, rx) = std::sync::mpsc::channel::<String>();
         let stdout = child.stdout.take().unwrap();
         std::thread::spawn(move || {
@@ -1024,7 +1072,7 @@ mod driver_tests {
         }
         let Some(peer) = GoPeer::start(init) else { return };
         let hub = Hub::new();
-        hub.add_remote(&go.id, peer.remote());
+        hub.add_remote(&go, peer.remote());
         let locals: Vec<&PartyId> = ids.iter().filter(|p| p.id != go.id).collect();
         // Every local party is on the hub before the first one speaks.
         for me in &locals {
@@ -1079,7 +1127,7 @@ mod driver_tests {
             let (me, go) = (in_committee(&keys[0].0.id), in_committee(&keys[2].0.id));
             let peer = GoPeer::start(init(&go, &committee, keys[2].1.to_json().unwrap())).unwrap();
             let hub = Hub::new();
-            hub.add_remote(&go.id, peer.remote());
+            hub.add_remote(&go, peer.remote());
             let params = tsslib::tss::Parameters::new(committee.clone(), &me, 1, hub.add_local(&me) as Arc<dyn MessageBroker + Send + Sync>);
             let signing = keys[0].1.new_signing(digest.to_vec(), params).unwrap();
             let mut sig = None;
@@ -1098,7 +1146,7 @@ mod driver_tests {
             let (me, go) = (in_committee(&keys[0].0.id), in_committee(&keys[2].0.id));
             let peer = GoPeer::start(init(&go, &committee, keys[2].1.to_json().unwrap())).unwrap();
             let hub = Hub::new();
-            hub.add_remote(&go.id, peer.remote());
+            hub.add_remote(&go, peer.remote());
             let params = tsslib::tss::Parameters::new(committee.clone(), &me, 1, hub.add_local(&me) as Arc<dyn MessageBroker + Send + Sync>);
             let signing = tsslib::dklstss::SigningParty::new(params, keys[0].1.clone(), digest.to_vec(), committee.clone(), None).unwrap();
             let mut sig = None;

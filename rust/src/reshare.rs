@@ -26,7 +26,7 @@ use crate::{Env, Error, Result};
 // here so `crate::reshare::{JoinPeer, sid_from_remote_key, ...}` paths — and the
 // tests below via `super::*` — keep resolving unchanged.
 pub use crate::reshare_common::{build_party_ids, open_local_share, sid_from_remote_key, JoinPeer};
-use crate::reshare_common::{check_reshare, rounds_error, Hub, RemoteParty, ResharePlan, RoundsProgress, RESHARE_ROUNDS_TIMEOUT_SECS};
+use crate::reshare_common::{check_reshare, rounds_error, Hub, RemoteParty, ResharePlan, RoundsProgress, CEREMONY_TIMEOUT_SECS, RESHARE_ROUNDS_TIMEOUT_SECS};
 
 /// A TSS party living on the other end of the Spot network (Go `spotPeer`) — a
 /// wdrone that holds a RemoteKey share. Forwards outbound tss messages over
@@ -40,27 +40,56 @@ pub struct WdronePeer {
     peer: Mutex<String>,
 }
 
-impl WdronePeer {
-    /// Arm the inbound handler on `<sid>`: the peer replies to our sender path
-    /// `<self>/<sid>/<party>`, so our client dispatches those on the first
-    /// segment == sid. Must run before any TSS round.
-    fn arm_handler(self: &Arc<Self>) {
-        let weak: Weak<WdronePeer> = Arc::downgrade(self);
-        self.client.set_handler(
-            &self.sid,
-            Some(move |m: &spotlib::Message| {
-                if let Some(rp) = weak.upgrade() {
-                    rp.deliver_inbound(&m.body);
+/// Arm the inbound handler on `<sid>` for the remote parties `peers` (all on
+/// that session, sharing one client): the peers reply to our sender path
+/// `<self>/<sid>/<party>`, so our client dispatches those on the first segment
+/// == sid. A frame is taken only from a peer's own Spot id, as a verified
+/// bottle, and only for the parties that peer plays; anything else on the
+/// session is dropped before the hub sees it — a `walletsign:error` included.
+/// Must run before any TSS round.
+fn arm_handler(client: &spotlib::Client, sid: &str, hub: Weak<Hub>, peers: &[Arc<WdronePeer>]) {
+    let peers: Vec<Weak<WdronePeer>> = peers.iter().map(Arc::downgrade).collect();
+    client.set_handler(
+        sid,
+        Some(move |m: &spotlib::Message| {
+            // The parties the sender plays (a peer not selected yet has no id).
+            let mut parties: Vec<String> = Vec::new();
+            for rp in peers.iter().filter_map(Weak::upgrade) {
+                if crate::reshare_common::spot_sender_is(m, &rp.peer.lock().unwrap()) {
+                    parties.push(rp.party_id.id.clone());
                 }
-                Ok(None)
-            }),
-        );
-    }
+            }
+            if parties.is_empty() {
+                return Ok(None);
+            }
+            if let Some(hub) = hub.upgrade() {
+                hub.deliver_inbound_bytes_from(&m.body, |id| parties.iter().any(|p| p == id));
+            }
+            Ok(None)
+        }),
+    );
+}
 
+/// Poll a tss party's `try_result` until it yields or `deadline` passes, so a
+/// silent peer fails the request instead of blocking it forever (`wait()` has
+/// no deadline).
+fn wait_until<T, E: std::fmt::Debug>(what: &str, deadline: Instant, mut poll: impl FnMut() -> Option<std::result::Result<T, E>>) -> Result<T> {
+    loop {
+        if let Some(r) = poll() {
+            return r.map_err(|e| Error::Env(format!("{what} failed: {e:?}")));
+        }
+        if Instant::now() >= deadline {
+            return Err(Error::Env(format!("{what} timed out: a peer stopped responding")));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+impl WdronePeer {
     /// Reshare mode (Go non-joiner `spotPeer.Start`): arm the handler, selectPeer
     /// (ping the fleet), then the `walletsign/<sid>/init` query handshake.
     fn start(self: &Arc<Self>, base: &str, client_id: Option<&str>, info: &Value) -> Result<()> {
-        self.arm_handler();
+        arm_handler(&self.client, &self.sid, self.hub.clone(), std::slice::from_ref(self));
         let peer = select_peer(base, client_id, &self.client)?;
         *self.peer.lock().unwrap() = peer.clone();
         let body = serde_json::to_vec(info).map_err(|e| Error::Env(e.to_string()))?;
@@ -72,11 +101,10 @@ impl WdronePeer {
     }
 
     /// Joiner mode (Go `apiInitiateKeygen`): the peer's Spot id is already known
-    /// (from the committee), so just arm the handler and fire the InitPayload at
-    /// `<peer>/walletsign/<sid>/init` (send-to, not a query — the peer answers
-    /// with TSS round frames, not an init reply).
+    /// (from the committee) and the session's handler armed for every peer, so
+    /// just fire the InitPayload at `<peer>/walletsign/<sid>/init` (send-to, not
+    /// a query — the peer answers with TSS round frames, not an init reply).
     fn start_joiner(self: &Arc<Self>, info: &Value) -> Result<()> {
-        self.arm_handler();
         let peer = self.peer.lock().unwrap().clone();
         let body = serde_json::to_vec(info).map_err(|e| Error::Env(e.to_string()))?;
         let target = format!("{peer}/walletsign/{}/init", self.sid);
@@ -103,12 +131,6 @@ impl WdronePeer {
             .send_to_with_from(&target, &body, &sender, Duration::from_secs(20))
             .map_err(|e| Box::new(std::io::Error::other(e.to_string())) as Box<dyn std::error::Error + Send + Sync>)?;
         Ok(())
-    }
-
-    fn deliver_inbound(&self, bytes: &[u8]) {
-        if let Some(hub) = self.hub.upgrade() {
-            hub.deliver_inbound_bytes(bytes);
-        }
     }
 }
 
@@ -402,7 +424,7 @@ fn setup_ceremony(
             self_spot_id: self_spot_id.clone(),
             peer: Mutex::new(String::new()),
         });
-        plan.hub.add_remote(&r.party.id, rp.clone());
+        plan.hub.add_remote(&r.party, rp.clone());
         // Descriptive spot-offline error (Go `waitOnlineSpot` wrap at the
         // remote-init sites): a bare timeout here is indistinguishable from a
         // ceremony failure, so name the real cause.
@@ -604,7 +626,7 @@ pub fn initiate_keygen(
             self_spot_id: self_spot_id.clone(),
             peer: Mutex::new(p.spot_id.clone()),
         });
-        hub.add_remote(&id.id, rp.clone());
+        hub.add_remote(id, rp.clone());
         remotes.push(rp);
     }
     // Canonical InitPayload sent to every non-self peer (verbatim peer list).
@@ -623,15 +645,16 @@ pub fn initiate_keygen(
         "wire": crate::reshare_common::TSS_WIRE,
         "peers": peers_json_val,
     });
+    let deadline = Instant::now() + Duration::from_secs(CEREMONY_TIMEOUT_SECS);
+    arm_handler(&client, &sid, Arc::downgrade(&hub), &remotes);
     for rp in &remotes {
         rp.start_joiner(&info)?;
     }
 
     // Run the mobile's FROST keygen party over the shared hub.
     let params = Parameters::new(sorted.clone(), &me, 1, me_broker as Arc<dyn MessageBroker + Send + Sync>);
-    let key = Keygen::new(params).map_err(|e| Error::Env(format!("initiateKeygen: start keygen: {e:?}")))?
-        .wait()
-        .map_err(|e| Error::Env(format!("initiateKeygen: keygen failed: {e:?}")))?;
+    let kg = Keygen::new(params).map_err(|e| Error::Env(format!("initiateKeygen: start keygen: {e:?}")))?;
+    let key = wait_until("initiateKeygen: keygen", deadline, || kg.try_result())?;
 
     use base64::Engine;
     let pk = crate::tss::frost_group_pubkey(&key);
@@ -706,7 +729,9 @@ pub fn join_sign(
 
     let hub = Hub::new();
     let me_broker = hub.add_local(&me);
-    // Joiner mode: arm handlers for the peers (the agent leads, so no init send).
+    // Joiner mode: arm the handler for the peers (the agent leads, so no init send).
+    let deadline = Instant::now() + Duration::from_secs(CEREMONY_TIMEOUT_SECS);
+    let mut remotes: Vec<Arc<WdronePeer>> = Vec::new();
     for (i, id) in sorted.iter().enumerate() {
         if i == me_idx {
             continue;
@@ -720,16 +745,16 @@ pub fn join_sign(
             self_spot_id: self_spot_id.clone(),
             peer: Mutex::new(p.spot_id.clone()),
         });
-        hub.add_remote(&id.id, rp.clone());
-        rp.arm_handler();
+        hub.add_remote(id, rp.clone());
+        remotes.push(rp);
     }
+    arm_handler(&client, &sid, Arc::downgrade(&hub), &remotes);
 
     let params = Parameters::new(sorted.clone(), &me, wallet.threshold.max(0) as usize, me_broker as Arc<dyn MessageBroker + Send + Sync>);
-    let sig = key
+    let signing = key
         .new_signing(digest.to_vec(), params)
-        .map_err(|e| Error::Env(format!("joinSign: start signing: {e:?}")))?
-        .wait()
-        .map_err(|e| Error::Env(format!("joinSign: signing failed: {e:?}")))?;
+        .map_err(|e| Error::Env(format!("joinSign: start signing: {e:?}")))?;
+    let sig = wait_until("joinSign: signing", deadline, || signing.try_result())?;
     if sig.signature.len() != 64 {
         return Err(Error::Env(format!("joinSign: expected 64-byte signature, got {}", sig.signature.len())));
     }
@@ -813,14 +838,91 @@ mod inbound_sender_tests {
     #[test]
     fn only_a_registered_remote_party_passes_the_sender_check() {
         let local = |id: &str| id == "a" || id == "b";
-        let remote = |id: &str| id == "wdrone";
+        let remote = |id: &str| (id == "wdrone").then(|| party("wdrone"));
         assert!(check_inbound_sender(Some(&party("wdrone")), local, remote).is_ok());
         assert!(check_inbound_sender(Some(&party("a")), local, remote).is_err());
         assert!(check_inbound_sender(Some(&party("stranger")), local, remote).is_err());
         assert!(check_inbound_sender(Some(&party("")), local, remote).is_err());
         assert!(check_inbound_sender(None, local, remote).is_err());
         // An id registered on both sides is still treated as local.
-        assert!(check_inbound_sender(Some(&party("a")), local, |_| true).is_err());
+        assert!(check_inbound_sender(Some(&party("a")), local, |id: &str| Some(party(id))).is_err());
+    }
+
+    /// A remote party's own id with another party's key: tsslib files a frame
+    /// by `from.key`, so this would fill that party's slot.
+    fn posing(id: &str, as_key_of: &str) -> PartyId {
+        PartyId::new(id.to_string(), id.to_string(), as_key_of.as_bytes().to_vec())
+    }
+
+    #[test]
+    fn a_remote_party_cannot_carry_another_partys_key() {
+        let local = |id: &str| id == "a" || id == "b";
+        let remote = |id: &str| (id == "wdrone").then(|| party("wdrone"));
+        assert!(check_inbound_sender(Some(&posing("wdrone", "a")), local, remote).is_err());
+        assert!(check_inbound_sender(Some(&posing("wdrone", "stranger")), local, remote).is_err());
+
+        // Through the hub: the frame never reaches a local party's handler.
+        let (hub, ca, cb) = hub_ab();
+        struct Sink;
+        impl RemoteParty for Sink {
+            fn send(&self, _msg: &JsonMessage) -> BrokerResult {
+                Ok(())
+            }
+        }
+        hub.add_remote(&party("wdrone"), Arc::new(Sink));
+        let forged = |to: Option<&str>| {
+            let v = json!({
+                "type": "round1",
+                "from": serde_json::to_value(posing("wdrone", "a")).unwrap(),
+                "to": to.map(|t| serde_json::to_value(party(t)).unwrap()),
+                "data": {},
+            });
+            serde_json::from_value::<JsonMessage>(v).unwrap()
+        };
+        assert!(hub.deliver(&forged(Some("b"))).is_err());
+        assert!(hub.deliver(&forged(None)).is_err());
+        assert_eq!((ca.0.load(Ordering::SeqCst), cb.0.load(Ordering::SeqCst)), (0, 0));
+        // The genuine wdrone frame still goes through.
+        assert!(hub.deliver(&frame(Some("wdrone"), Some("b"))).is_ok());
+        assert_eq!(cb.0.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_frame_for_a_party_the_spot_peer_does_not_play_is_dropped() {
+        let (hub, _ca, cb) = hub_ab();
+        struct Sink;
+        impl RemoteParty for Sink {
+            fn send(&self, _msg: &JsonMessage) -> BrokerResult {
+                Ok(())
+            }
+        }
+        hub.add_remote(&party("agent"), Arc::new(Sink));
+        hub.add_remote(&party("wdrone"), Arc::new(Sink));
+        let bytes = serde_json::to_vec(&frame(Some("wdrone"), Some("b"))).unwrap();
+        // The agent's Spot peer speaking as the wdrone party.
+        hub.deliver_inbound_bytes_from(&bytes, |id| id == "agent");
+        assert_eq!(cb.0.load(Ordering::SeqCst), 0);
+        hub.deliver_inbound_bytes_from(&bytes, |id| id == "wdrone");
+        assert_eq!(cb.0.load(Ordering::SeqCst), 1);
+    }
+
+    fn spot_msg(flags: u64, sender: &str) -> spotlib::Message {
+        spotlib::Message { message_id: [0; 16], flags, recipient: "k.me/sid/x".into(), sender: sender.into(), body: Vec::new() }
+    }
+
+    #[test]
+    fn only_a_bottle_from_the_expected_spot_peer_is_taken() {
+        use crate::reshare_common::spot_sender_is;
+        use spotlib::spotproto::MSG_FLAG_NOT_BOTTLE;
+        assert!(spot_sender_is(&spot_msg(0, "k.peer/sid/wdrone"), "k.peer"));
+        assert!(spot_sender_is(&spot_msg(0, "k.peer"), "k.peer"));
+        // Unverified (not a bottle), even from the right id.
+        assert!(!spot_sender_is(&spot_msg(MSG_FLAG_NOT_BOTTLE, "k.peer/sid/wdrone"), "k.peer"));
+        // Another peer, a prefix of the id, or no expected peer yet.
+        assert!(!spot_sender_is(&spot_msg(0, "k.other/sid/wdrone"), "k.peer"));
+        assert!(!spot_sender_is(&spot_msg(0, "k.peerX/sid/wdrone"), "k.peer"));
+        assert!(!spot_sender_is(&spot_msg(0, "/sid/wdrone"), ""));
+        assert!(!spot_sender_is(&spot_msg(0, "k.peer/sid"), ""));
     }
 }
 
