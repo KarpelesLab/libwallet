@@ -230,6 +230,58 @@ fn load_never_replaces_an_entry() {
 }
 
 #[test]
+fn storekey_public_is_checked_against_its_envelope() {
+    let _serial = platform::testing::serial();
+    let env = env();
+    let pw = "correct horse";
+    let e = create(&env, new(Kind::StoreKey, "password", Policy::default(), Some(pw))).unwrap();
+    let (_, attacker_pub) = crate::keystore::create_store_key().unwrap();
+    let bind = |password: Option<&str>| {
+        let mut p = json!({ "Keys": [{"Type": "Vault", "Key": e.id}] });
+        if let Some(pw) = password {
+            p["Keys"][0]["Password"] = json!(pw);
+        }
+        let lease = session::bind_params(&env, &mut p).unwrap();
+        (lease, p["Keys"][0]["Key"].as_str().unwrap().to_owned())
+    };
+    let (_l1, t) = bind(None);
+    assert_eq!(session::public_for_token(&t).unwrap().unwrap(), e.public);
+
+    // The Public column edited alone: refused, so a new share is never sealed
+    // to the attacker's key.
+    store(&env, &Entry { public: attacker_pub.clone(), ..e.clone() }).unwrap();
+    let (_l2, t) = bind(None);
+    let err = session::public_for_token(&t).unwrap().unwrap_err().to_string();
+    assert!(err.contains("does not match"), "{err}");
+
+    // The whole row rewritten into a self-consistent envelope naming the
+    // attacker's key: not the envelope this process verified, so with the
+    // password at hand it is opened first — and fails.
+    let mut forged = Entry { public: attacker_pub.clone(), ..e.clone() };
+    forged.data = blob::seal_password(&forged.meta(), b"attacker password", &[7u8; 64], FAST).unwrap();
+    store(&env, &forged).unwrap();
+    let (_l3, t) = bind(Some(pw));
+    assert!(session::public_for_token(&t).unwrap().is_err());
+
+    // The genuine row answers again.
+    store(&env, &e).unwrap();
+    let (_l4, t) = bind(None);
+    assert_eq!(session::public_for_token(&t).unwrap().unwrap(), e.public);
+}
+
+#[test]
+fn change_password_rewrites_the_row_in_place() {
+    let env = env();
+    let e = create(&env, new(Kind::StoreKey, "password", Policy::default(), Some("correct horse"))).unwrap();
+    let e2 = change_password(&env, &e.id, "correct horse", "battery staple", FAST).unwrap();
+    let rows = list(&env).unwrap();
+    assert_eq!(rows.iter().filter(|x| x.id == e.id).count(), 1);
+    let row = fetch(&env, &e.id).unwrap().unwrap();
+    assert_eq!((&row.data, &row.public, &row.created), (&e2.data, &e.public, &e.created));
+    assert!(row.matches_envelope());
+}
+
+#[test]
 fn cached_secret_only_answers_for_the_envelope_it_came_from() {
     let _serial = platform::testing::serial();
     let env = env();

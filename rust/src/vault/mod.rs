@@ -206,9 +206,28 @@ pub fn list(env: &Env) -> Result<Vec<Entry>> {
     rows.iter().map(|r| row_to_entry(r)).collect()
 }
 
+/// Write an entry: one in-place UPDATE when the row exists (so a crash
+/// mid-write never leaves the entry without a sealed copy, as a DELETE then
+/// INSERT could during `change_password`), else an [`insert`].
 fn store(env: &Env, e: &Entry) -> Result<()> {
-    env.exec(r#"DELETE FROM "Vault" WHERE "Id" = ?1"#, vec![SqlValue::Text(e.id.clone())])?;
-    insert(env, e)
+    let updated = env.exec(
+        r#"UPDATE "Vault" SET "Label" = ?2, "Kind" = ?3, "Backend" = ?4, "Provider" = ?5, "Public" = ?6, "Policy" = ?7, "Data" = ?8, "Created" = ?9 WHERE "Id" = ?1"#,
+        vec![
+            SqlValue::Text(e.id.clone()),
+            SqlValue::Text(e.label.clone()),
+            SqlValue::Text(e.kind.as_str().into()),
+            SqlValue::Text(e.backend.clone()),
+            SqlValue::Text(e.provider.clone()),
+            SqlValue::Text(e.public.clone()),
+            SqlValue::Text(serde_json::to_string(&e.policy).unwrap()),
+            SqlValue::Blob(e.data.clone()),
+            SqlValue::Text(e.created.clone()),
+        ],
+    )?;
+    if updated == 0 {
+        insert(env, e)?;
+    }
+    Ok(())
 }
 
 /// Add a row; fails (primary key) rather than replace an entry with that id.
@@ -337,6 +356,8 @@ pub fn create(env: &Env, n: NewEntry<'_>) -> Result<Entry> {
         other => return Err(Error::Env(format!("unknown vault backend {other:?} (secure, password)"))),
     }
     store(env, &e)?;
+    // Its public key was computed from the secret just sealed.
+    session::note_verified(&e);
     Ok(e)
 }
 
@@ -416,6 +437,9 @@ pub fn change_password(env: &Env, id: &str, old: &str, new: &str, kdf: blob::Kdf
     let secret = unseal(&e, Some(old), "")?;
     e.data = blob::seal_password(&e.meta(), new.as_bytes(), &secret, kdf).map_err(Error::Env)?;
     store(env, &e)?;
+    // The old envelope opened (authenticating its Public) and the new one
+    // seals the same metadata.
+    session::note_verified(&e);
     Ok(e)
 }
 

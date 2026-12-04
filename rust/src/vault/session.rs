@@ -147,17 +147,67 @@ pub fn secret_for_token(material: &str) -> Option<Result<Zeroizing<Vec<u8>>>> {
     })
 }
 
-/// The StoreKey public key behind a token (no unsealing), or None when
-/// `material` is not a token.
+/// The StoreKey public key behind a token, or None when `material` is not a
+/// token. New wallet shares are sealed to it, so the row's `Public` column
+/// (not authenticated by itself) is not taken on trust:
+///
+/// - it must agree with the metadata its envelope carries
+///   ([`Entry::matches_envelope`]), which stops an edit of the column alone;
+/// - once this process has opened that very envelope (or created it), the
+///   public key is known to be the one sealed with the secret and is used as
+///   is ([`note_verified`]);
+/// - otherwise, if the secret is at hand without prompting (a live unlock, or
+///   a password entry used with its password), it is opened now to prove it.
+///
+/// Left: a password/secure entry that is locked and was never opened in this
+/// process answers with the public key its envelope's (not yet authenticated)
+/// header names. An attacker able to rewrite the whole row can still forge
+/// that header until the entry is next unsealed; opening the entry first
+/// (`Vault:unlock`) closes it.
 pub fn public_for_token(material: &str) -> Option<Result<String>> {
     if !is_token(material) {
         return None;
     }
     Some(match lookup(material) {
-        Some(r) if r.entry.kind == Kind::StoreKey && !r.entry.public.is_empty() => Ok(r.entry.public.clone()),
+        Some(r) if r.entry.kind == Kind::StoreKey && !r.entry.public.is_empty() => verified_public(&r),
         Some(_) => Err(Error::Env("this vault entry has no public key".into())),
         None => Err(Error::Env("vault reference expired".into())),
     })
+}
+
+fn verified_public(r: &Ref) -> Result<String> {
+    let e = &r.entry;
+    if !e.matches_envelope() {
+        return Err(Error::Env("vault entry does not match its sealed metadata".into()));
+    }
+    if is_verified(e) {
+        return Ok(e.public.clone());
+    }
+    let at_hand = is_unlocked(r.scope, &e.id) || (e.backend == "password" && r.password.is_some());
+    if at_hand {
+        let reason = if r.reason.is_empty() { DEFAULT_REASON } else { &r.reason };
+        secret(e, r.scope, r.password.as_ref().map(|p| p.as_str()), reason)?;
+        note_verified(e);
+    }
+    Ok(e.public.clone())
+}
+
+/// StoreKey public keys known to be the ones sealed with their entry's
+/// secret: entry id → (SHA-256 of that envelope, public key). Public data;
+/// kept until the entry is deleted.
+static VERIFIED: LazyLock<Mutex<HashMap<String, ([u8; 32], String)>>> = LazyLock::new(Default::default);
+
+/// Record that `e`'s row — its `Public` included — is what its envelope
+/// authenticates: call after the envelope opened (its metadata is associated
+/// data, and the row was checked against it) or was just sealed here.
+pub(crate) fn note_verified(e: &Entry) {
+    if e.kind == Kind::StoreKey && !e.public.is_empty() {
+        VERIFIED.lock().unwrap().insert(e.id.clone(), (sha256(&e.data), e.public.clone()));
+    }
+}
+
+fn is_verified(e: &Entry) -> bool {
+    VERIFIED.lock().unwrap().get(&e.id).is_some_and(|(h, p)| *h == sha256(&e.data) && *p == e.public)
 }
 
 /// An entry's secret in session `scope` ([`crate::Env::vault_scope`]): from
@@ -181,6 +231,7 @@ pub fn secret(e: &Entry, scope: u64, password: Option<&str>, reason: &str) -> Re
         }
     }
     let s = super::unseal(e, password, reason)?;
+    note_verified(e);
     keep(e, key, &s);
     Ok(s)
 }
@@ -236,6 +287,7 @@ pub fn forget(scope: u64, id: &str) {
 /// Drop one entry's cached secret in every session (the entry was deleted).
 pub fn forget_everywhere(id: &str) {
     cache().retain(|(_, e), _| e != id);
+    VERIFIED.lock().unwrap().remove(id);
 }
 
 /// `Vault:lock` without an id, or the session closing: drop every cached
