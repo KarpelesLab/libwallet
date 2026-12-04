@@ -660,7 +660,7 @@ fn build_solana(env: &Env, account: &Account, info: &AccountKeyInfo, tx: &Json, 
     let from = crate::solana::pubkey_from_b64url(&account.pubkey).ok_or_else(|| Error::Env("bad account pubkey".into()))?;
     // Either a prebuilt message (dApp tx) or a transfer {to, value, recentBlockhash?}.
     let message: Vec<u8> = if let Some(m) = tx.get("message").or_else(|| tx.get("Message")).and_then(Json::as_str) {
-        decode_b58_or_b64(m)?
+        signer_message(m, &from)?
     } else {
         let to_b58 = tx.get("to").and_then(Json::as_str).ok_or_else(|| Error::Env("Transaction.to required".into()))?;
         let lamports: u64 = tx.get("value").and_then(Json::as_str).and_then(|s| s.parse().ok()).unwrap_or(0);
@@ -708,12 +708,21 @@ fn b58_32(s: &str) -> Result<[u8; 32]> {
     bs58::decode(s).into_vec().map_err(|e| Error::Env(format!("base58: {e}")))?.try_into().map_err(|_| Error::Env("expected 32 bytes".into()))
 }
 
-fn decode_b58_or_b64(s: &str) -> Result<Vec<u8>> {
+/// A prebuilt message (base58 or base64), accepted only if it is a
+/// transaction message naming `signer` as a signer — never arbitrary bytes.
+/// Some strings decode both ways: the reading that names the signer wins.
+fn signer_message(s: &str, signer: &[u8; 32]) -> Result<Vec<u8>> {
     use base64::Engine;
-    if let Ok(b) = bs58::decode(s).into_vec() {
-        return Ok(b);
+    let b58 = bs58::decode(s).into_vec().ok();
+    let b64 = base64::engine::general_purpose::STANDARD.decode(s).ok();
+    if b58.is_none() && b64.is_none() {
+        return Err(Error::Env("Transaction.message must be base58 or base64".into()));
     }
-    base64::engine::general_purpose::STANDARD.decode(s).map_err(|e| Error::Env(format!("message is neither base58 nor base64: {e}")))
+    [b58, b64]
+        .into_iter()
+        .flatten()
+        .find(|m| crate::solana::find_signer_slot(m, signer).is_some())
+        .ok_or_else(|| Error::Env("Transaction.message does not name this account as a signer".into()))
 }
 
 // ── Accepting the signer's answer ────────────────────────────────────────────

@@ -422,6 +422,25 @@ fn import_then_sign_solana_via_sol_signature() {
     let refused = request(h, &serde_json::json!({ "path": "Airgap:submitSignature", "params": { "Parts": frames, "RequestId": rid2 } }).to_string());
     assert_eq!(refused["result"], "error", "{refused}");
     assert!(refused["error"].as_str().unwrap().contains("does not verify"), "{refused}");
+
+    // A prebuilt message goes to the device only if it names this account
+    // as a signer, in either encoding; arbitrary bytes or someone else's
+    // transaction never do.
+    let prebuilt = |m: String| {
+        request(h, &serde_json::json!({ "path": "Airgap:signRequest", "params": { "Account": acct_id, "Offline": true, "Transaction": { "message": m } } }).to_string())
+    };
+    let mine = libwallet::solana::build_transfer_message(&sol_pub.clone().try_into().unwrap(), &[9u8; 32], 1, &[7u8; 32]);
+    for m in [bs58::encode(&mine).into_string(), base64::engine::general_purpose::STANDARD.encode(&mine)] {
+        let r = prebuilt(m);
+        assert_eq!(r["result"], "success", "{r}");
+        assert_eq!(r["data"]["payload"]["message"], bs58::encode(&mine).into_string());
+    }
+    let foreign = libwallet::solana::build_transfer_message(&[5u8; 32], &[9u8; 32], 1, &[7u8; 32]);
+    for m in [bs58::encode(&foreign).into_string(), base64::engine::general_purpose::STANDARD.encode(b"\xffsolana offchain arbitrary bytes")] {
+        let r = prebuilt(m);
+        assert_eq!(r["result"], "error", "{r}");
+        assert!(r["error"].as_str().unwrap().contains("signer"), "{r}");
+    }
     LibwalletDestroy(h);
 }
 
