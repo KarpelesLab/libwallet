@@ -213,6 +213,17 @@ fn with_path_id(params: &Value, id: &str) -> Value {
     }
 }
 
+/// The params copy [`with_path_id`] makes. It carries whatever secrets the
+/// request does (Keys, Password, Mnemonic…) and the dispatcher only wipes the
+/// original, so it is wiped when dropped, on every return path of [`route`].
+struct InjectedParams(Value);
+
+impl Drop for InjectedParams {
+    fn drop(&mut self) {
+        crate::vault::session::wipe_value(&mut self.0);
+    }
+}
+
 /// Route a request to its handler. Object-scoped paths (`Object/<id>[:action]`,
 /// the wire form the Dart client and the Go pobj router use) are parsed into
 /// `(object, id, action)`; the id is injected into `params` so the flat match
@@ -226,8 +237,8 @@ pub fn route(handle: &Handle, path: &str, verb: &str, params: &Value) -> ApiResu
     let injected;
     let params: &Value = match id {
         Some(id) => {
-            injected = with_path_id(params, id);
-            &injected
+            injected = InjectedParams(with_path_id(params, id));
+            &injected.0
         }
         None => params,
     };
