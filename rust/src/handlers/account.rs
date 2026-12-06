@@ -417,6 +417,12 @@ fn sign_tx_bitcoin(env: &Env, account: &crate::models::account::Account, params:
     if is_planned_bitcoin(tx) {
         let bad = |e: crate::Error| ApiError::new(400, e.to_string());
         let (chain_id, inputs, outputs, memo) = crate::bitcoin::parse_planned(account, tx, None).map_err(bad)?;
+        if chain_id == crate::zcash::CHAIN_ID {
+            let zparams = crate::zcash::ZcashParams::from_json(tx).map_err(bad)?;
+            let (raw, txid) = crate::bitcoin::sign_planned_zcash(env, &account.id, &unlock, &inputs, &outputs, memo.as_deref(), zparams).map_err(bad)?;
+            let hex = |b: &[u8]| b.iter().map(|b| format!("{b:02x}")).collect::<String>();
+            return Ok(serde_json::json!({ "raw": format!("0x{}", hex(&raw)), "txid": hex(&txid) }));
+        }
         // Legacy inputs' amounts are checked against `PrevTxs`.
         let prev = crate::bitcoin::prev_txs_from_json(tx.get("PrevTxs")).map_err(bad)?;
         let raw = crate::bitcoin::sign_planned_with(env, &account.id, &unlock, &chain_id, &inputs, &outputs, memo.as_deref(), &prev).map_err(bad)?;
@@ -610,7 +616,10 @@ pub async fn prepare_transaction_impl(env: &Env, params: &Value) -> ApiResult {
             crate::bitcoin::parse_native_utxos(&assets).map_err(ApiError::internal)?
         }
     };
+    let zcash = chain_id == crate::zcash::CHAIN_ID;
     let fee_rate = match tx.get("FeeRate").and_then(Value::as_u64).filter(|r| *r > 0) {
+        // Zcash pays ZIP-317's fee, which no rate enters.
+        _ if zcash => 0,
         Some(r) => r,
         None => {
             let url = resolve_rpc(env, params, "bitcoin")?;
@@ -646,6 +655,12 @@ pub async fn prepare_transaction_impl(env: &Env, params: &Value) -> ApiResult {
             prev.extend(crate::bitcoin::fetch_prev_txs_async(url, &missing).await.map_err(ApiError::internal)?);
         }
         transaction["PrevTxs"] = crate::bitcoin::prev_txs_to_json(&prev);
+    }
+    if zcash {
+        // The upgrade the transaction is for and when it expires, from the node.
+        let url = resolve_rpc(env, params, "bitcoin")?;
+        let zparams = crate::zcash::fetch_params(&url).await.map_err(|e| ApiError::new(502, e.to_string()))?;
+        zparams.write_json(&mut transaction);
     }
     Ok(serde_json::json!({
         "Transaction": transaction,
@@ -1003,11 +1018,18 @@ async fn bitcoin_send_async(env: &Env, account: &crate::models::account::Account
                 .map_err(ApiError::internal)?;
             let all = crate::bitcoin::parse_native_utxos(&assets).map_err(ApiError::internal)?;
             let control = coin_control(tx)?;
-            let raw = crate::bitcoin::build_and_sign_controlled_async(
-                env, &account.id, &unlock, &chain_id, to, amount, fee_rate, url, &all, &control,
-            )
-            .await
-            .map_err(ApiError::internal)?;
+            let raw = if chain_id == crate::zcash::CHAIN_ID {
+                let zparams = crate::zcash::fetch_params(url).await.map_err(|e| ApiError::new(502, e.to_string()))?;
+                crate::bitcoin::build_and_sign_zcash(env, &account.id, &unlock, to, amount, &all, &control, zparams)
+                    .map_err(ApiError::internal)?
+                    .0
+            } else {
+                crate::bitcoin::build_and_sign_controlled_async(
+                    env, &account.id, &unlock, &chain_id, to, amount, fee_rate, url, &all, &control,
+                )
+                .await
+                .map_err(ApiError::internal)?
+            };
             let hex: String = raw.iter().map(|b| format!("{b:02x}")).collect();
             let txid = crate::rpc::call_async(url, "sendrawtransaction", serde_json::json!([hex]))
                 .await

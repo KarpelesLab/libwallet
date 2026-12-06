@@ -74,6 +74,7 @@ pub mod recovery;
 // twins, so the module builds on wasm too.
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub mod tron;
+pub mod zcash;
 // Air-gapped signer interop (BC-UR / BBQr payloads, PSBT + eth/sol sign
 // requests): pure codecs + DB, builds everywhere.
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]

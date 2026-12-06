@@ -23,7 +23,7 @@ A number of features are still under development and this library is expected to
 | Solana | solana | ed25519 (EdDSA) | Balance, SOL transfers, SPL tokens, NFTs |
 | Tron | tron | secp256k1 (ECDSA) | Balance, TRX transfers, TRC-20 tokens |
 
-EVM chains include Ethereum, Polygon, BNB Chain, and any EVM-compatible network. Bitcoin-type chains include Bitcoin, Bitcoin Cash, Litecoin, Dogecoin, Monacoin, Namecoin, and Electra Protocol.
+EVM chains include Ethereum, Polygon, BNB Chain, and any EVM-compatible network. Bitcoin-type chains include Bitcoin, Bitcoin Cash, Litecoin, Dogecoin, Monacoin, Namecoin, Electra Protocol, and Zcash (transparent addresses).
 
 ## Features
 

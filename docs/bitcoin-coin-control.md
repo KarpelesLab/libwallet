@@ -37,7 +37,7 @@ when it is a Bitcoin-family one (the browser falls back to Bitcoin).
 | `Outputs` | Instead of `To`/`Amount`: `[{address, amount}, …]` to pay several recipients. |
 | `FeeRate` | sat/vB. Without it, the node's estimate for `Priority`. |
 | `Priority` | `low` (144 blocks), `medium` (6, the default) or `high` (2). |
-| `ChainId` | `bitcoin`, `litecoin`, `dogecoin`, `bitcoin-cash`. Defaults to the network's. |
+| `ChainId` | `bitcoin`, `litecoin`, `dogecoin`, `bitcoin-cash`, `zcash`. Defaults to the network's. |
 | `Inputs` | Coin control: spend exactly these `"<txid>:<vout>"` outputs, all of them and no other. |
 | `Exclude` | Coin control: never spend these. |
 | `ConfirmedOnly` | Coin control: leave unconfirmed outputs alone. |
@@ -66,6 +66,22 @@ The reply (amounts in satoshi):
 
 `Transaction` is the whole unsigned transaction: show its `UTXOs`, `Outputs`
 and `Fee` to the user.
+
+### Zcash
+
+Zcash (transparent `t1…` addresses only) uses the same account, calls and
+plan, with three differences:
+
+- the fee is ZIP-317's: 5,000 zatoshi per logical action (the larger of the
+  number of inputs and of output bytes / 34), and at least 10,000. `FeeRate`
+  and `Priority` are ignored and `FeeRate` reads back `0`;
+- the prepared transaction also carries `BranchId` (the consensus branch of
+  the next block, 8 hex digits) and `ExpiryHeight` (40 blocks on), both read
+  from the node's `getblockchaininfo`. Signing refuses a Zcash transaction
+  without them. A transaction left unsigned past its expiry height, or across
+  a network upgrade, has to be prepared again;
+- it is signed as a v5 transaction (ZIP-225, ZIP-244 digests), with no
+  replace-by-fee. Sending to a shielded or unified address is not supported.
 
 ## 3. Sign and send what was shown
 

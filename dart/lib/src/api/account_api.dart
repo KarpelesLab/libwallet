@@ -423,7 +423,8 @@ class PreparedBitcoinTransaction {
   /// unchanged ([AccountApi.signAndSendPrepared]).
   final Map<String, dynamic> transaction;
 
-  /// Chain id (`"bitcoin"`, `"litecoin"`, `"dogecoin"`, `"bitcoin-cash"`).
+  /// Chain id (`"bitcoin"`, `"litecoin"`, `"dogecoin"`, `"bitcoin-cash"`,
+  /// `"zcash"`).
   final String chain;
 
   /// The outputs being spent.

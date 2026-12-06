@@ -573,17 +573,25 @@ fn sign_and_send_bitcoin(
         .ok_or_else(|| ApiError::new(400, "amount is required"))?;
     let sats = bigint_to_u64(&sats_bi)
         .ok_or_else(|| ApiError::new(400, "amount exceeds representable u64 satoshis"))?;
-    let fee_rate = bitcoin_fee_rate(rpc, tx);
+    let zcash = net.chain_id == crate::zcash::CHAIN_ID;
+    // Zcash pays ZIP-317's fee, which no rate enters.
+    let fee_rate = if zcash { 0 } else { bitcoin_fee_rate(rpc, tx) };
 
     let unlock = unlock_from_params(params)?;
     let control = super::simulate::coin_control(tx);
     let bad = |e: crate::Error| ApiError::new(400, e.to_string());
     let xpub = account.xpub().map_err(bad)?;
     let all = crate::bitcoin::list_utxos(rpc, &xpub).map_err(bad)?;
-    let raw = crate::bitcoin::build_and_sign_controlled_rpc(
-        env, &account.id, &unlock, &net.chain_id, to, sats, fee_rate, rpc, &all, &control,
-    )
-    .map_err(bad)?;
+    let raw = if zcash {
+        let info = crate::rpc::call(rpc, "getblockchaininfo", json!([])).map_err(|e| ApiError::new(502, e.to_string()))?;
+        let zparams = crate::zcash::ZcashParams::from_chain_info(&info).map_err(|e| ApiError::new(502, e.to_string()))?;
+        crate::bitcoin::build_and_sign_zcash(env, &account.id, &unlock, to, sats, &all, &control, zparams).map_err(bad)?.0
+    } else {
+        crate::bitcoin::build_and_sign_controlled_rpc(
+            env, &account.id, &unlock, &net.chain_id, to, sats, fee_rate, rpc, &all, &control,
+        )
+        .map_err(bad)?
+    };
     let hex: String = raw.iter().map(|b| format!("{b:02x}")).collect();
     let hash = crate::rpc::call(rpc, "sendrawtransaction", json!([hex]))
         .map_err(ApiError::internal)?

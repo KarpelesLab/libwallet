@@ -107,7 +107,8 @@ pub fn parse_btc_amount(v: &serde_json::Value) -> Result<u64> {
 
 /// The receive/change address type + address-network name for a Bitcoin-family
 /// chain (Go `Account.bitcoinAddress`): segwit P2WPKH (bech32) for
-/// bitcoin/litecoin/monacoin, P2PKH for bitcoin-cash (cashaddr) and dogecoin.
+/// bitcoin/litecoin/monacoin, P2PKH for bitcoin-cash (cashaddr), dogecoin and
+/// zcash (transparent `t1…`).
 pub(crate) fn hd_address_kind(chain_id: &str) -> Result<(&'static str, &'static str)> {
     match chain_id {
         "bitcoin" => Ok(("p2wpkh", "bitcoin")),
@@ -115,6 +116,7 @@ pub(crate) fn hd_address_kind(chain_id: &str) -> Result<(&'static str, &'static 
         "monacoin" => Ok(("p2wpkh", "monacoin")),
         "bitcoin-cash" => Ok(("p2pkh", "bitcoincash")),
         "dogecoin" => Ok(("p2pkh", "dogecoin")),
+        crate::zcash::CHAIN_ID => Ok(("p2pkh", "zcash")),
         other => Err(Error::Env(format!("unsupported bitcoin-family chainId: {other}"))),
     }
 }
@@ -134,13 +136,22 @@ pub(crate) fn output_network(chain_id: &str) -> Result<&'static str> {
         "monacoin" => Ok("monacoin"),
         "dogecoin" => Ok("dogecoin"),
         "bitcoin-cash" | "bitcoincash" => Ok("bitcoin-cash"),
+        crate::zcash::CHAIN_ID => Ok("zcash"),
         other => Err(Error::Env(format!("unsupported bitcoin-family chainId: {other}"))),
     }
 }
 
 /// Add an output paying `address`, which must be an address of `chain_id`.
+/// (Zcash only lends its outputs to a `BtcTx` for checking: its transactions
+/// are built by [`crate::zcash`].)
 pub(crate) fn add_chain_output(tx: &mut BtcTx, chain_id: &str, address: &str, sats: u64) -> Result<()> {
     let network = output_network(chain_id)?;
+    if network == "zcash" {
+        let script = crate::zcash::output_script(address)?;
+        let n = tx.outputs.len();
+        tx.outputs.push(outscript::btctx::BtcTxOutput { amount: outscript::BtcAmount(sats), n, script });
+        return Ok(());
+    }
     tx.add_net_output(network, address, sats)
         .map_err(|e| Error::Env(format!("invalid {chain_id} address {address:?}: {e}")))
 }
@@ -190,6 +201,7 @@ fn format_catalog(chain_id: &str) -> Option<&'static [(&'static str, &'static st
         "monacoin" => Some(&[("p2wpkh", "Native SegWit"), ("p2pkh", "Legacy")]),
         "bitcoin-cash" => Some(&[("p2pkh", "CashAddr")]),
         "dogecoin" => Some(&[("p2pkh", "Standard")]),
+        crate::zcash::CHAIN_ID => Some(&[("p2pkh", "Transparent")]),
         _ => None,
     }
 }
@@ -520,6 +532,12 @@ pub(crate) const DUST_SATS: u64 = 546;
 
 /// [`select_utxos`] for a transaction of `outs` outputs (the change included).
 pub(crate) fn select_utxos_for(all: &[DiscoveredUtxo], want_sats: u64, outs: u64, fee_rate: u64) -> Result<(Vec<DiscoveredUtxo>, u64)> {
+    select_utxos_with(all, want_sats, |ins| fee_sats(ins, outs, fee_rate))
+}
+
+/// Largest-first coin selection until the total covers `want_sats` and the
+/// fee `fee_of` the selection so far.
+fn select_utxos_with(all: &[DiscoveredUtxo], want_sats: u64, fee_of: impl Fn(&[DiscoveredUtxo]) -> Result<u64>) -> Result<(Vec<DiscoveredUtxo>, u64)> {
     let mut sorted = all.to_vec();
     sorted.sort_by_key(|u| std::cmp::Reverse(u.amount_sats)); // largest first (stable)
     let mut total: u64 = 0;
@@ -527,7 +545,7 @@ pub(crate) fn select_utxos_for(all: &[DiscoveredUtxo], want_sats: u64, outs: u64
     for u in sorted {
         total = total.checked_add(u.amount_sats).ok_or_else(|| Error::Env("utxo total overflows".into()))?;
         out.push(u);
-        let fee = fee_sats(&out, outs, fee_rate)?;
+        let fee = fee_of(&out)?;
         let need = want_sats.checked_add(fee).ok_or_else(|| Error::Env("amount + fee overflows".into()))?;
         if total >= need {
             return Ok((out, total));
@@ -763,7 +781,13 @@ pub fn plan_transfer_with(
     let memo = options.memo.as_deref().filter(|m| !m.is_empty());
     let memo_size = memo_vsize(memo)?;
     let memo_fee = memo_size.checked_mul(fee_rate).ok_or_else(|| Error::Env("fee overflows".into()))?;
+    // Zcash's fee is ZIP-317's, by inputs and outputs; the rate does not apply.
+    let zcash = chain_id == crate::zcash::CHAIN_ID;
     let fee_for = |ins: &[DiscoveredUtxo], outs: u64| -> Result<u64> {
+        if zcash {
+            let output_bytes = outs.saturating_mul(crate::zcash::P2PKH_OUTPUT_BYTES).saturating_add(memo_size);
+            return Ok(crate::zcash::zip317_fee(ins.len() as u64, output_bytes));
+        }
         fee_sats(ins, outs, fee_rate)?.checked_add(memo_fee).ok_or_else(|| Error::Env("fee overflows".into()))
     };
     if acct.kind != "bitcoin" {
@@ -837,8 +861,7 @@ pub fn plan_transfer_with(
                 let total = total_of(&selected)?;
                 (selected, total)
             } else {
-                let need = want.checked_add(memo_fee).ok_or_else(|| Error::Env("amount + fee overflows".into()))?;
-                select_utxos_for(&utxos_of(&pool), need, n + 1, fee_rate)?
+                select_utxos_with(&utxos_of(&pool), want, |ins| fee_for(ins, n + 1))?
             };
             let mut outputs: Vec<PlannedOutput> =
                 outs.iter().map(|(address, amount)| PlannedOutput { address: address.clone(), amount: *amount, path: None }).collect();
@@ -1023,6 +1046,7 @@ pub fn message_prefix(chain_id: &str) -> Option<Vec<u8>> {
         "litecoin" => "Litecoin Signed Message:\n",
         "dogecoin" => "Dogecoin Signed Message:\n",
         "monacoin" => "Monacoin Signed Message:\n",
+        crate::zcash::CHAIN_ID => "Zcash Signed Message:\n",
         _ => return None,
     };
     let mut buf = Vec::with_capacity(1 + magic.len());
@@ -1234,6 +1258,9 @@ fn sign_transfer_inner(
     outputs: &[(String, u64)],
     prev_txs: &PrevTxs,
 ) -> Result<Vec<u8>> {
+    if chain_id == Some(crate::zcash::CHAIN_ID) {
+        return Err(Error::Env("a Zcash transfer needs a prepared transaction (Account:prepareTransaction)".into()));
+    }
     // A legacy input's amount is not covered by its signature: take it only
     // from its (txid-checked) previous transaction.
     for u in utxos.iter().filter(|u| !u.script_pubkey.is_empty()) {
@@ -1323,11 +1350,14 @@ pub type PrevTxs = std::collections::HashMap<String, Vec<u8>>;
 
 /// Whether an input of `scheme` on `chain_id` is signed without its signature
 /// committing to the amount it spends: a legacy (non-witness) input, unless
-/// Bitcoin Cash's SIGHASH_FORKID covers the amount. Such an input's amount
+/// Bitcoin Cash's SIGHASH_FORKID covers the amount (Zcash's ZIP-244 digests
+/// always do). Such an input's amount
 /// must come from its previous transaction, not from what a node (or host)
 /// claims: an under-stated amount would silently go to the miners as fee.
 pub fn amount_unsigned(chain_id: &str, scheme: &str) -> bool {
-    !matches!(scheme, "p2wpkh" | "p2sh:p2wpkh" | "p2sh-p2wpkh" | "p2tr") && chain_id != "bitcoin-cash"
+    !matches!(scheme, "p2wpkh" | "p2sh:p2wpkh" | "p2sh-p2wpkh" | "p2tr")
+        && chain_id != "bitcoin-cash"
+        && chain_id != crate::zcash::CHAIN_ID
 }
 
 /// The txids (display hex) whose previous transaction must be known to sign
@@ -1624,7 +1654,9 @@ pub fn sign_planned_with(
     memo: Option<&str>,
     prev_txs: &PrevTxs,
 ) -> Result<Vec<u8>> {
-    use base64::Engine;
+    if chain_id == crate::zcash::CHAIN_ID {
+        return Err(Error::Env("a Zcash transfer is signed with its branch id and expiry height (sign_planned_zcash)".into()));
+    }
     let acct = crate::models::account::fetch(env, account_id)?
         .ok_or_else(|| Error::Env("account not found".into()))?;
     if acct.kind != "bitcoin" {
@@ -1634,86 +1666,18 @@ pub fn sign_planned_with(
         return Err(Error::Env("a transfer needs at least one input and one output".into()));
     }
     let (default_script, _) = hd_address_kind(chain_id)?;
-    let account_pub: [u8; 33] = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(&acct.pubkey)
-        .map_err(|e| Error::Env(format!("bad account pubkey: {e}")))?
-        .try_into()
-        .map_err(|_| Error::Env("account pubkey not 33 bytes".into()))?;
-    let account_cc: [u8; 32] = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(&acct.chaincode)
-        .map_err(|e| Error::Env(format!("bad chaincode: {e}")))?
-        .try_into()
-        .map_err(|_| Error::Env("chaincode not 32 bytes".into()))?;
-    let account_il = {
-        let s = acct.il.as_str().unwrap_or("0");
-        BigInt::parse_bytes(s.as_bytes(), 10).unwrap_or_else(|| BigInt::from(0))
-    };
-    let wallet_id = acct.wallet.clone();
-    let key_path = acct.path.clone(); // mnemonic wallets derive the account node here
-
-    // 3. Per-input signer: derive each input's key + combined tweak.
-    struct InputPlan {
-        txid: [u8; 32],
-        vout: u32,
-        amount: u64,
-        scheme: String,
-        child_pub: [u8; 33],
-        tweak: [u8; 32],
-        prev_script: Vec<u8>,
-    }
-    let mut plans = Vec::with_capacity(selected.len());
-    for u in selected {
-        let (txid, vout) = parse_txo_ref(&u.txo)?;
-        let (chain, index) = u.hd_path()?;
-        let (child_pub, child_tweak) =
-            crate::hdderive::derive_pub_tweak(&account_pub, &account_cc, &[chain, index])
-                .map_err(|e| Error::Env(e.to_string()))?;
-        let scheme = if u.script.is_empty() { default_script.to_owned() } else { u.script.clone() };
-        let prev_script = outscript::script::Script::new(
-            SecpPublicKey::from_sec1(&child_pub).map_err(|e| Error::Env(format!("{e:?}")))?,
-        )
-        .out(&scheme)
-        .map_err(oserr)?
-        .bytes()
-        .to_vec();
-        if amount_unsigned(chain_id, &scheme) {
-            check_prev_output(prev_txs, &txid, vout, u.amount_sats, &prev_script)?;
+    let plans = input_plans(&acct, selected, default_script)?;
+    for p in &plans {
+        if amount_unsigned(chain_id, &p.scheme) {
+            check_prev_output(prev_txs, &p.txid, p.vout, p.amount, &p.prev_script)?;
         }
-        plans.push(InputPlan {
-            txid,
-            vout,
-            amount: u.amount_sats,
-            scheme,
-            child_pub,
-            tweak: combine_tweak(&account_il, &child_tweak),
-            prev_script,
-        });
     }
 
     // bitcoin-cash requires SIGHASH_FORKID.
     let sighash: u32 = if chain_id == "bitcoin-cash" { 0x41 } else { 0 };
 
     // Build the signers (self-verifying) and their prev scripts.
-    let signers: Vec<TssSigner> = plans
-        .iter()
-        .map(|p| {
-            let pubkey = SecpPublicKey::from_sec1(&p.child_pub)
-                .map_err(|e| Error::Env(format!("bad child pubkey: {e:?}")))?;
-            let wid = wallet_id.clone();
-            let kpath = key_path.clone();
-            let tweak = p.tweak;
-            Ok(TssSigner {
-                pubkey,
-                last_error: RefCell::new(None),
-                sign_digest: Box::new(move |digest: &[u8; 32]| {
-                    let (r, s, v) = crate::models::wallet::dkls_sign_digest_at(env, &wid, unlock, &kpath, &tweak, digest)
-                        .map_err(|e| e.to_string())?;
-                    let (s, _) = normalize_low_s(s, v);
-                    Ok((r, s))
-                }),
-            })
-        })
-        .collect::<Result<_>>()?;
+    let signers = input_signers(env, &acct, unlock, &plans)?;
 
     // 4. Assemble the tx.
     let mut tx = BtcTx { version: 2, locktime: 0, ..BtcTx::default() };
@@ -1749,6 +1713,141 @@ pub fn sign_planned_with(
     Ok(tx.to_bytes())
 }
 
+/// An input about to be signed: the output it spends and the key it is
+/// locked to, with the wallet-root tweak of that key.
+struct InputPlan {
+    txid: [u8; 32],
+    vout: u32,
+    amount: u64,
+    scheme: String,
+    child_pub: [u8; 33],
+    tweak: [u8; 32],
+    /// The script of the output it spends.
+    prev_script: Vec<u8>,
+}
+
+/// Derive each of `selected`'s keys (`m/<chain>/<index>` below the account)
+/// and its combined tweak; an input without a script kind is `default_script`.
+fn input_plans(acct: &crate::models::account::Account, selected: &[DiscoveredUtxo], default_script: &str) -> Result<Vec<InputPlan>> {
+    let (account_pub, account_cc) = account_keys(acct)?;
+    let account_il = {
+        let s = acct.il.as_str().unwrap_or("0");
+        BigInt::parse_bytes(s.as_bytes(), 10).unwrap_or_else(|| BigInt::from(0))
+    };
+    selected
+        .iter()
+        .map(|u| {
+            let (txid, vout) = parse_txo_ref(&u.txo)?;
+            let (chain, index) = u.hd_path()?;
+            let (child_pub, child_tweak) = crate::hdderive::derive_pub_tweak(&account_pub, &account_cc, &[chain, index])
+                .map_err(|e| Error::Env(e.to_string()))?;
+            let scheme = if u.script.is_empty() { default_script.to_owned() } else { u.script.clone() };
+            let prev_script = outscript::script::Script::new(
+                SecpPublicKey::from_sec1(&child_pub).map_err(|e| Error::Env(format!("{e:?}")))?,
+            )
+            .out(&scheme)
+            .map_err(oserr)?
+            .bytes()
+            .to_vec();
+            let tweak = combine_tweak(&account_il, &child_tweak);
+            Ok(InputPlan { txid, vout, amount: u.amount_sats, scheme, child_pub, tweak, prev_script })
+        })
+        .collect()
+}
+
+/// One self-verifying threshold signer per input, each under its own key.
+fn input_signers<'a>(
+    env: &'a Env,
+    acct: &crate::models::account::Account,
+    unlock: &'a [(String, String)],
+    plans: &[InputPlan],
+) -> Result<Vec<TssSigner<'a>>> {
+    plans
+        .iter()
+        .map(|p| {
+            let pubkey = SecpPublicKey::from_sec1(&p.child_pub)
+                .map_err(|e| Error::Env(format!("bad child pubkey: {e:?}")))?;
+            let wid = acct.wallet.clone();
+            let kpath = acct.path.clone(); // mnemonic wallets derive the account node here
+            let tweak = p.tweak;
+            Ok(TssSigner {
+                pubkey,
+                last_error: RefCell::new(None),
+                sign_digest: Box::new(move |digest: &[u8; 32]| {
+                    let (r, s, v) = crate::models::wallet::dkls_sign_digest_at(env, &wid, unlock, &kpath, &tweak, digest)
+                        .map_err(|e| e.to_string())?;
+                    let (s, _) = normalize_low_s(s, v);
+                    Ok((r, s))
+                }),
+            })
+        })
+        .collect()
+}
+
+/// [`sign_planned`] for Zcash: spend exactly `selected` (transparent P2PKH
+/// outputs of the account) into exactly `outputs` (`t1…`/`t3…` addresses)
+/// and the `memo`, as a v5 transaction for the upgrade and expiry `params`
+/// name (read from the node when the transfer was prepared). Returns the raw
+/// transaction and its id (display order).
+pub fn sign_planned_zcash(
+    env: &Env,
+    account_id: &str,
+    unlock: &[(String, String)],
+    selected: &[DiscoveredUtxo],
+    outputs: &[(String, u64)],
+    memo: Option<&str>,
+    params: crate::zcash::ZcashParams,
+) -> Result<(Vec<u8>, [u8; 32])> {
+    let acct = crate::models::account::fetch(env, account_id)?
+        .ok_or_else(|| Error::Env("account not found".into()))?;
+    if acct.kind != "bitcoin" {
+        return Err(Error::Env("account is not bitcoin".into()));
+    }
+    if selected.is_empty() || outputs.is_empty() {
+        return Err(Error::Env("a transfer needs at least one input and one output".into()));
+    }
+    let plans = input_plans(&acct, selected, "p2pkh")?;
+    if let Some(p) = plans.iter().find(|p| p.scheme != "p2pkh") {
+        return Err(Error::Env(format!("a Zcash input is P2PKH, not {}", p.scheme)));
+    }
+    let signers = input_signers(env, &acct, unlock, &plans)?;
+    let mut outs: Vec<(Vec<u8>, u64)> = outputs
+        .iter()
+        .map(|(address, amount)| Ok((crate::zcash::output_script(address)?, *amount)))
+        .collect::<Result<_>>()?;
+    if let Some(memo) = memo {
+        outs.push((memo_script(memo)?, 0));
+    }
+    let inputs: Vec<crate::zcash::SpendInput> = plans
+        .iter()
+        .map(|p| crate::zcash::SpendInput { txid: p.txid, vout: p.vout, amount: p.amount, pubkey: p.child_pub })
+        .collect();
+    crate::zcash::sign_v5(params, &inputs, &outs, |index, digest| {
+        signers[index]
+            .sign_ecdsa_der(digest)
+            .map(|der| der.as_bytes().to_vec())
+            .map_err(|_| sign_failed(&signers, outscript::Error::Signer))
+    })
+}
+
+/// [`build_and_sign_controlled`] for Zcash: plan a payment of `want` zatoshi
+/// to `recipient` (ZIP-317 fee, change to the next change address) and sign
+/// it for `params`. Returns the raw transaction and its id.
+#[allow(clippy::too_many_arguments)]
+pub fn build_and_sign_zcash(
+    env: &Env,
+    account_id: &str,
+    unlock: &[(String, String)],
+    recipient: &str,
+    want: u64,
+    all: &[DiscoveredUtxo],
+    control: &CoinControl,
+    params: crate::zcash::ZcashParams,
+) -> Result<(Vec<u8>, [u8; 32])> {
+    let (inputs, outputs) = plan_controlled(env, account_id, crate::zcash::CHAIN_ID, recipient, want, 0, all, control)?;
+    sign_planned_zcash(env, account_id, unlock, &inputs, &outputs, None, params)
+}
+
 /// Sign a caller-provided raw Bitcoin transaction (Go `SignRawBitcoinTx`, behind
 /// mpurse_signRawTransaction): parse it, fetch the account's UTXOs to resolve
 /// each input's derivation path + amount + script, sign every input under its
@@ -1764,6 +1863,9 @@ pub fn sign_raw_tx(
     raw_tx: &[u8],
 ) -> Result<Vec<u8>> {
     use base64::Engine;
+    if chain_id == crate::zcash::CHAIN_ID {
+        return Err(Error::Env("signing a raw Zcash transaction is not supported".into()));
+    }
     let mut btx = BtcTx::from_bytes(raw_tx).map_err(oserr)?;
     if btx.inputs.is_empty() {
         return Err(Error::Env("tx has no inputs".into()));
@@ -2103,6 +2205,7 @@ mod tests {
             ("monacoin", address_for(&pk, "p2wpkh", "monacoin").unwrap()),
             ("dogecoin", address_for(&pk, "p2pkh", "dogecoin").unwrap()),
             ("bitcoin-cash", address_for(&pk, "p2pkh", "bitcoincash").unwrap()),
+            ("zcash", address_for(&pk, "p2pkh", "zcash").unwrap()),
         ];
         for (chain, addr) in &own {
             let mut tx = BtcTx::default();
@@ -2127,7 +2230,7 @@ mod tests {
         }
         let testnet = address_for(&pk, "p2wpkh", "bitcoin-testnet").unwrap();
         assert!(testnet.starts_with("tb1"));
-        for chain in ["bitcoin", "litecoin", "monacoin", "dogecoin", "bitcoin-cash"] {
+        for chain in ["bitcoin", "litecoin", "monacoin", "dogecoin", "bitcoin-cash", "zcash"] {
             assert!(add_chain_output(&mut BtcTx::default(), chain, &testnet, 1000).is_err(), "{chain} accepted {testnet}");
         }
         // No silent fallback to auto-detection for a chain we don't know.
@@ -2452,6 +2555,71 @@ mod tests {
         assert_eq!(plan.outputs.len(), 1);
         assert_eq!(plan.fee, with_change + 500);
         parse_planned(&a, &plan.to_json(), None).unwrap();
+    }
+
+    // A Zcash plan pays ZIP-317's fee and sends change to a t1 address; it is
+    // signed as a v5 transaction (each input under its own derived key, each
+    // signature verified by the signer), never as a Bitcoin one.
+    #[test]
+    fn a_zcash_plan_signs_as_a_v5_transaction() {
+        use outscript::zcashtx::{ZcashTx, ZcashTxIn, ZcashTxOut};
+        let (env, a, unlock) = plan_account();
+        let (account_pub, account_cc) = account_keys(&a).unwrap();
+        let mut all = vec![coin(1, 40_000_000, "m/1/2", 7), coin(2, 100_000_000, "m/0/3", 9), coin(3, 5_000_000, "m/0/1", 9)];
+        all.iter_mut().for_each(|u| u.script = "p2pkh".into());
+        let to = address_for(&any_pubkey(), "p2pkh", "zcash").unwrap();
+        let control = CoinControl { inputs: vec![all[0].txo.clone(), all[1].txo.clone()], ..Default::default() };
+        // The rate is ignored: two inputs, two outputs, the grace actions.
+        let plan = plan_transfer(&a, "zcash", None, &Spend::Outputs(vec![(to.clone(), 90_000_000)]), 50, &all, &control).unwrap();
+        assert_eq!(plan.fee, 10_000);
+        assert_eq!(plan.outputs.len(), 2);
+        let change = &plan.outputs[1];
+        assert!(change.address.starts_with("t1") && change.path.is_some(), "{change:?}");
+        assert_eq!(plan.inputs[0].address, address_for(&crate::hdderive::derive_pub(&account_pub, &account_cc, &[1, 2]).unwrap(), "p2pkh", "zcash").unwrap());
+
+        let mut json = plan.to_json();
+        let params = crate::zcash::ZcashParams { branch_id: outscript::zcashtx::branch::NU6_1, expiry_height: 3_200_041 };
+        params.write_json(&mut json);
+        let (chain_id, inputs, outputs, memo) = parse_planned(&a, &json, None).unwrap();
+        assert_eq!(chain_id, "zcash");
+        // Not as a Bitcoin transaction, on any of the Bitcoin-format paths.
+        assert!(sign_planned(&env, &a.id, &unlock, &chain_id, &inputs, &outputs, None).is_err());
+        let utxo = Utxo { txid: [1; 32], vout: 0, amount: 40_000_000, script_pubkey: Vec::new() };
+        assert!(sign_transfer_on_chain(&env, &a.id, &unlock, "zcash", &[utxo], &[(to.clone(), 1_000)]).is_err());
+
+        let read = crate::zcash::ZcashParams::from_json(&json).unwrap();
+        let (raw, txid) = sign_planned_zcash(&env, &a.id, &unlock, &inputs, &outputs, memo.as_deref(), read).unwrap();
+        let mut ins = [ZcashTxIn::default(); 2];
+        let mut outs = [ZcashTxOut::default(); 2];
+        let tx = ZcashTx::parse_into(&raw, &mut ins, &mut outs).unwrap();
+        assert_eq!(tx.txid().unwrap(), txid);
+        assert_eq!((tx.consensus_branch_id, tx.expiry_height), (params.branch_id, params.expiry_height));
+        assert_eq!(tx.inputs[0].txid, [1u8; 32]);
+        assert_eq!(tx.outputs[0].amount, 90_000_000);
+        assert_eq!(tx.outputs[0].script, crate::zcash::output_script(&to).unwrap().as_slice());
+        // Each scriptSig carries the key of the address its input is locked to.
+        for (input, path) in tx.inputs.iter().zip([[1, 2], [0, 3]]) {
+            let key = crate::hdderive::derive_pub(&account_pub, &account_cc, &path).unwrap();
+            assert!(input.script_sig.ends_with(&key), "{path:?}");
+        }
+
+        // A memo is an OP_RETURN output, and its bytes enter the fee.
+        let options = PlanOptions { memo: Some("=:ETH.ETH:0x0000000000000000000000000000000000000000".into()), ..Default::default() };
+        let plan = plan_transfer_with(&a, "zcash", None, &Spend::Outputs(vec![(to.clone(), 90_000_000)]), 0, &all, &control, &options).unwrap();
+        // 34 + 34 + 63 output bytes: four actions.
+        assert_eq!(plan.fee, 20_000);
+        let outputs: Vec<(String, u64)> = plan.outputs.iter().map(|o| (o.address.clone(), o.amount)).collect();
+        let (raw, _) = sign_planned_zcash(&env, &a.id, &unlock, &inputs, &outputs, plan.memo.as_deref(), params).unwrap();
+        let mut outs = [ZcashTxOut::default(); 3];
+        let tx = ZcashTx::parse_into(&raw, &mut ins, &mut outs).unwrap();
+        assert_eq!(tx.outputs[2].amount, 0);
+        assert_eq!(tx.outputs[2].script[0], 0x6a);
+
+        // Without the chain parameters, or with a SegWit input, nothing is signed.
+        assert!(crate::zcash::ZcashParams::from_json(&plan.to_json()).is_err());
+        let mut segwit = inputs.clone();
+        segwit[0].script = "p2wpkh".into();
+        assert!(sign_planned_zcash(&env, &a.id, &unlock, &segwit, &outputs, None, params).is_err());
     }
 
     // Each chain's plan signs: every input under its own derived key, BCH with
