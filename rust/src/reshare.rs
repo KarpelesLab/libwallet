@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 use tsslib::frosttss::{Key as FrostKey, Keygen, Resharing};
-use tsslib::tss::{BrokerResult, JsonMessage, MessageBroker, Parameters, PartyId, ReSharingParameters};
+use tsslib::tss::{BrokerResult, Message, MessageBroker, Parameters, PartyId, ReSharingParameters};
 
 use crate::sign::KeyDescription;
 use crate::{Env, Error, Result};
@@ -119,7 +119,7 @@ impl WdronePeer {
     /// Forward an outbound tss message to the wdrone (Go `spotPeer.Send`). The
     /// sender uses the relative `/<sid>/<party>` form so the relay prepends this
     /// client's authenticated id → Go-identical `k.<self>/<sid>/<party>`.
-    fn send(&self, msg: &JsonMessage) -> BrokerResult {
+    fn send(&self, msg: &Message) -> BrokerResult {
         let body = serde_json::to_vec(msg).map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?;
         let peer = self.peer.lock().unwrap().clone();
         let base = format!("{peer}/walletsign/{}", self.sid);
@@ -135,7 +135,7 @@ impl WdronePeer {
 }
 
 impl RemoteParty for WdronePeer {
-    fn send(&self, msg: &JsonMessage) -> BrokerResult {
+    fn send(&self, msg: &Message) -> BrokerResult {
         WdronePeer::send(self, msg)
     }
 }
@@ -764,7 +764,7 @@ pub fn join_sign(
 /// Audit KC-02: frames arriving from the network must not be able to pose as
 /// an in-process party.
 #[cfg(test)]
-#[allow(deprecated)] // `JsonMessage`, as in the rest of this module
+#[allow(deprecated)] // `Message`, as in the rest of this module
 mod inbound_sender_tests {
     use super::*;
     use crate::reshare_common::check_inbound_sender;
@@ -773,7 +773,7 @@ mod inbound_sender_tests {
 
     struct Counter(AtomicUsize);
     impl MessageReceiver for Counter {
-        fn receive(&self, _msg: &JsonMessage) -> BrokerResult {
+        fn receive(&self, _msg: &Message) -> BrokerResult {
             self.0.fetch_add(1, Ordering::SeqCst);
             Ok(())
         }
@@ -783,7 +783,7 @@ mod inbound_sender_tests {
         PartyId::new(id.to_string(), id.to_string(), id.as_bytes().to_vec())
     }
 
-    fn frame(from: Option<&str>, to: Option<&str>) -> JsonMessage {
+    fn frame(from: Option<&str>, to: Option<&str>) -> Message {
         let v = json!({
             "type": "round1",
             "from": from.map(|f| serde_json::to_value(party(f)).unwrap()),
@@ -865,7 +865,7 @@ mod inbound_sender_tests {
         let (hub, ca, cb) = hub_ab();
         struct Sink;
         impl RemoteParty for Sink {
-            fn send(&self, _msg: &JsonMessage) -> BrokerResult {
+            fn send(&self, _msg: &Message) -> BrokerResult {
                 Ok(())
             }
         }
@@ -877,7 +877,7 @@ mod inbound_sender_tests {
                 "to": to.map(|t| serde_json::to_value(party(t)).unwrap()),
                 "data": {},
             });
-            serde_json::from_value::<JsonMessage>(v).unwrap()
+            serde_json::from_value::<Message>(v).unwrap()
         };
         assert!(hub.deliver(&forged(Some("b"))).is_err());
         assert!(hub.deliver(&forged(None)).is_err());
@@ -892,7 +892,7 @@ mod inbound_sender_tests {
         let (hub, _ca, cb) = hub_ab();
         struct Sink;
         impl RemoteParty for Sink {
-            fn send(&self, _msg: &JsonMessage) -> BrokerResult {
+            fn send(&self, _msg: &Message) -> BrokerResult {
                 Ok(())
             }
         }

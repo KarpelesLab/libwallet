@@ -16,7 +16,7 @@ use futures_util::StreamExt;
 use serde_json::{json, Value};
 
 use tsslib::frosttss::{Key as FrostKey, Keygen};
-use tsslib::tss::{BrokerResult, Message as JsonMessage, MessageBroker, MessageReceiver, Parameters};
+use tsslib::tss::{BrokerResult, Message as Message, MessageBroker, MessageReceiver, Parameters};
 
 use crate::env::Env;
 use crate::error::{Error, Result};
@@ -28,7 +28,7 @@ struct OutMsg { target: String, sender: String, body: Vec<u8> }
 #[derive(Default)]
 struct Inner {
     handlers: HashMap<String, Arc<dyn MessageReceiver + Send + Sync>>,
-    pending: HashMap<String, Vec<JsonMessage>>,
+    pending: HashMap<String, Vec<Message>>,
 }
 
 /// Single-local-party wasm ceremony broker (tsslib `MessageBroker`). Outbound
@@ -52,7 +52,7 @@ impl WasmBroker {
         self.peers.values().map(|(_, p)| p).filter(|p| seen.insert((*p).clone())).cloned().collect()
     }
     fn enqueue_raw(&self, o: OutMsg) { let _ = self.out.unbounded_send(o); }
-    fn enqueue_out(&self, msg: &JsonMessage) {
+    fn enqueue_out(&self, msg: &Message) {
         let body = match serde_json::to_vec(msg) { Ok(b) => b, Err(_) => return };
         let from_id = msg.from.as_ref().map(|f| f.id.clone()).unwrap_or_default();
         let sender = format!("/{}/{}", self.sid, from_id);
@@ -69,7 +69,7 @@ impl WasmBroker {
             }
         }
     }
-    fn dispatch_inbound(&self, msg: JsonMessage) {
+    fn dispatch_inbound(&self, msg: Message) {
         let h = self.inner.lock().unwrap().handlers.get(&msg.typ).cloned();
         match h {
             Some(h) => { let _ = h.receive(&msg); }
@@ -83,7 +83,7 @@ impl WasmBroker {
         let from_peer = |spot: &str| sender.split('/').next() == Some(spot.split('/').next().unwrap_or(""));
         // Only a committee peer has a say here — a `walletsign:error` included.
         if !self.peers.values().any(|(_, spot)| !spot.is_empty() && from_peer(spot)) { return Ok(()); }
-        let jm: JsonMessage = match serde_json::from_slice(bytes) { Ok(m) => m, Err(_) => return Ok(()) };
+        let jm: Message = match serde_json::from_slice(bytes) { Ok(m) => m, Err(_) => return Ok(()) };
         if jm.typ.is_empty() { return Ok(()); }
         if jm.typ == "walletsign:error" {
             let r = match &jm.data { tsslib::tss::Payload::Json(v) => v.as_str().unwrap_or("").to_string(), _ => String::new() };
@@ -103,7 +103,7 @@ impl WasmBroker {
 }
 
 impl MessageReceiver for WasmBroker {
-    fn receive(&self, msg: &JsonMessage) -> BrokerResult {
+    fn receive(&self, msg: &Message) -> BrokerResult {
         if msg.from.as_ref().map(|f| f.id.as_str()) == Some(self.self_id.as_str()) {
             self.enqueue_out(msg);
         } else {
@@ -276,7 +276,7 @@ struct QueuedRemote {
 }
 
 impl RemoteParty for QueuedRemote {
-    fn send(&self, msg: &JsonMessage) -> BrokerResult {
+    fn send(&self, msg: &Message) -> BrokerResult {
         let body = serde_json::to_vec(msg).map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?;
         let kind = if msg.to.is_some() { "single" } else { "broadcast" };
         let from_id = msg.from.as_ref().map(|f| f.id.clone()).unwrap_or_default();

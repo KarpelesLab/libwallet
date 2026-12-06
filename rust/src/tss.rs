@@ -14,7 +14,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use tsslib::frosttss::Keygen;
-use tsslib::tss::{BrokerResult, JsonMessage, MessageBroker, MessageReceiver, Parameters, PartyId};
+use tsslib::tss::{BrokerResult, Message, MessageBroker, MessageReceiver, Parameters, PartyId};
 
 pub use tsslib::frosttss::{Key, SignatureData};
 
@@ -43,7 +43,7 @@ pub struct LocalHub {
 
 struct HubInner {
     handlers: HashMap<String, Arc<dyn MessageReceiver + Send + Sync>>,
-    pending: HashMap<String, Vec<JsonMessage>>,
+    pending: HashMap<String, Vec<Message>>,
 }
 
 impl LocalHub {
@@ -68,7 +68,7 @@ impl LocalHub {
         self.peers.get().expect("peers wired")
     }
 
-    fn deliver_inbound(&self, msg: &JsonMessage) -> BrokerResult {
+    fn deliver_inbound(&self, msg: &Message) -> BrokerResult {
         let handler = {
             let mut inner = self.inner.lock().unwrap();
             match inner.handlers.get(&msg.typ) {
@@ -87,7 +87,7 @@ impl LocalHub {
 }
 
 impl MessageReceiver for LocalHub {
-    fn receive(&self, msg: &JsonMessage) -> BrokerResult {
+    fn receive(&self, msg: &Message) -> BrokerResult {
         let from_index = msg.from.as_ref().map(|p| p.index).unwrap_or(-1);
         if from_index == self.party_index as i32 {
             match &msg.to {

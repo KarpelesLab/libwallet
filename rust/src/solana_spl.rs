@@ -370,7 +370,7 @@ pub struct CloseTarget {
 pub fn build_close_accounts_message(owner: &[u8; 32], targets: &[CloseTarget], recent_blockhash: &[u8; 32]) -> Vec<u8> {
     let mut writable: Vec<[u8; 32]> = Vec::new();
     let mut readonly: Vec<[u8; 32]> = Vec::new();
-    let mut push = |list: &mut Vec<[u8; 32]>, k: [u8; 32]| {
+    let push = |list: &mut Vec<[u8; 32]>, k: [u8; 32]| {
         if !list.contains(&k) {
             list.push(k);
         }

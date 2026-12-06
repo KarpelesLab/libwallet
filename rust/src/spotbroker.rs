@@ -3,7 +3,7 @@
 //!
 //! The all-local [`crate::tss::LocalHub`] delivers tsslib messages in-process; a
 //! cross-device (RemoteKey / device-transfer) ceremony instead serializes each
-//! outbound [`JsonMessage`] and ships it to the peer (over spotlib in
+//! outbound [`Message`] and ships it to the peer (over spotlib in
 //! production), and deserializes inbound bytes back into the local tsslib
 //! handlers. This module is that broker — transport-agnostic (the send side is a
 //! closure) and inbound-buffering (messages that arrive before their handler
@@ -15,7 +15,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use tsslib::tss::{BrokerResult, JsonMessage, MessageBroker, MessageReceiver};
+use tsslib::tss::{BrokerResult, Message, MessageBroker, MessageReceiver};
 
 /// Serialize-and-send an outbound message to the peer. In production this is a
 /// spotlib `SendToWithFrom`; in tests it's an in-memory channel to the peer.
@@ -34,7 +34,7 @@ pub struct SpotBroker {
 #[derive(Default)]
 struct Inner {
     handlers: HashMap<String, Arc<dyn MessageReceiver + Send + Sync>>,
-    pending: HashMap<String, Vec<JsonMessage>>,
+    pending: HashMap<String, Vec<Message>>,
 }
 
 impl SpotBroker {
@@ -47,13 +47,13 @@ impl SpotBroker {
     /// Deliver a serialized message received from the peer: deserialize and
     /// dispatch to the local handler (or buffer until it connects).
     pub fn deliver_inbound_bytes(&self, bytes: &[u8]) -> Result<(), String> {
-        let msg: JsonMessage = serde_json::from_slice(bytes).map_err(|e| format!("decode tss msg: {e}"))?;
+        let msg: Message = serde_json::from_slice(bytes).map_err(|e| format!("decode tss msg: {e}"))?;
         self.dispatch_inbound(msg);
         Ok(())
     }
 
     /// Dispatch an inbound message to its handler, or buffer it by type.
-    fn dispatch_inbound(&self, msg: JsonMessage) {
+    fn dispatch_inbound(&self, msg: Message) {
         let handler = self.inner.lock().unwrap().handlers.get(&msg.typ).cloned();
         match handler {
             Some(h) => {
@@ -67,7 +67,7 @@ impl SpotBroker {
 }
 
 impl MessageReceiver for SpotBroker {
-    fn receive(&self, msg: &JsonMessage) -> BrokerResult {
+    fn receive(&self, msg: &Message) -> BrokerResult {
         let from_index = msg.from.as_ref().map(|p| p.index).unwrap_or(-1);
         if from_index == self.self_index {
             // Outbound (from this party) → serialize and ship to the peer.

@@ -92,7 +92,7 @@ mod tests {
         use std::sync::Arc;
         use std::time::{Duration, Instant};
         use tsslib::frosttss::Keygen;
-        use tsslib::tss::{JsonMessage, MessageBroker, Parameters, PartyId};
+        use tsslib::tss::{Message, MessageBroker, Parameters, PartyId};
 
         use crate::spotbroker::SpotBroker;
 
@@ -120,7 +120,7 @@ mod tests {
         );
         let (party0, party1) = (ids[0].clone(), ids[1].clone());
 
-        // Each broker's send closure re-parses the serialized JsonMessage to
+        // Each broker's send closure re-parses the serialized Message to
         // recover (has_to, from_party_id) — exactly what the Go tssHub inspects —
         // then routes via SpotPeer over the peer's "walletsign" endpoint.
         //
@@ -132,7 +132,7 @@ mod tests {
         let make_send = |client: Arc<spotlib::Client>, peer: String| -> crate::spotbroker::SendFn {
             let sid = sid.to_string();
             Box::new(move |bytes: Vec<u8>| {
-                let msg: JsonMessage = match serde_json::from_slice(&bytes) {
+                let msg: Message = match serde_json::from_slice(&bytes) {
                     Ok(m) => m,
                     Err(_) => return,
                 };

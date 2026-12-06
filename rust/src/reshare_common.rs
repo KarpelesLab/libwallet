@@ -151,7 +151,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 use serde_json::{json, Value};
-use tsslib::tss::{BrokerResult, Message as JsonMessage, MessageBroker, MessageReceiver};
+use tsslib::tss::{BrokerResult, Message as Message, MessageBroker, MessageReceiver};
 
 use crate::sign::KeyDescription;
 
@@ -160,7 +160,7 @@ use crate::sign::KeyDescription;
 /// sends them over the blocking Spot client; the browser queues them for its
 /// async sender task.
 pub trait RemoteParty: Send + Sync {
-    fn send(&self, msg: &JsonMessage) -> BrokerResult;
+    fn send(&self, msg: &Message) -> BrokerResult;
 }
 
 /// Per-operation router: local (in-process) brokers + remote (Spot) wdrone
@@ -282,7 +282,7 @@ impl Hub {
     /// `speaks_for` accepts: a frame naming any other party as its sender is
     /// dropped, so one remote peer cannot stand in for another.
     pub fn deliver_inbound_bytes_from(&self, bytes: &[u8], speaks_for: impl Fn(&str) -> bool) {
-        let jm: JsonMessage = match serde_json::from_slice(bytes) {
+        let jm: Message = match serde_json::from_slice(bytes) {
             Ok(m) => m,
             Err(_) => return,
         };
@@ -306,7 +306,7 @@ impl Hub {
     }
 
     /// Route an outbound message produced by a local party (Go `dispatch`).
-    fn dispatch(&self, msg: &JsonMessage) -> BrokerResult {
+    fn dispatch(&self, msg: &Message) -> BrokerResult {
         let from_id = msg.from.as_ref().map(|f| f.id.clone());
         if let Some(to) = msg.to.as_ref() {
             // Release the map lock BEFORE delivering: delivery re-enters the hub
@@ -364,7 +364,7 @@ impl Hub {
     /// message by [`LocalBroker::receive`] and re-dispatched (endlessly when it
     /// is also addressed to that party), or impersonate one local party to
     /// another — see [`check_inbound_sender`].
-    pub fn deliver(&self, msg: &JsonMessage) -> BrokerResult {
+    pub fn deliver(&self, msg: &Message) -> BrokerResult {
         // Each guard is dropped at the end of its closure (before any receive).
         check_inbound_sender(
             msg.from.as_ref(),
@@ -407,11 +407,11 @@ pub struct LocalBroker {
     hub: Weak<Hub>,
     self_id: String,
     handlers: Mutex<HashMap<String, Arc<dyn MessageReceiver + Send + Sync>>>,
-    pending: Mutex<HashMap<String, Vec<JsonMessage>>>,
+    pending: Mutex<HashMap<String, Vec<Message>>>,
 }
 
 impl MessageReceiver for LocalBroker {
-    fn receive(&self, msg: &JsonMessage) -> BrokerResult {
+    fn receive(&self, msg: &Message) -> BrokerResult {
         if msg.from.as_ref().map(|f| f.id.as_str()) == Some(self.self_id.as_str()) {
             return match self.hub.upgrade() {
                 Some(hub) => hub.dispatch(msg),
@@ -785,7 +785,7 @@ mod driver_tests {
     /// A party on the far side of a queue.
     struct Wire(Queue);
     impl RemoteParty for Wire {
-        fn send(&self, msg: &JsonMessage) -> BrokerResult {
+        fn send(&self, msg: &Message) -> BrokerResult {
             self.0.lock().unwrap().push_back(serde_json::to_vec(msg).unwrap());
             Ok(())
         }
@@ -924,7 +924,7 @@ mod driver_tests {
         /// The Go peer's stdin: one message per line.
         struct Pipe(Arc<Mutex<std::process::ChildStdin>>);
         impl RemoteParty for Pipe {
-            fn send(&self, msg: &JsonMessage) -> BrokerResult {
+            fn send(&self, msg: &Message) -> BrokerResult {
                 let mut line = serde_json::to_vec(msg)?;
                 line.push(b'\n');
                 // A peer that has quit says why on its stdout: let that be read.
@@ -989,7 +989,7 @@ mod driver_tests {
 
     struct GoPeerIn(Arc<Mutex<std::process::ChildStdin>>);
     impl RemoteParty for GoPeerIn {
-        fn send(&self, msg: &JsonMessage) -> BrokerResult {
+        fn send(&self, msg: &Message) -> BrokerResult {
             use std::io::Write;
             let mut line = serde_json::to_vec(msg)?;
             line.push(b'\n');

@@ -587,16 +587,15 @@ fn build_ethereum(env: &Env, account: &Account, info: &AccountKeyInfo, tx: &Json
     // Fill nonce/gas/fees from the node when asked; otherwise the caller's
     // Transaction must be complete (offline flow).
     let tx = match rpc {
+        #[cfg(not(target_arch = "wasm32"))]
         Some(url) => {
             let params = json!({ "Transaction": tx });
-            #[cfg(not(target_arch = "wasm32"))]
             let filled = crate::rt::block_on(crate::handlers::account::evm_fill(&account.address, url, &params)).map_err(|e| Error::Env(e.message))?;
-            #[cfg(target_arch = "wasm32")]
-            let filled: Json = {
-                let _ = (url, &params);
-                return Err(Error::Env("no blocking node access in this build — supply a complete Transaction".into()));
-            };
             filled["Transaction"].clone()
+        }
+        #[cfg(target_arch = "wasm32")]
+        Some(_) => {
+            return Err(Error::Env("no blocking node access in this build — supply a complete Transaction".into()));
         }
         None => tx.clone(),
     };
