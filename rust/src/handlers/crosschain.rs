@@ -1118,7 +1118,7 @@ mod tests {
         let txs = sent(&seen);
         assert_eq!(txs.len(), 1);
         assert!(txs[0].to.eq_ignore_ascii_case(ROUTER));
-        assert_eq!(txs[0].value, BigInt::from(50_000_000_000_000_000u64));
+        assert_eq!(txs[0].value, outscript::U256::from(50_000_000_000_000_000u64));
         assert_eq!(txs[0].chain_id, 1);
         let expiry = chrono::DateTime::parse_from_rfc3339(q["expiresAt"].as_str().unwrap()).unwrap().timestamp() as u64;
         let vault = evm_address(ETH_VAULT).unwrap();
@@ -1152,7 +1152,7 @@ mod tests {
         let router_hex = ROUTER.trim_start_matches("0x").to_lowercase();
         assert_eq!(hex(&txs[0].data), format!("095ea7b3{router_hex:0>64}{:064x}", 100_000_000));
         assert!(txs[1].to.eq_ignore_ascii_case(ROUTER));
-        assert_eq!(txs[1].value, BigInt::from(0));
+        assert_eq!(txs[1].value, outscript::U256::ZERO);
         let token = evm_address(USDT).unwrap();
         let expiry = chrono::DateTime::parse_from_rfc3339(q["expiresAt"].as_str().unwrap()).unwrap().timestamp() as u64;
         assert_eq!(txs[1].data, thorchain::deposit_calldata(&vault, &token, &BigInt::from(100_000_000), &memo, expiry).unwrap());

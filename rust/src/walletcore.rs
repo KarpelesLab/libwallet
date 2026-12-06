@@ -17,7 +17,6 @@
 //! wallet with different addresses, so derivation and signing must always be
 //! handed the same one or the signature won't match the displayed address.
 
-use num_bigint::BigInt;
 use serde::Deserialize;
 
 use crate::{bip39, hdderive, solana};
@@ -107,12 +106,12 @@ fn bs58_32(s: &str) -> R<[u8; 32]> {
         .map_err(|_| "expected 32-byte base58 value".to_string())
 }
 
-fn dec_bigint(s: &str) -> R<BigInt> {
+fn dec_u256(s: &str) -> R<outscript::U256> {
     let s = s.trim();
     if s.is_empty() {
-        return Ok(BigInt::from(0));
+        return Ok(outscript::U256::ZERO);
     }
-    s.parse::<BigInt>().map_err(|e| format!("bad decimal integer {s:?}: {e}"))
+    s.parse::<outscript::U256>().map_err(|e| format!("bad decimal integer {s:?}: {e}"))
 }
 
 // ── Mnemonic ────────────────────────────────────────────────────────────────
@@ -267,11 +266,11 @@ pub fn sign_evm_tx(mnemonic: &str, passphrase: &str, tx_json: &str) -> R<String>
     let key = secp_key(&seed[..], EVM_PATH)?;
 
     let eip1559 = p.max_fee.is_some();
-    let gas_fee_cap = dec_bigint(p.max_fee.as_deref().or(p.gas_price.as_deref()).unwrap_or("0"))?;
+    let gas_fee_cap = dec_u256(p.max_fee.as_deref().or(p.gas_price.as_deref()).unwrap_or("0"))?;
     let gas_tip_cap = if eip1559 {
-        dec_bigint(p.max_priority.as_deref().unwrap_or("0"))?
+        dec_u256(p.max_priority.as_deref().unwrap_or("0"))?
     } else {
-        BigInt::from(0)
+        outscript::U256::ZERO
     };
 
     // EvmTx is #[non_exhaustive]: start from the default and set the fields.
@@ -281,7 +280,7 @@ pub fn sign_evm_tx(mnemonic: &str, passphrase: &str, tx_json: &str) -> R<String>
     tx.gas_fee_cap = gas_fee_cap;
     tx.gas_tip_cap = gas_tip_cap;
     tx.to = p.to;
-    tx.value = dec_bigint(&p.value)?;
+    tx.value = dec_u256(&p.value)?;
     tx.data = if p.data.is_empty() { Vec::new() } else { from_hex(&p.data)? };
     tx.chain_id = p.chain_id;
     tx.tx_type = if eip1559 { EvmTxType::Eip1559 } else { EvmTxType::Legacy };

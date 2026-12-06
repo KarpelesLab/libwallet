@@ -1047,14 +1047,11 @@ async fn sign_evm<T: Transport>(env: &Env, link: &T, account: &Account, info: &A
     let result = result?;
     let signed = proto::read_evm(&result).map_err(|e| cerr(502, format!("sign result: {e}")))?;
     let theirs = outscript::evmtx::EvmTx::from_bytes(signed).map_err(|e| cerr(502, format!("signed transaction: {e}")))?;
-    let scalar = |v: &num_bigint::BigInt| -> Result<[u8; 32], ApiError> {
-        let (_, b) = v.to_bytes_be();
-        let mut out = [0u8; 32];
-        if !theirs.signed || b.len() > 32 {
+    let scalar = |v: &outscript::U256| -> Result<[u8; 32], ApiError> {
+        if !theirs.signed {
             return Err(cerr(502, "the device returned no usable signature"));
         }
-        out[32 - b.len()..].copy_from_slice(&b);
-        Ok(out)
+        Ok(v.to_be_bytes())
     };
     let (r, sv) = (scalar(&theirs.r)?, scalar(&theirs.s)?);
 

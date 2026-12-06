@@ -20,6 +20,10 @@ use serde_json::{json, Value};
 use crate::models::account::Account;
 use crate::{Env, Error, Result};
 
+fn tronerr(e: outscript::Error) -> Error {
+    Error::Env(format!("tron transaction: {e}"))
+}
+
 /// TRX has 6 decimals (1 TRX = 1,000,000 sun).
 pub const TRX_DECIMALS: i64 = 6;
 
@@ -392,12 +396,12 @@ pub fn sign_transfer_with_key(
 ) -> Result<([u8; 32], Vec<u8>)> {
     let owner_addr = parse_address(owner)?;
     with_transfer_tx(owner, transfer, block, |tx| {
-        let sig = tx.sign(key);
+        let sig = tx.sign(key).map_err(tronerr)?;
         match tx.signer(&sig) {
             Ok(signer) if signer == owner_addr => {}
             _ => return Err(Error::Env("tron signature does not recover to the sending address".into())),
         }
-        Ok((tx.txid(), tx.encode_signed(&[sig])))
+        Ok((tx.txid().map_err(tronerr)?, tx.encode_signed(&[sig]).map_err(tronerr)?))
     })
 }
 
@@ -416,7 +420,7 @@ pub fn unsigned_raw_data(account: &Account, tx: &Value) -> Result<Vec<u8>> {
         }
         None => {
             let block = tx.get("refBlock").ok_or_else(|| Error::Env("rawDataHex or refBlock (a getnowblock reply) required".into()))?;
-            with_transfer_tx(&account.address, &Transfer::from_json(tx)?, &parse_ref_block(block)?, |tx| Ok(tx.raw_data()))
+            with_transfer_tx(&account.address, &Transfer::from_json(tx)?, &parse_ref_block(block)?, |tx| tx.raw_data().map_err(tronerr))
         }
     }
 }
@@ -448,7 +452,7 @@ pub fn attach_device_signature(account: &Account, raw_data: &[u8], signature: &[
     for parity in [hint, 1 - hint] {
         sig[64] = parity;
         if tx.signer(&sig).is_ok_and(|s| s == owner) {
-            return Ok((tx.txid(), tx.encode_signed(&[sig])));
+            return Ok((tx.txid().map_err(tronerr)?, tx.encode_signed(&[sig]).map_err(tronerr)?));
         }
     }
     Err(Error::Env(format!("the signature is not from this account ({})", account.address)))
@@ -474,13 +478,13 @@ pub fn message_signature(account: &Account, message: &[u8], signature: &[u8]) ->
 /// recovers to the account. Returns `(txid, signed Transaction bytes)`.
 pub fn sign_tx(env: &Env, account: &Account, unlock: &[(String, String)], tx: &TronTx) -> Result<([u8; 32], Vec<u8>)> {
     let owner = parse_address(&account.address)?;
-    let txid = tx.txid();
+    let txid = tx.txid().map_err(tronerr)?;
     let sig = crate::evm::sign_digest_recoverable(env, account, unlock, &txid)?;
     match tx.signer(&sig) {
         Ok(signer) if signer == owner => {}
         _ => return Err(Error::Env("tron signature does not recover to the account address".into())),
     }
-    Ok((txid, tx.encode_signed(&[sig])))
+    Ok((txid, tx.encode_signed(&[sig]).map_err(tronerr)?))
 }
 
 /// The owner of a parsed transaction's contract, when it is one we model.

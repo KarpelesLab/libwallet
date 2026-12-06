@@ -593,7 +593,7 @@ impl FakeCatCard {
                 use outscript::rlp::{self, RlpItem};
                 let key = Self::secp(&self.sign_seed, &keys[0]);
                 let (r, s, recid) = key.sign_recoverable(&purecrypto::hash::keccak256(tx));
-                let scalar = |b: &[u8; 32]| RlpItem::bigint(&num_bigint::BigInt::from_bytes_be(num_bigint::Sign::Plus, b)).unwrap();
+                let scalar = |b: &[u8; 32]| RlpItem::u256(outscript::U256::from_be_bytes(b).unwrap());
                 // Typed: append y, r, s. Legacy EIP-155: `chainId, 0, 0`
                 // become `v, r, s`.
                 let typed = tx[0] < 0x80;

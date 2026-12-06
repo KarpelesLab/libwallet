@@ -10,6 +10,7 @@
 
 use num_bigint::{BigInt, Sign};
 use outscript::evmtx::{EvmTx, EvmTxType};
+use outscript::U256;
 use purecrypto::hash::keccak256;
 
 use crate::models::{account, wallet};
@@ -122,7 +123,7 @@ pub fn build_unsigned(req: &EvmTxRequest) -> Result<EvmTx> {
     tx.nonce = req.nonce;
     tx.gas = req.gas;
     tx.gas_fee_cap = parse_dec(&req.max_fee)?;
-    tx.gas_tip_cap = if req.eip1559 { parse_dec(&req.max_priority)? } else { BigInt::from(0) };
+    tx.gas_tip_cap = if req.eip1559 { parse_dec(&req.max_priority)? } else { U256::ZERO };
     tx.to = req.to.clone();
     tx.value = parse_dec(&req.value)?;
     tx.data = req.data.clone();
@@ -153,12 +154,12 @@ pub fn attach_signature(mut tx: EvmTx, r: &[u8], s: &[u8], parity: u8) -> Result
     }
     check_chain_id(tx.chain_id)?;
     tx.signed = true;
-    tx.r = BigInt::from_bytes_be(Sign::Plus, r);
-    tx.s = BigInt::from_bytes_be(Sign::Plus, s);
+    tx.r = U256::from_be_bytes(r).map_err(oserr)?;
+    tx.s = U256::from_be_bytes(s).map_err(oserr)?;
     tx.y = if tx.tx_type == EvmTxType::Eip1559 {
-        BigInt::from(parity as u64)
+        U256::from(parity)
     } else {
-        BigInt::from(tx.chain_id * 2 + 35 + parity as u64)
+        U256::from(tx.chain_id * 2 + 35 + parity as u64)
     };
     tx.to_bytes().map_err(oserr)
 }
@@ -305,11 +306,11 @@ pub fn rsv_for_address(digest: &[u8; 32], signature: &[u8], address: &str) -> Re
     Err(Error::Env(format!("the signature is not from {address}")))
 }
 
-fn parse_dec(s: &str) -> Result<BigInt> {
+fn parse_dec(s: &str) -> Result<U256> {
     if s.is_empty() {
-        return Ok(BigInt::from(0));
+        return Ok(U256::ZERO);
     }
-    BigInt::parse_bytes(s.as_bytes(), 10).ok_or_else(|| Error::Env(format!("bad decimal amount {s:?}")))
+    s.parse::<U256>().map_err(|e| Error::Env(format!("bad decimal amount {s:?}: {e}")))
 }
 
 /// The account IL (stored as a decimal JSON string) as a 32-byte tweak. A

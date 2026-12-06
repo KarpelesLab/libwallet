@@ -110,7 +110,7 @@ fn dkls_tron_accounts_sign_trx_and_trc20() {
                 ))
             }
             .with_ref_block(block().height, &block().id);
-            tx.raw_data().iter().map(|b| format!("{b:02x}")).collect::<String>()
+            tx.raw_data().unwrap().iter().map(|b| format!("{b:02x}")).collect::<String>()
         };
         let (txid2, _) = tron::sign_raw_data(&env, a, &unlock, &raw_hex).unwrap();
         assert_eq!(txid, txid2);
@@ -123,7 +123,7 @@ fn dkls_tron_accounts_sign_trx_and_trc20() {
         amount: 1,
     }))
     .with_ref_block(block().height, &block().id);
-    let hex: String = foreign.raw_data().iter().map(|b| format!("{b:02x}")).collect();
+    let hex: String = foreign.raw_data().unwrap().iter().map(|b| format!("{b:02x}")).collect();
     let err = tron::sign_raw_data(&env, &a0, &unlock, &hex).unwrap_err().to_string();
     assert!(err.contains("not owned"), "{err}");
 }
