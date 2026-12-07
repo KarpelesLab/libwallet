@@ -48,12 +48,19 @@ class AccountApi {
   /// where the user's funds actually are; without [keys] the call fails. TSS
   /// wallets ignore [keys]: index 0 is the wallet's direct group key and higher
   /// indexes are public child derivations.
+  ///
+  /// `type: 'monero'` needs an imported seed that hasn't been promoted to MPC
+  /// (and [keys]). [derivation] picks whose Monero keys the seed gives:
+  /// `'ledger'` (the default, `m/44'/128'/i'/0/0`) or `'trezor'`
+  /// (`m/44'/128'/i'`), so the same phrase opens the same Monero wallet as on
+  /// that device.
   Future<Account> create({
     required String name,
     required String wallet,
     required String type,
     int? index,
     List<Map<String, dynamic>>? keys,
+    String? derivation,
   }) async {
     final data = await _conn.request('Account', 'POST', {
       'Name': name,
@@ -61,6 +68,7 @@ class AccountApi {
       'Type': type,
       if (index != null) 'Index': index,
       if (keys != null) 'Keys': keys,
+      if (derivation != null) 'Derivation': derivation,
     });
     return Account.fromJson(data as Map<String, dynamic>);
   }
@@ -195,6 +203,66 @@ class AccountApi {
       'Keys': keys,
     });
     return SignedMessage.fromJson(Map<String, dynamic>.from(data as Map));
+  }
+
+  /// The keys a view-only wallet of a Monero account is made from:
+  /// `Address`, `ViewSecret`, `SpendPublic`, `ViewPublic` (hex), plus
+  /// `Derivation`, `Path` and `AccountIndex`. The spend key is not returned.
+  /// See docs/monero.md.
+  Future<Map<String, dynamic>> moneroKeys(
+    String id, {
+    required List<Map<String, dynamic>> keys,
+  }) async {
+    final data = await _conn.request('Account/$id:moneroKeys', 'POST', {'Keys': keys});
+    return Map<String, dynamic>.from(data as Map);
+  }
+
+  /// Answer the view-only wallet's output export (`export_outputs`, hex or
+  /// base64) with the signed key images of those outputs. Returns
+  /// `{KeyImages: {Hex, Base64}, Count}`, for its `import_key_images`.
+  Future<Map<String, dynamic>> moneroKeyImages(
+    String id, {
+    required String outputs,
+    required List<Map<String, dynamic>> keys,
+  }) async {
+    final data = await _conn.request(
+        'Account/$id:moneroKeyImages', 'POST', {'Outputs': outputs, 'Keys': keys});
+    return Map<String, dynamic>.from(data as Map);
+  }
+
+  /// What the view-only wallet's unsigned transaction set
+  /// (`unsigned_monero_tx`, hex or base64) would send. Each transaction lists
+  /// its `Outputs` (`Address`, `Amount`, and `Change` for those back to this
+  /// account), the `Amount` leaving the account and the `Fee`. Amounts are
+  /// piconero, as decimal strings. Show this to the user before
+  /// [moneroSignTransfer].
+  Future<Map<String, dynamic>> moneroDescribeTransfer(
+    String id, {
+    required String transfer,
+    required List<Map<String, dynamic>> keys,
+  }) async {
+    final data = await _conn.request('Account/$id:moneroDescribeTransfer',
+        'POST', {'Transfer': transfer, 'Keys': keys});
+    return Map<String, dynamic>.from(data as Map);
+  }
+
+  /// Sign the unsigned transaction set. Returns what
+  /// [moneroDescribeTransfer] shows plus each `TxId`, and `Signed`
+  /// (`{Hex, Base64}`: the `signed_monero_tx` for the view-only wallet's
+  /// `submit_transfer`). Pass [outputs], the wallet's full output export
+  /// (`export_outputs all`), once it has imported key images.
+  Future<Map<String, dynamic>> moneroSignTransfer(
+    String id, {
+    required String transfer,
+    String? outputs,
+    required List<Map<String, dynamic>> keys,
+  }) async {
+    final data = await _conn.request('Account/$id:moneroSignTransfer', 'POST', {
+      'Transfer': transfer,
+      if (outputs != null) 'Outputs': outputs,
+      'Keys': keys,
+    });
+    return Map<String, dynamic>.from(data as Map);
   }
 
   /// Reveal the private key of one Solana, Ethereum or Tron account of a seed

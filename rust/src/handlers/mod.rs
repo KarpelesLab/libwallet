@@ -20,6 +20,7 @@ pub(crate) mod crosschain;
 mod crash;
 mod info;
 mod lifecycle;
+mod monero;
 #[cfg(not(target_arch = "wasm32"))]
 mod names;
 mod network;
@@ -400,6 +401,10 @@ pub fn route(handle: &Handle, path: &str, verb: &str, params: &Value) -> ApiResu
         #[cfg(not(target_arch = "wasm32"))]
         "Account:allAddresses" => account::all_addresses(&handle.env, params),
         "Account:addressFormats" => account::address_formats(&handle.env, params),
+        "Account:moneroKeys" => monero::keys(&handle.env, params),
+        "Account:moneroKeyImages" => monero::key_images(&handle.env, params),
+        "Account:moneroDescribeTransfer" => monero::describe_transfer(&handle.env, params),
+        "Account:moneroSignTransfer" => monero::sign_transfer(&handle.env, params),
         // Ledger hardware wallets (see handlers/ledger.rs). The browser awaits
         // the same router from dispatch::handle_parsed_async.
         #[cfg(not(target_arch = "wasm32"))]

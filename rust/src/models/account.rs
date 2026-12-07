@@ -151,6 +151,9 @@ pub fn create_with_unlock(
     index: i64,
     unlock: &[(String, String)],
 ) -> Result<Account> {
+    if typ == "monero" {
+        return create_monero(env, wallet_id, name, index, unlock, crate::monero::Derivation::Ledger);
+    }
     let wallet = crate::models::wallet::fetch(env, wallet_id)?
         .ok_or_else(|| Error::Env("wallet not found".into()))?;
     if !wallet.is_mnemonic() {
@@ -163,6 +166,34 @@ pub fn create_with_unlock(
     }
     let seed = crate::models::wallet::decrypt_mnemonic_seed(env, wallet_id, unlock)?;
     create_from_seed(env, &wallet, name, typ, index, &seed)
+}
+
+/// Create Monero account `index` of an imported-seed wallet, with the keys
+/// `derivation` (Ledger's or Trezor's) gives for that seed — see
+/// [`crate::monero`]. A wallet whose seed has been split into an MPC
+/// committee has no Monero account: the committee can't make Monero
+/// signatures.
+pub fn create_monero(
+    env: &Env,
+    wallet_id: &str,
+    name: &str,
+    index: i64,
+    unlock: &[(String, String)],
+    derivation: crate::monero::Derivation,
+) -> Result<Account> {
+    let wallet = crate::models::wallet::fetch(env, wallet_id)?
+        .ok_or_else(|| Error::Env("wallet not found".into()))?;
+    if !wallet.is_mnemonic() {
+        return Err(Error::Env(
+            "Monero accounts need an imported seed phrase that hasn't been promoted to MPC: the signing committee can't make Monero signatures".into(),
+        ));
+    }
+    let index = u32::try_from(index).ok().filter(|i| *i <= 0x7fff_ffff).ok_or_else(|| Error::Env(format!("invalid Monero account index {index}")))?;
+    if unlock.is_empty() {
+        return Err(Error::Env("Monero accounts derive from the seed: pass Keys (the wallet's unlock key)".into()));
+    }
+    let seed = purecrypto::zeroize::Zeroizing::new(crate::models::wallet::decrypt_mnemonic_seed(env, wallet_id, unlock)?);
+    create_from_seed_at(env, &wallet, name, "monero", i64::from(index), &seed, derivation.path(index))
 }
 
 /// The standard single-key derivation path for account `index` of `typ`, used
@@ -180,6 +211,7 @@ pub fn mnemonic_account_path(typ: &str, index: i64) -> Option<String> {
         "bitcoin" => format!("m/84'/0'/{index}'"),
         "solana" => format!("m/44'/501'/{index}'/0'"),
         "tron" => format!("m/44'/195'/0'/0/{index}"),
+        "monero" => crate::monero::Derivation::Ledger.path(u32::try_from(index).ok()?),
         _ => return None,
     })
 }
@@ -192,14 +224,44 @@ fn create_from_seed(env: &Env, wallet: &crate::models::wallet::Wallet, name: &st
     if index < 0 {
         return Err(Error::Env("index must be non-negative".into()));
     }
-    let name = if name.is_empty() { format!("Account {}", index + 1) } else { name.to_owned() };
     let path = mnemonic_account_path(typ, index).ok_or_else(|| Error::Env(format!("unsupported account type {typ}")))?;
-    let need_curve = if typ == "solana" { "ed25519" } else { "secp256k1" };
-    if wallet.curve != need_curve {
+    create_from_seed_at(env, wallet, name, typ, index, seed, path)
+}
+
+/// The curve of a seed-derived `typ` account's key, and whether the wallet
+/// must be of that curve. Monero keys come from the seed itself, whatever
+/// curve the wallet was imported for.
+fn seed_account_curve(typ: &str) -> (&'static str, bool) {
+    match typ {
+        "solana" => ("ed25519", true),
+        "monero" => ("ed25519", false),
+        _ => ("secp256k1", true),
+    }
+}
+
+/// [`create_from_seed`] at an explicit seed `path`.
+fn create_from_seed_at(
+    env: &Env,
+    wallet: &crate::models::wallet::Wallet,
+    name: &str,
+    typ: &str,
+    index: i64,
+    seed: &[u8],
+    path: String,
+) -> Result<Account> {
+    let name = if name.is_empty() { format!("Account {}", index + 1) } else { name.to_owned() };
+    let (need_curve, wallet_curve) = seed_account_curve(typ);
+    if wallet_curve && wallet.curve != need_curve {
         return Err(Error::Env(format!("{typ} account requires {need_curve} wallet, got {}", wallet.curve)));
     }
 
     let (pk, cc): (Vec<u8>, Vec<u8>) = match typ {
+        // The public spend key, and the public view key in the chain code's
+        // place: the address needs both.
+        "monero" => {
+            let keys = crate::monero::account_keys(seed, &path)?;
+            (keys.spend_public().to_vec(), keys.view_public().to_vec())
+        }
         "solana" => {
             let pk = crate::hdderive::derive_pubkey_for_path(seed, "ed25519", &path).map_err(|e| Error::Env(e.to_string()))?;
             (pk, Vec::new())
@@ -243,6 +305,12 @@ fn seed_account_public(
     cc: &[u8],
 ) -> Result<(String, String, String, String)> {
     Ok(match typ {
+        "monero" => {
+            let spend: [u8; 32] = pk.try_into().map_err(|_| Error::Env("monero account key must be 32 bytes".into()))?;
+            let view: [u8; 32] = cc.try_into().map_err(|_| Error::Env("monero account view key must be 32 bytes".into()))?;
+            let addr = crate::monero::address(&spend, &view);
+            (b64url(&spend), b64url(&view), addr.clone(), format!("monero:{addr}"))
+        }
         "solana" => {
             if pk.len() != 32 {
                 return Err(Error::Env("solana account key must be 32 bytes".into()));
@@ -276,16 +344,24 @@ fn seed_account_public(
 /// is recomputed from the key rather than taken from the backup.
 fn seed_account_from_backup(env: &Env, wallet: &crate::models::wallet::Wallet, backed: &Account) -> Result<Account> {
     let bad = |why: &str| Error::Env(format!("backed-up account {} {why}", backed.id));
-    let path = mnemonic_account_path(&backed.kind, backed.index)
-        .ok_or_else(|| Error::Env(format!("unsupported account type {}", backed.kind)))?;
+    let path = if backed.kind == "monero" {
+        // Either hardware wallet's path, for the account's own index.
+        match crate::monero::parse_path(&backed.path) {
+            Ok((_, index)) if i64::from(index) == backed.index => backed.path.clone(),
+            _ => return Err(bad(&format!("is not at a Monero account path for index {}", backed.index))),
+        }
+    } else {
+        mnemonic_account_path(&backed.kind, backed.index)
+            .ok_or_else(|| Error::Env(format!("unsupported account type {}", backed.kind)))?
+    };
     if backed.path != path {
         return Err(bad(&format!("is not at its standard seed path {path:?}")));
     }
     if !backed.il.is_null() {
         return Err(bad("carries a tweak on a seed-derived path"));
     }
-    let need_curve = if backed.kind == "solana" { "ed25519" } else { "secp256k1" };
-    if wallet.curve != need_curve {
+    let (need_curve, wallet_curve) = seed_account_curve(&backed.kind);
+    if wallet_curve && wallet.curve != need_curve {
         return Err(bad(&format!("requires a {need_curve} wallet, got {}", wallet.curve)));
     }
     let pk = b64url_decode(&backed.pubkey)?;
@@ -809,7 +885,7 @@ fn b64url_decode(s: &str) -> Result<Vec<u8>> {
         .map_err(|e| Error::Env(format!("bad base64url: {e}")))
 }
 
-fn b64url(b: &[u8]) -> String {
+pub(crate) fn b64url(b: &[u8]) -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b)
 }
 

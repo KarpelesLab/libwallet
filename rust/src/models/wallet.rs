@@ -854,6 +854,12 @@ pub fn promote(
             let null_path = a.path.is_empty() || a.path == "m";
             !null_path && (a.il.is_null() || a.path.contains(['\'', 'h', 'H']))
         };
+        if let Some(a) = accounts.iter().find(|a| a.kind == "monero") {
+            return Err(Error::Env(format!(
+                "Promote: this wallet has a Monero account ({}), which needs the seed itself: an MPC committee can't make Monero signatures. Wallet:promoteMnemonic migrates the other chains and leaves this wallet, with its Monero account, in place",
+                a.id
+            )));
+        }
         if let Some(a) = accounts.iter().find(|a| seed_derived(a)) {
             return Err(Error::Env(format!(
                 "Promote: this mnemonic wallet has accounts at seed-derived paths (e.g. {} at {:?}) that a threshold key cannot sign for — use Wallet:promoteMnemonic to migrate them",

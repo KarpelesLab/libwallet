@@ -126,7 +126,7 @@ pub fn sign_typed_data(env: &Env, params: &Value) -> ApiResult {
 /// Extract the local unlock secrets from a request's `Keys` array — the
 /// Password/StoreKey/Plain shares the committee signs with. Shared by every
 /// chain's signer so the extraction lives in one place.
-fn unlock_keys(params: &Value) -> Vec<(String, String)> {
+pub(super) fn unlock_keys(params: &Value) -> Vec<(String, String)> {
     let keys: Vec<crate::sign::KeyDescription> = params
         .get("Keys")
         .and_then(|k| serde_json::from_value(k.clone()).ok())
@@ -1737,8 +1737,15 @@ pub fn route(env: &Env, verb: &str, params: &Value) -> ApiResult {
             // whose accounts derive at standard hardened paths from the seed;
             // TSS wallets ignore it (accounts are public derivations).
             let unlock = unlock_keys(params);
-            let a = crate::models::account::create_with_unlock(env, &req.wallet, &req.name, &req.kind, index, &unlock)
-                .map_err(|e| ApiError::new(400, e.to_string()))?;
+            let a = if req.kind == "monero" {
+                // Ledger's keys for the seed unless `Derivation` says Trezor.
+                let derivation = crate::monero::Derivation::parse(params.get("Derivation").and_then(Value::as_str).unwrap_or(""))
+                    .map_err(|e| ApiError::new(400, e.to_string()))?;
+                crate::models::account::create_monero(env, &req.wallet, &req.name, index, &unlock, derivation)
+            } else {
+                crate::models::account::create_with_unlock(env, &req.wallet, &req.name, &req.kind, index, &unlock)
+            }
+            .map_err(|e| ApiError::new(400, e.to_string()))?;
             Ok(serde_json::to_value(a).unwrap())
         }
         // PATCH Account/<id> — ApiUpdate: only Name is mutable. Returns the
