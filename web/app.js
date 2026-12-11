@@ -18,12 +18,20 @@
 //   - The BIP-39 passphrase is NOT in the vault, encrypted or otherwise: it is
 //     a second factor, typed at each unlock, so a stolen vault + password still
 //     doesn't reconstruct the seed. It lives in `session.passphrase` only.
+//   - A wallet set up from a private key stores, encrypted the same way, a
+//     small JSON document instead of a phrase ({"v":1,"kind":"privkey",...},
+//     the key in canonical hex — a keystore's DECRYPTED key, so its password
+//     is never needed again). Plaintext starting with '{' is such a document;
+//     anything else is a mnemonic, so existing vaults read as before. While
+//     unlocked the key lives only inside libwallet's in-memory wallet, sealed
+//     with `session.wcKey`; `session.privkey` holds non-secret facts about it.
 // ============================================================================
 
 // ---- Configuration (easy to change) ---------------------------------------
 
 const STORAGE = {
-  vault:    'libwallet.vault.v1',   // encrypted mnemonic (base64 from encrypt_blob)
+  vault:    'libwallet.vault.v1',   // encrypted mnemonic or key document (base64 from encrypt_blob)
+  vaultKind: 'libwallet.vault.kind.v1', // non-secret: 'privkey' for a key vault, else a phrase
   settings: 'libwallet.settings.v1' // non-secret: custom EVM chain config
 };
 
@@ -46,13 +54,14 @@ const session = {
   passphrase: null,  // BIP-39 passphrase for this session; never persisted
   mpc:       false,  // true when the dashboard is backed by the MPC committee
   hw:        null,   // { device } when the dashboard is backed by a hardware wallet
+  privkey:   null,   // { curve, format, source, compressed } for a private-key vault (no secret)
   addresses: null,   // { evm, bitcoin, solana }
   balances:  {}      // chain → formatted string
 };
 
 let wasm = null;         // the loaded module namespace
 let chainExplorers = {}; // chain → block-explorer base URL (from the Network model)
-let onboardDraft = { mnemonic: null, passphrase: '', words: 12 }; // phrase + passphrase, held until the password step
+let onboardDraft = { mnemonic: null, passphrase: '', words: 12, key: null }; // phrase + passphrase (or a key document), held until the password step
 
 // ---- Tiny DOM helpers ------------------------------------------------------
 
@@ -126,6 +135,7 @@ function route() {
     return showScreen('mpc-unlock');
   }
   if (localStorage.getItem(STORAGE.vault)) {
+    applyVaultKindUi();
     showScreen('unlock');
     setTimeout(() => $('#pwUnlock')?.focus(), 60);
   } else {
@@ -187,7 +197,39 @@ function openBackendConsole() {
 function goStep(step) {
   $$('#screen-onboarding [data-step]').forEach(c => c.classList.toggle('hidden', c.dataset.step !== step));
   if (step === 'create') { renderSeed(); resetCreatePassphrase(); }
-  if (step === 'import') resetImportPassphrase();
+  if (step === 'import') { resetImportPassphrase(); keyReset(); setImportMode('phrase'); }
+  if (step === 'password') {
+    $('#pwStepWhat').textContent = onboardDraft.key
+      ? 'This password encrypts your private key on this device.'
+      : 'This password encrypts your phrase on this device.';
+  }
+}
+
+// A key vault has no BIP-39 passphrase: hide that field (and its peek) on the
+// unlock screen. The marker is non-secret — it only says which kind of secret
+// the encrypted vault holds.
+function isKeyVault() {
+  return localStorage.getItem(STORAGE.vaultKind) === 'privkey';
+}
+
+function applyVaultKindUi() {
+  const key = isKeyVault();
+  $('#passphraseUnlockRow').classList.toggle('hidden', key);
+  if (key) { $('#passphraseUnlock').value = ''; peekHide($('#unlockPeek')); }
+  $('#unlockSubtitle').textContent = key
+    ? 'Enter your password to unlock this wallet.'
+    : 'Enter your password to unlock this wallet. Add your passphrase only if you set one.';
+}
+
+// Parse a decrypted key-vault document, refusing anything malformed rather
+// than importing a key we didn't write.
+function parseKeyVault(plain) {
+  const d = JSON.parse(plain);
+  if (!d || d.v !== 1 || d.kind !== 'privkey') throw new Error('unknown vault document');
+  if (d.curve !== 'secp256k1' && d.curve !== 'ed25519') throw new Error('bad curve');
+  if (!/^[0-9a-f]{64}$/.test(d.key || '')) throw new Error('bad key');
+  if (d.curve === 'ed25519' && d.format !== 'seed' && d.format !== 'scalar') throw new Error('bad key form');
+  return d;
 }
 
 // The passphrase is never stored, so there is nothing to check a typo against
@@ -242,22 +284,30 @@ function finishSetup() {
 
   if (pw.length < 8) { errEl.textContent = 'Use at least 8 characters.'; return; }
   if (pw !== confirm) { errEl.textContent = 'Passwords do not match.'; return; }
-  if (!onboardDraft.mnemonic) { errEl.textContent = 'No phrase to save — start over.'; return; }
+  const keyDoc = onboardDraft.key;
+  if (!onboardDraft.mnemonic && !keyDoc) { errEl.textContent = 'Nothing to save — start over.'; return; }
 
   try {
     // The vault holds the phrase alone. Keeping the passphrase out of it is the
-    // point of having one: this device never stores the whole seed.
-    const blob = wasm.encrypt_blob(onboardDraft.mnemonic, pw);
+    // point of having one: this device never stores the whole seed. A key
+    // wallet stores its key document instead (see the header).
+    const blob = wasm.encrypt_blob(keyDoc ? JSON.stringify(keyDoc) : onboardDraft.mnemonic, pw);
     localStorage.setItem(STORAGE.vault, blob);
+    localStorage.setItem(STORAGE.vaultKind, keyDoc ? 'privkey' : 'mnemonic');
   } catch (err) {
-    errEl.textContent = 'Could not encrypt the phrase: ' + (err.message || err);
+    errEl.textContent = 'Could not encrypt the ' + (keyDoc ? 'key' : 'phrase') + ': ' + (err.message || err);
     return;
   }
 
   // Move straight into an unlocked session; wipe the draft.
   const mnemonic = onboardDraft.mnemonic;
-  onboardDraft = { mnemonic: null, passphrase: '', words: 12 };
+  onboardDraft = { mnemonic: null, passphrase: '', words: 12, key: null };
   $('#pwNew').value = $('#pwConfirm').value = '';
+  if (keyDoc) {
+    unlockWithKey(keyDoc);
+    toast('ok', 'Wallet created', 'Your private key is encrypted and stored on this device.');
+    return;
+  }
   unlockWith(mnemonic, passphrase);
   toast('ok', 'Wallet created', passphrase
     ? 'Your phrase is encrypted on this device — your passphrase is not. You will be asked for it at every unlock.'
@@ -282,6 +332,17 @@ function tryUnlock(pw, passphrase) {
     errEl.textContent = 'Wrong password. Try again.';
     return;
   }
+  if (mnemonic.startsWith('{')) {
+    let doc;
+    try { doc = parseKeyVault(mnemonic); }
+    catch { errEl.textContent = 'This wallet\'s stored key is unreadable.'; return; }
+    localStorage.setItem(STORAGE.vaultKind, 'privkey');
+    $('#pwUnlock').value = '';
+    $('#passphraseUnlock').value = '';
+    peekHide($('#unlockPeek'));
+    peekForgetVault();
+    return void unlockWithKey(doc);
+  }
   $('#pwUnlock').value = '';
   $('#passphraseUnlock').value = '';
   peekHide($('#unlockPeek'));
@@ -296,6 +357,7 @@ function tryUnlock(pw, passphrase) {
 async function unlockWith(mnemonic, passphrase = '') {
   session.mnemonic = mnemonic;
   session.passphrase = passphrase;
+  session.privkey = null;
   session.mpc = false;   // walletcore path: not MPC-backed
   session.hw = null;
   try {
@@ -318,6 +380,34 @@ async function unlockWith(mnemonic, passphrase = '') {
     bitcoin: session.accounts.bitcoin.address,
     solana: session.accounts.solana.address,
   };
+  enterWalletDashboard();
+}
+
+// Enter the dashboard for a wallet set up from a private key. The key is
+// imported as a 1-of-1 libwallet wallet sealed with session.wcKey, exactly like
+// the mnemonic path; only the chains its curve can serve get an account.
+async function unlockWithKey(doc) {
+  session.mnemonic = null;
+  session.passphrase = null;
+  session.mpc = false;
+  session.hw = null;
+  session.privkey = { curve: doc.curve, format: doc.format || '', source: doc.source || '', compressed: doc.compressed ?? null };
+  backendOpen();
+  await loadChainMeta();
+  try {
+    session.accounts = await importKeyWallet(doc);
+  } catch (err) {
+    session.privkey = null;
+    session.wcKey = null;
+    toast('error', 'Could not open the key', err.message || String(err));
+    return;
+  }
+  session.addresses = Object.fromEntries(Object.entries(session.accounts).map(([c, a]) => [c, a.address]));
+  enterWalletDashboard();
+}
+
+// Shared tail of every software-wallet unlock.
+function enterWalletDashboard() {
   // A real wallet: restore all tabs (in case console mode hid them) and default
   // back to the Accounts tab. Clear any MPC guards (re-enable Send, show reveal).
   setConsoleMode(false);
@@ -338,6 +428,7 @@ function lock() {
   // material and restored wallet handles so nothing can sign until re-unlocked.
   if (session.mpc) {
     session.mpc = false;
+    session.privkey = null;
     session.mnemonic = null;
     session.passphrase = null;
     session.addresses = null;
@@ -355,20 +446,26 @@ function lock() {
   }
   session.mnemonic = null;
   session.passphrase = null;
+  session.privkey = null;
   session.addresses = null;
   session.accounts = null;
   session.wcKey = null;
   session.balances = {};
   backend.wallet = null;
   backend.walletEd = null;
+  applyVaultKindUi();
   showScreen('unlock');
   setTimeout(() => $('#pwUnlock')?.focus(), 60);
 }
 
 function removeWallet() {
   localStorage.removeItem(STORAGE.vault);
+  localStorage.removeItem(STORAGE.vaultKind);
   session.mnemonic = null;
   session.passphrase = null;
+  session.privkey = null;
+  session.accounts = null;
+  session.wcKey = null;
   peekForgetVault();
   session.addresses = null;
   closeModal();
@@ -386,6 +483,21 @@ function renderAccounts() {
   for (const chain of ['evm', 'bitcoin', 'solana']) {
     const addr = session.addresses[chain];
     const m = CHAIN_META[chain];
+    if (!addr && session.privkey) {
+      // A single private key serves one curve, and Bitcoin isn't offered for
+      // one (see keyMissingNote).
+      const none = el('div', 'asset');
+      none.dataset.chain = chain;
+      none.innerHTML = `
+        <div class="asset-head">
+          <div class="asset-name">
+            <span class="chain-badge">${m.badge}</span>
+            <span class="meta"><span class="n">${m.name}</span><br><span class="t">${esc(keyMissingNote(chain))}</span></span>
+          </div>
+        </div>`;
+      list.appendChild(none);
+      continue;
+    }
     if (!addr) {
       // A hardware wallet only has the chains whose keys were read from it.
       const none = el('div', 'asset');
@@ -421,6 +533,16 @@ function renderAccounts() {
       </div>`;
     list.appendChild(card);
   }
+}
+
+// Why a private-key wallet has no account on `chain`.
+function keyMissingNote(chain) {
+  if (chain === 'bitcoin' && session.privkey?.curve === 'secp256k1') {
+    return 'Not available for an imported private key yet — sweep any BTC on this key with a Bitcoin wallet';
+  }
+  return session.privkey?.curve === 'ed25519'
+    ? 'Not part of this wallet — it holds a Solana key'
+    : 'Not part of this wallet — it holds an EVM key';
 }
 
 function setBalance(chain, text, isLoading) {
@@ -492,6 +614,37 @@ async function importWalletcoreWallet(mnemonic, passphrase = '') {
   };
 }
 
+// Import a private-key vault document as a 1-of-1 model wallet sealed with
+// session.wcKey (the same in-memory seal as importWalletcoreWallet). The key is
+// canonical hex, so it re-decodes exactly as it did at setup. secp256k1 gets an
+// Ethereum account — not Bitcoin: libwallet's Bitcoin account scans and spends
+// the HD children of an xpub, and a bare key has no chain code of its own (the
+// import draws a random one), so its own address would never be scanned or
+// spent from. ed25519 gets a Solana account. Index 0 is the key's own address.
+async function importKeyWallet(doc) {
+  if (!session.wcKey) {
+    const b = crypto.getRandomValues(new Uint8Array(32));
+    session.wcKey = Array.from(b).map(x => x.toString(16).padStart(2, '0')).join('');
+  }
+  const pw = session.wcKey;
+  const w = await backendRequest('Wallet:importPrivateKey', 'POST', {
+    Name: 'walletcore', Curve: doc.curve, PrivateKey: doc.key, Encoding: 'hex',
+    ...(doc.curve === 'ed25519' ? { Format: doc.format } : {}),
+    Keys: [{ Type: 'Password', Key: pw }],
+  });
+  const keys = [{ Type: 'Password', Id: w.Keys[0].Id, Key: pw }];
+  if (doc.curve === 'ed25519') {
+    backend.wallet = null;
+    backend.walletEd = w;
+    const sol = await backendRequest('Account', 'POST', { Name: '', Wallet: w.Id, Type: 'solana', Index: 0, Keys: keys });
+    return { solana: { id: sol.Id, address: sol.Address } };
+  }
+  backend.wallet = w;
+  backend.walletEd = null;
+  const evm = await backendRequest('Account', 'POST', { Name: '', Wallet: w.Id, Type: 'ethereum', Index: 0, Keys: keys });
+  return { evm: { id: evm.Id, address: evm.Address } };
+}
+
 // ============================================================================
 // Passphrase peek — live addresses + balances while the passphrase is typed
 // ============================================================================
@@ -528,6 +681,7 @@ function peekVaultMnemonic(pw) {
   const blob = localStorage.getItem(STORAGE.vault);
   let m = null;
   if (blob && pw) { try { m = wasm.decrypt_blob(blob, pw); } catch { m = null; } }
+  if (m && m.startsWith('{')) m = null; // a key vault: no phrase to preview
   peek.vaultPw = pw;
   peek.vaultMnemonic = m;
   return m;
@@ -641,12 +795,307 @@ function peekUpdate(root, passphrase, mnemonicFor, pending) {
 }
 
 // ============================================================================
+// Onboarding — import a private key
+// ============================================================================
+//
+// Detection is libwallet's (Wallet:inspectPrivateKey): local, stateless, no
+// network. It runs once typing settles, never per keystroke. A keystore is only
+// decrypted on an explicit click (its KDF can take seconds). A key loaded from a
+// file is held in memory and never put on screen; a binary file must be a raw
+// 32- or 64-byte key and is hex-encoded before it reaches libwallet.
+
+const KEY_DETECT_MS = 350;
+const KEY_FILE_MAX = 64 * 1024;
+const KEY_FORMAT_NAMES = {
+  hex: 'Hex private key', wif: 'WIF private key', keystore: 'Ethereum keystore file',
+  'json-array': 'JSON byte array', base64: 'Base64 private key', base58: 'Base58 private key',
+  'solana-keypair': 'Solana keypair',
+};
+const KEY_ENCODING_NAMES = { hex: 'Hex', base58: 'Base58', base64: 'Base64', json: 'JSON array', wif: 'WIF', keystore: 'Keystore' };
+
+const keyDraft = {
+  file: null,      // { name, text } when the key came from a file (never shown)
+  info: null,      // last Wallet:inspectPrivateKey reply (holds no key)
+  password: null,  // the keystore password that decrypted `info`
+  curve: null,     // user's curve choice when ambiguous
+  kind: 'seed',    // ed25519 seed (Solana tools' export) or raw scalar
+  encoding: null,  // user's encoding choice when ambiguous
+  timer: null,
+  seq: 0,
+};
+
+function setImportMode(mode) {
+  $$('#importMode button').forEach(b => b.classList.toggle('on', b.dataset.mode === mode));
+  $('#importPhrasePanel').classList.toggle('hidden', mode !== 'phrase');
+  $('#importKeyPanel').classList.toggle('hidden', mode !== 'key');
+  $('#importEyebrow').textContent = mode === 'key' ? 'Import · private key' : 'Import · recovery phrase';
+  if (mode === 'key') peekHide($('#importPeek'));
+  else keyReset();
+}
+
+const importMode = () => ($('#importMode button.on')?.dataset.mode) || 'phrase';
+
+// Forget everything about the key being imported.
+function keyReset() {
+  clearTimeout(keyDraft.timer);
+  keyDraft.seq++;
+  Object.assign(keyDraft, { file: null, info: null, password: null, curve: null, kind: 'seed', encoding: null });
+  $('#importKey').value = '';
+  $('#importKey').disabled = false;
+  $('#importKeyPassword').value = '';
+  $('#importKeyFile').value = '';
+  $('#importKeyFileNote').classList.add('hidden');
+  $('#importKeyClear').classList.add('hidden');
+  $('#importKeyErr').textContent = '';
+  keyRender();
+}
+
+const keyInput = () => keyDraft.file ? keyDraft.file.text : $('#importKey').value.trim();
+
+// The input changed: drop what was detected for the old one, detect anew
+// once typing settles.
+function keyChanged() {
+  clearTimeout(keyDraft.timer);
+  const seq = ++keyDraft.seq;
+  keyDraft.info = null;
+  keyDraft.password = null;
+  keyDraft.encoding = null;
+  $('#importKeyErr').textContent = '';
+  keyRender();
+  if (!keyInput()) return;
+  keyDraft.timer = setTimeout(() => keyDetect(seq), KEY_DETECT_MS);
+}
+
+async function keyDetect(seq, password) {
+  const input = keyInput();
+  if (!input) return;
+  backendOpen();
+  try {
+    const info = await backendRequest('Wallet:inspectPrivateKey', 'POST',
+      password == null ? { PrivateKey: input } : { PrivateKey: input, Password: password });
+    if (seq !== keyDraft.seq) return;
+    keyDraft.info = info;
+    keyDraft.password = password ?? null;
+    $('#importKeyErr').textContent = '';
+  } catch (err) {
+    if (seq !== keyDraft.seq) return;
+    keyDraft.info = null;
+    $('#importKeyErr').textContent = password == null
+      ? 'Not a key format this wallet recognises: ' + (err.message || String(err))
+      : (/wrong password/i.test(err.message || '') ? 'Wrong keystore password.' : (err.message || String(err)));
+  }
+  keyRender();
+}
+
+async function keyDecrypt() {
+  const pw = $('#importKeyPassword').value;
+  if (!pw) { $('#importKeyErr').textContent = 'Enter the keystore password.'; return; }
+  const btn = $('#importKeyDecrypt');
+  btn.disabled = true; btn.textContent = 'Decrypting…';
+  await new Promise(r => setTimeout(r, 30)); // let the label paint: the KDF blocks the page
+  const seq = ++keyDraft.seq;
+  try { await keyDetect(seq, pw); }
+  finally { btn.disabled = false; btn.textContent = 'Decrypt keystore'; }
+}
+
+// The reading the user has chosen (or the default): first the curve (the
+// detected default, secp256k1 for an ambiguous raw key), then for ed25519 the
+// seed/scalar form (seed by default, as Solana tools export), then the encoding.
+function keySelection() {
+  const info = keyDraft.info;
+  const all = info?.Candidates || [];
+  if (!all.length) return null;
+  const curves = [...new Set(all.map(c => c.Curve))];
+  const curve = curves.includes(keyDraft.curve) ? keyDraft.curve : info.Curve;
+  let list = all.filter(c => c.Curve === curve);
+  const kinds = [...new Set(list.map(c => c.KeyType))];
+  if (curve === 'ed25519') {
+    const kind = kinds.includes(keyDraft.kind) ? keyDraft.kind : kinds[0];
+    list = list.filter(c => c.KeyType === kind);
+  }
+  const encodings = [...new Set(list.map(c => c.Encoding))];
+  const cand = list.find(c => c.Encoding === keyDraft.encoding) || list[0];
+  return { cand, curves, kinds, encodings };
+}
+
+function keyRow(label, addr, chain) {
+  const bal = chain ? `<span class="peek-bal dim" data-kpeek="${chain}">…</span>` : '';
+  return `<div class="peek-row"${chain ? ` data-chain="${chain}"` : ''}>
+      <span class="peek-lbl">${esc(label)}</span>
+      <span class="peek-addr" title="${esc(addr)}">${esc(addr)}</span>${bal}
+    </div>`;
+}
+
+function keyRender() {
+  const info = keyDraft.info;
+  const sel = keySelection();
+  const needsPw = !!info?.NeedsPassword || (info?.Format === 'keystore');
+  $('#importKeyPwRow').classList.toggle('hidden', !needsPw);
+  $('#importKeyCurveRow').classList.toggle('hidden', !(sel && sel.curves.length > 1));
+  $('#importKeyKindRow').classList.toggle('hidden', !(sel && sel.cand.Curve === 'ed25519' && sel.kinds.length > 1));
+  $('#importKeyEncRow').classList.toggle('hidden', !(sel && sel.encodings.length > 1));
+  if (sel) {
+    $$('#importKeyCurve button').forEach(b => b.classList.toggle('on', b.dataset.curve === sel.cand.Curve));
+    $$('#importKeyKind button').forEach(b => b.classList.toggle('on', b.dataset.kind === sel.cand.KeyType));
+    $('#importKeyEnc').innerHTML = sel.encodings.map(e =>
+      `<button type="button" data-enc="${esc(e)}" class="${e === sel.cand.Encoding ? 'on' : ''}">${esc(KEY_ENCODING_NAMES[e] || e)}</button>`).join('');
+  }
+
+  const root = $('#importKeyInfo');
+  const warn = $('#importKeyWarn');
+  warn.classList.add('hidden');
+  warn.innerHTML = '';
+  if (!info) { root.classList.add('hidden'); root.innerHTML = ''; return; }
+  if (info.NeedsPassword) {
+    const claimed = info.ClaimedAddress ? keyRow('File says', info.ClaimedAddress) : '';
+    root.innerHTML = `<div class="peek-head"><span class="t">${esc(KEY_FORMAT_NAMES.keystore)}</span><span class="s warn">password needed</span></div>${claimed}`;
+    root.classList.remove('hidden');
+    return;
+  }
+  if (!sel) { root.classList.add('hidden'); root.innerHTML = ''; return; }
+  const c = sel.cand;
+  const a = c.Addresses || {};
+  const fmt = KEY_FORMAT_NAMES[c.Format] || c.Format;
+  const what = c.Curve === 'ed25519'
+    ? (c.KeyType === 'seed' ? 'Solana · ed25519 seed' : 'Solana · ed25519 raw scalar')
+    : 'EVM · secp256k1';
+  let rows = '';
+  if (c.Curve === 'secp256k1') {
+    rows += keyRow('EVM', a.EVM, 'evm');
+    if (a.BitcoinP2WPKH) rows += keyRow('BTC P2WPKH', a.BitcoinP2WPKH);
+    if (a.BitcoinP2SHP2WPKH && info.ScriptType === 'p2wpkh-p2sh') rows += keyRow('BTC P2SH-P2WPKH', a.BitcoinP2SHP2WPKH);
+    if (a.BitcoinP2PKH) rows += keyRow('BTC P2PKH', a.BitcoinP2PKH);
+    if (a.BitcoinP2PKHUncompressed) rows += keyRow('BTC uncompr.', a.BitcoinP2PKHUncompressed);
+  } else {
+    rows += keyRow('Solana', a.Solana, 'solana');
+  }
+  root.innerHTML = `<div class="peek-head">
+      <span class="t">${esc(fmt)} · ${esc(what)}</span>
+      <span class="s" data-kpeek-state>${sel.curves.length > 1 || sel.encodings.length > 1 || sel.kinds.length > 1 ? 'check this is your address' : 'detected'}</span>
+    </div>${rows}`;
+  root.classList.remove('hidden');
+
+  const notes = [];
+  if (c.Curve === 'secp256k1') {
+    notes.push('<strong>Bitcoin isn\'t available</strong> for a wallet set up from a private key: only the EVM account is created. The Bitcoin addresses above are shown so you can recognise funds — if this key holds BTC, sweep it with a Bitcoin wallet (e.g. Electrum).');
+    if (info.Compressed === false) {
+      notes.push('<strong>This WIF is uncompressed.</strong> Your EVM address is unaffected, but Bitcoin sent to the uncompressed address <span class="mono">' + esc(short(a.BitcoinP2PKHUncompressed || '', 8, 6)) + '</span> can only be spent with this uncompressed WIF — keep it, or sweep those coins in a wallet that supports uncompressed keys.');
+    }
+  }
+  if (notes.length) {
+    warn.innerHTML = notes.map(n => `<div>${n}</div>`).join('<div style="height:8px"></div>');
+    warn.classList.remove('hidden');
+  }
+  keyPeekSchedule(c);
+}
+
+// Balance of the account the import would create (EVM or Solana), once the
+// detection has settled — the same watch-only lookup as the passphrase peek.
+function keyPeekSchedule(cand) {
+  const seq = keyDraft.seq;
+  const chain = cand.Curve === 'ed25519' ? 'solana' : 'evm';
+  const addr = chain === 'solana' ? cand.Addresses?.Solana : cand.Addresses?.EVM;
+  if (!addr) return;
+  setTimeout(async () => {
+    if (seq !== keyDraft.seq || keySelection()?.cand !== cand) return;
+    const node = () => $(`#importKeyInfo [data-kpeek="${chain}"]`);
+    try {
+      const id = await peekViewAccount(chain, addr);
+      const r = await backendRequest('Account:balance', 'POST', { Id: id });
+      if (seq !== keyDraft.seq || !node()) return;
+      const raw = BigInt(r.balance ?? r.Balance ?? '0');
+      node().className = 'peek-bal' + (raw === 0n ? ' dim' : '');
+      node().innerHTML = `${esc(formatUnits(raw, DECIMALS[chain], 6))}<span class="sym"> ${SYMBOL[chain]}</span>`;
+      const st = $('#importKeyInfo [data-kpeek-state]');
+      if (st && raw > 0n) { st.className = 's live'; st.textContent = 'funds found'; }
+    } catch {
+      if (seq === keyDraft.seq && node()) { node().className = 'peek-bal dim'; node().textContent = 'unavailable'; }
+    }
+  }, PEEK_DEBOUNCE_MS);
+}
+
+// A key file: text (keystore JSON, id.json, a pasted key saved to disk) or a
+// raw binary 32/64-byte key. Held in memory only, never displayed.
+async function keyLoadFile(file) {
+  const err = $('#importKeyErr');
+  err.textContent = '';
+  if (!file) return;
+  if (file.size > KEY_FILE_MAX) { err.textContent = 'That file is too large to be a private key.'; return; }
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  let text;
+  const printable = bytes.length > 0 && bytes.every(b => b === 9 || b === 10 || b === 13 || (b >= 32 && b < 127));
+  if (printable) {
+    text = new TextDecoder().decode(bytes).trim();
+  } else if (bytes.length === 32 || bytes.length === 64) {
+    text = Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('');
+  } else {
+    bytes.fill(0);
+    err.textContent = 'A binary key file must hold exactly 32 or 64 bytes.';
+    return;
+  }
+  bytes.fill(0);
+  keyDraft.file = { name: file.name, text };
+  $('#importKey').value = '';
+  $('#importKey').disabled = true;
+  const note = $('#importKeyFileNote');
+  note.textContent = `Key loaded from ${file.name} (not shown).`;
+  note.classList.remove('hidden');
+  $('#importKeyClear').classList.remove('hidden');
+  keyChanged();
+}
+
+// Continue: ask libwallet for the chosen reading's canonical key (a keystore's
+// decrypted key) and keep it as the vault document until the password step.
+async function keyContinue() {
+  const err = $('#importKeyErr');
+  err.textContent = '';
+  const input = keyInput();
+  if (!input) { err.textContent = 'Enter or load a private key.'; return; }
+  if (!keyDraft.info) {
+    clearTimeout(keyDraft.timer);
+    await keyDetect(++keyDraft.seq);
+    if (!keyDraft.info) return;
+  }
+  if (keyDraft.info.NeedsPassword) { err.textContent = 'Decrypt the keystore with its password first.'; return; }
+  const sel = keySelection();
+  if (!sel) { err.textContent = 'Not a key format this wallet recognises.'; return; }
+  const c = sel.cand;
+  let r;
+  try {
+    r = await backendRequest('Wallet:inspectPrivateKey', 'POST', {
+      PrivateKey: input, Curve: c.Curve, Encoding: c.Encoding,
+      ...(c.Curve === 'ed25519' ? { Format: c.KeyType } : {}),
+      ...(keyDraft.password != null ? { Password: keyDraft.password } : {}),
+      ReturnKey: true,
+    });
+  } catch (e) { err.textContent = e.message || String(e); return; }
+  onboardDraft.mnemonic = null;
+  onboardDraft.passphrase = '';
+  onboardDraft.key = {
+    v: 1, kind: 'privkey', curve: r.Curve, key: r.Key, format: r.KeyType, source: r.Format,
+    ...(r.Compressed != null ? { compressed: r.Compressed } : {}),
+  };
+  keyReset();
+  goStep('password');
+}
+
+// ============================================================================
 // Dashboard — send
 // ============================================================================
 
 let currentSendChain = 'evm';
 
+// A private-key wallet has accounts on some chains only: disable the others in
+// the Send chooser (and move off a disabled choice). Other sessions keep every
+// chain selectable, as before.
+function syncSendChains() {
+  const sel = $('#sendChain');
+  for (const o of sel.options) o.disabled = !!session.privkey && !session.addresses?.[o.value];
+  if (sel.selectedOptions[0]?.disabled) sel.value = [...sel.options].find(o => !o.disabled)?.value || 'evm';
+}
+
 function onSendChainChange() {
+  syncSendChains();
   currentSendChain = $('#sendChain').value;
   const addr = session.addresses?.[currentSendChain] || '';
   $('#sendCard').dataset.chain = currentSendChain;
@@ -832,7 +1281,7 @@ function openReveal() {
   openModal(`
     <div class="card-pad stack" style="--gap:16px">
       <div class="eyebrow" style="color:var(--warn)">Sensitive</div>
-      <h2 class="title">Reveal recovery phrase</h2>
+      <h2 class="title">${isKeyVault() ? 'Reveal private key' : 'Reveal recovery phrase'}</h2>
       <p class="subtitle">Confirm your password. Make sure nobody can see your screen.</p>
       <input class="input" id="revealPw" type="password" placeholder="Password" autocomplete="current-password" />
       <div class="err-inline" id="revealErr"></div>
@@ -849,8 +1298,56 @@ function openReveal() {
     let phrase;
     try { phrase = wasm.decrypt_blob(blob, pw); }
     catch { $('#revealErr').textContent = 'Wrong password.'; return; }
+    if (phrase.startsWith('{')) {
+      let doc;
+      try { doc = parseKeyVault(phrase); } catch { $('#revealErr').textContent = 'The stored key is unreadable.'; return; }
+      return void showRevealedKey(doc);
+    }
     showRevealed(phrase);
   };
+}
+
+// A key wallet's backup is its private key. Shown in the form other wallets
+// import (Wallet:exportSecret on the unlocked wallet: 0x-hex + WIF for
+// secp256k1, the base58 keypair for a Solana seed), falling back to the
+// stored hex if the session can't produce it.
+async function showRevealedKey(doc) {
+  let main = (doc.curve === 'secp256k1' ? '0x' : '') + doc.key;
+  let label = doc.curve === 'secp256k1' ? 'Hex (MetaMask and most EVM wallets)' : (doc.format === 'seed' ? 'Ed25519 seed, hex' : 'Ed25519 raw scalar, hex');
+  let wif = '';
+  const wallet = doc.curve === 'ed25519' ? backend.walletEd : backend.wallet;
+  if (wallet && session.wcKey) {
+    try {
+      const r = await backendRequest('Wallet:exportSecret', 'POST', {
+        Id: wallet.Id, Keys: [{ Type: 'Password', Id: wallet.Keys[0].Id, Key: session.wcKey }],
+      });
+      if (r.privateKey) {
+        main = r.privateKey;
+        if (r.format === 'keypair') label = 'Solana keypair, base58 (Phantom, Solflare)';
+        else if (r.format === 'scalar') label = 'Ed25519 raw scalar, hex (libwallet only)';
+      }
+      wif = r.wif || '';
+    } catch { /* keep the stored form */ }
+  }
+  const fromKeystore = doc.source === 'keystore'
+    ? '<p class="note">Imported from a keystore file: this is its decrypted key. The keystore\'s password is not needed to restore it.</p>'
+    : '';
+  const wifRow = wif
+    ? `<div><div class="field-label">WIF (Bitcoin wallets)</div><div class="panel mono" style="word-break:break-all">${esc(wif)}</div></div>`
+    : '';
+  openModal(`
+    <div class="card-pad stack" style="--gap:16px">
+      <div class="eyebrow">Private key</div>
+      <div class="panel warn" style="font-size:12.5px">Anyone with this key controls your funds. Never share it or type it into a website.</div>
+      ${fromKeystore}
+      <div><div class="field-label">${esc(label)}</div><div class="panel mono" style="word-break:break-all">${esc(main)}</div></div>
+      ${wifRow}
+      <div class="btn-row">
+        <button class="btn ghost grow" type="button" id="revealCopy">Copy key</button>
+        <button class="btn primary grow" type="button" data-close>Done</button>
+      </div>
+    </div>`);
+  $('#revealCopy').onclick = () => copyText(main, $('#revealCopy'), 'Copy key');
 }
 
 function showRevealed(phrase) {
@@ -996,6 +1493,7 @@ function wireStaticEvents() {
   $$('#screen-onboarding [data-go]').forEach(b => b.onclick = () => {
     const go = b.dataset.go;
     onboardDraft.mnemonic = null; // fresh phrase each time create is entered
+    onboardDraft.key = null;
     goStep(go);
     if (go === 'import') setTimeout(() => $('#importPhrase').focus(), 60);
   });
@@ -1059,7 +1557,35 @@ function wireStaticEvents() {
   $('#importPassphrase').oninput = importPeek;
   $('#importPhrase').oninput = () => { if ($('#importPassphrase').value) importPeek(); };
 
+  // --- Import: private key ---
+  $$('#importMode button').forEach(b => b.onclick = () => {
+    setImportMode(b.dataset.mode);
+    setTimeout(() => $(b.dataset.mode === 'key' ? '#importKey' : '#importPhrase').focus(), 30);
+  });
+  $('#importKey').oninput = keyChanged;
+  $('#importKeyFileBtn').onclick = () => $('#importKeyFile').click();
+  $('#importKeyFile').onchange = e => keyLoadFile(e.target.files?.[0]);
+  $('#importKeyClear').onclick = () => { keyReset(); $('#importKey').focus(); };
+  const keyArea = $('#importKey');
+  keyArea.addEventListener('dragover', e => { e.preventDefault(); keyArea.classList.add('dropping'); });
+  keyArea.addEventListener('dragleave', () => keyArea.classList.remove('dropping'));
+  keyArea.addEventListener('drop', e => {
+    e.preventDefault();
+    keyArea.classList.remove('dropping');
+    const f = e.dataTransfer?.files?.[0];
+    if (f) keyLoadFile(f);
+  });
+  $('#importKeyDecrypt').onclick = keyDecrypt;
+  $('#importKeyPassword').onkeydown = e => { if (e.key === 'Enter') { e.preventDefault(); keyDecrypt(); } };
+  $$('#importKeyCurve button').forEach(b => b.onclick = () => { keyDraft.curve = b.dataset.curve; keyDraft.encoding = null; keyRender(); });
+  $$('#importKeyKind button').forEach(b => b.onclick = () => { keyDraft.kind = b.dataset.kind; keyRender(); });
+  $('#importKeyEnc').addEventListener('click', e => {
+    const b = e.target.closest('[data-enc]');
+    if (b) { keyDraft.encoding = b.dataset.enc; keyRender(); }
+  });
+
   $('#importContinue').onclick = () => {
+    if (importMode() === 'key') return void keyContinue();
     const phrase = importPhraseValue();
     const err = $('#importErr');
     err.textContent = '';
@@ -1068,6 +1594,7 @@ function wireStaticEvents() {
     try { ok = wasm.validate_mnemonic(phrase); } catch (e) { err.textContent = e.message || String(e); return; }
     if (!ok) { err.textContent = 'That phrase is not a valid BIP-39 mnemonic.'; return; }
     onboardDraft.mnemonic = phrase;
+    onboardDraft.key = null;
     onboardDraft.passphrase = $('#importPassphrase').value;
     goStep('password');
   };
@@ -1275,6 +1802,7 @@ async function deriveMpcAddresses() {
 // always derived live from the restored wallet.
 async function enterMpcDashboard() {
   session.mnemonic = null;      // MPC has no single mnemonic
+  session.privkey = null;
   session.passphrase = null;    // (nor a BIP-39 passphrase)
   session.mpc = true;           // dashboard is backed by the MPC committee
   session.hw = null;
@@ -1307,7 +1835,10 @@ function applyMpcGuards() {
   updateSendAvailability();
   // --- Settings: reveal recovery phrase is walletcore-only ---
   const reveal = $('#revealPhrase');
-  if (reveal) reveal.classList.toggle('hidden', mpc || !!session.hw);
+  if (reveal) {
+    reveal.classList.toggle('hidden', mpc || !!session.hw);
+    reveal.textContent = session.privkey ? 'Reveal private key' : 'Reveal recovery phrase';
+  }
 }
 
 // Enable/disable Send per chain. Committee send now works on every chain
@@ -3040,6 +3571,7 @@ async function hwSyncSession() {
   }
   session.hw = { device };
   session.mpc = false;
+  session.privkey = null;
   session.mnemonic = null;
   session.passphrase = null;
   session.accounts = accounts;

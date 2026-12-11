@@ -65,6 +65,9 @@ jobs:
       - name: Test the vault (browser-extension flow) in the built WASM
         run: node web/tools/test-vault.mjs web/pkg
 
+      - name: Test private-key import in the built WASM
+        run: node web/tools/test-privkey-import.mjs web/pkg
+
       - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@v3
         with:

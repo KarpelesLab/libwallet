@@ -776,3 +776,8 @@ select.input { appearance: none; cursor: pointer;
 .passkey-toggle { display: flex; align-items: center; gap: 8px; cursor: pointer; user-select: none; }
 .passkey-toggle input { width: 16px; height: 16px; accent-color: var(--accent, #6c8cff); cursor: pointer; }
 .passkey-toggle input:disabled { cursor: not-allowed; }
+
+/* ---- Private-key import ---------------------------------------------------- */
+#importKeyPanel .segmented { flex-wrap: wrap; }
+.textarea.dropping { border-color: var(--iris); box-shadow: 0 0 0 3px var(--iris-glow); }
+.peek-lbl { flex: none; min-width: 104px; font-family: var(--font-mono); font-size: 11px; color: var(--text-faint); }

@@ -89,8 +89,8 @@
                 <svg width="20" height="20" viewBox="0 0 24 24" fill="none"><path d="M12 3v12m0 0l-4-4m4 4l4-4M5 21h14" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
               </span>
               <span>
-                <h4>Import a recovery phrase</h4>
-                <p>Restore an existing 12 or 24-word BIP-39 wallet.</p>
+                <h4>Import a wallet</h4>
+                <p>Restore a 12 or 24-word BIP-39 phrase, or bring a single private key.</p>
               </span>
             </button>
             <button class="choice" type="button" data-go="hardware">
@@ -215,25 +215,83 @@
       <!-- Step: import -->
       <div class="card rise hidden" data-step="import">
         <div class="card-pad stack" style="--gap:18px">
-          <div class="stack" style="--gap:8px">
-            <div class="eyebrow">Import · recovery phrase</div>
-            <h1 class="title">Enter your phrase</h1>
-            <p class="subtitle">Type or paste your 12 or 24 words in order, separated by spaces.</p>
-          </div>
-          <div>
-            <label class="field-label" for="importPhrase">Recovery phrase</label>
-            <textarea class="textarea mono" id="importPhrase" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="witch collapse practice feed shame open despair creek road again ice least"></textarea>
-            <div class="err-inline" id="importErr"></div>
-          </div>
-          <div>
-            <label class="field-label" for="importPassphrase">BIP-39 passphrase <span class="tag-opt">optional</span></label>
-            <div class="input-wrap">
-              <input class="input" id="importPassphrase" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Leave blank for none" />
-              <button class="ghost-btn" type="button" data-toggle="importPassphrase">Show</button>
+          <div class="spread">
+            <div class="eyebrow" id="importEyebrow">Import · recovery phrase</div>
+            <div class="segmented" id="importMode" role="group" aria-label="What to import">
+              <button type="button" data-mode="phrase" class="on">Recovery phrase</button>
+              <button type="button" data-mode="key">Private key</button>
             </div>
-            <p class="note">Only if your wallet uses one. A different passphrase opens a different wallet — the balances below tell you which one you've typed.</p>
-            <div class="peek hidden" id="importPeek"></div>
           </div>
+
+          <div class="stack" style="--gap:18px" id="importPhrasePanel">
+            <div class="stack" style="--gap:8px">
+              <h1 class="title">Enter your phrase</h1>
+              <p class="subtitle">Type or paste your 12 or 24 words in order, separated by spaces.</p>
+            </div>
+            <div>
+              <label class="field-label" for="importPhrase">Recovery phrase</label>
+              <textarea class="textarea mono" id="importPhrase" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="witch collapse practice feed shame open despair creek road again ice least"></textarea>
+              <div class="err-inline" id="importErr"></div>
+            </div>
+            <div>
+              <label class="field-label" for="importPassphrase">BIP-39 passphrase <span class="tag-opt">optional</span></label>
+              <div class="input-wrap">
+                <input class="input" id="importPassphrase" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Leave blank for none" />
+                <button class="ghost-btn" type="button" data-toggle="importPassphrase">Show</button>
+              </div>
+              <p class="note">Only if your wallet uses one. A different passphrase opens a different wallet — the balances below tell you which one you've typed.</p>
+              <div class="peek hidden" id="importPeek"></div>
+            </div>
+          </div>
+
+          <div class="stack hidden" style="--gap:16px" id="importKeyPanel">
+            <div class="stack" style="--gap:8px">
+              <h1 class="title">Enter your private key</h1>
+              <p class="subtitle">Paste a key exported from another wallet: hex (MetaMask), WIF (Bitcoin, Electrum), a Solana keypair (Phantom, Solflare, <span class="mono">id.json</span>), base64, or an Ethereum keystore file.</p>
+            </div>
+            <div>
+              <div class="spread">
+                <label class="field-label" for="importKey">Private key</label>
+                <span>
+                  <button class="ghost-btn" type="button" id="importKeyFileBtn">Load from file…</button>
+                  <button class="ghost-btn hidden" type="button" id="importKeyClear">Clear</button>
+                </span>
+              </div>
+              <input type="file" id="importKeyFile" hidden />
+              <textarea class="textarea mono" id="importKey" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="0x4c0883a6…  ·  KwdMAjGm…  ·  4Z7cXSy…  ·  { &quot;crypto&quot;: … }"></textarea>
+              <div class="note hidden" id="importKeyFileNote"></div>
+              <div class="err-inline" id="importKeyErr"></div>
+            </div>
+            <div class="stack hidden" style="--gap:8px" id="importKeyPwRow">
+              <label class="field-label" for="importKeyPassword">Keystore password</label>
+              <div class="input-wrap">
+                <input class="input" id="importKeyPassword" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="The password this keystore file was saved with" />
+                <button class="ghost-btn" type="button" data-toggle="importKeyPassword">Show</button>
+              </div>
+              <button class="btn ghost sm" type="button" id="importKeyDecrypt">Decrypt keystore</button>
+            </div>
+            <div class="stack hidden" style="--gap:8px" id="importKeyCurveRow">
+              <div class="field-label">This key works on both curves — which is it?</div>
+              <div class="segmented" id="importKeyCurve" role="group" aria-label="Key type">
+                <button type="button" data-curve="secp256k1" class="on">Ethereum (EVM)</button>
+                <button type="button" data-curve="ed25519">Solana</button>
+              </div>
+            </div>
+            <div class="stack hidden" style="--gap:8px" id="importKeyKindRow">
+              <div class="field-label">Solana key form</div>
+              <div class="segmented" id="importKeyKind" role="group" aria-label="Solana key form">
+                <button type="button" data-kind="seed" class="on">Seed (Phantom, Solflare, solana-keygen)</button>
+                <button type="button" data-kind="scalar">Raw scalar</button>
+              </div>
+            </div>
+            <div class="stack hidden" style="--gap:8px" id="importKeyEncRow">
+              <div class="field-label">This text decodes two ways — how was it encoded?</div>
+              <div class="segmented" id="importKeyEnc" role="group" aria-label="Encoding"></div>
+            </div>
+            <div class="peek hidden" id="importKeyInfo"></div>
+            <div class="panel warn hidden" style="font-size:12.5px" id="importKeyWarn"></div>
+          </div>
+
           <div class="btn-row">
             <button class="btn subtle" type="button" data-back="choose">Back</button>
             <button class="btn primary grow" type="button" id="importContinue">Continue</button>
@@ -247,7 +305,7 @@
           <div class="stack" style="--gap:8px">
             <div class="eyebrow">Secure · set a password</div>
             <h1 class="title">Lock your wallet</h1>
-            <p class="subtitle">This password encrypts your phrase on this device. There's no reset — choose something you'll remember.</p>
+            <p class="subtitle"><span id="pwStepWhat">This password encrypts your phrase on this device.</span> There's no reset — choose something you'll remember.</p>
           </div>
           <div>
             <label class="field-label" for="pwNew">Password</label>
@@ -280,7 +338,7 @@
             <svg width="40" height="40" viewBox="0 0 24 24" fill="none" style="color:var(--iris)"><rect x="4" y="10" width="16" height="11" rx="2.5" stroke="currentColor" stroke-width="1.6"/><path d="M8 10V7a4 4 0 018 0v3" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/><circle cx="12" cy="15.5" r="1.6" fill="currentColor"/></svg>
             <div>
               <h1 class="title">Welcome back</h1>
-              <p class="subtitle" style="margin:6px auto 0">Enter your password to unlock this wallet. Add your passphrase only if you set one.</p>
+              <p class="subtitle" style="margin:6px auto 0" id="unlockSubtitle">Enter your password to unlock this wallet. Add your passphrase only if you set one.</p>
             </div>
           </div>
           <form id="unlockForm" class="stack" style="--gap:12px">
@@ -288,7 +346,7 @@
               <input class="input" id="pwUnlock" type="password" autocomplete="current-password" placeholder="Password" autofocus />
               <button class="ghost-btn" type="button" data-toggle="pwUnlock">Show</button>
             </div>
-            <div class="input-wrap">
+            <div class="input-wrap" id="passphraseUnlockRow">
               <input class="input" id="passphraseUnlock" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Passphrase (optional)" aria-label="BIP-39 passphrase" />
               <button class="ghost-btn" type="button" data-toggle="passphraseUnlock">Show</button>
             </div>
