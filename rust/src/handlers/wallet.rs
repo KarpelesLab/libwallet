@@ -417,86 +417,65 @@ pub fn export_secret(env: &Env, params: &Value) -> ApiResult {
     crate::models::wallet::export_secret(env, id, &unlock).map_err(|e| ApiError::new(400, e.to_string()))
 }
 
-/// An imported private key, decoded: a big-endian scalar, or an Ed25519 seed
-/// (kept so the wallet can export it back in the standard Solana form).
-pub(crate) enum DecodedKey {
-    Scalar(Vec<u8>),
-    Ed25519Seed([u8; 32]),
-}
+pub(crate) use crate::privkey::DecodedKey;
 
-/// Decode an imported private key into what the 1-of-1 import wraps.
-///
-/// secp256k1: 32-byte hex (0x optional) or a Bitcoin-family WIF.
+/// Decode an imported private key into what the 1-of-1 import wraps (see
+/// [`crate::privkey`] for every accepted encoding).
 ///
 /// ed25519 — the wallet key is the secret *scalar*, while Solana wallets
-/// export the RFC 8032 *seed* (whose SHA-512 expands to the scalar):
-/// - a 64-byte keypair `seed ‖ pubkey` — base58 (Phantom/Solflare export), a
-///   JSON byte array (solana-keygen `id.json`) or 128 hex chars — is always
-///   treated as a seed, and the derived public key must match the embedded one;
-/// - a 32-byte base58 string or JSON byte array is a seed;
-/// - 32-byte hex is the raw scalar, as it always was, unless `Format` is
-///   `"seed"`. `Format: "scalar"` forces scalar for any 32-byte input.
+/// export the RFC 8032 *seed* (whose SHA-512 expands to the scalar): a 64-byte
+/// keypair is always a seed (its public half must match); 32 bytes as base58,
+/// a JSON array or base64 are a seed; 32-byte hex is the raw scalar, as it
+/// always was, unless `Format` is `"seed"`. `Format: "scalar"` forces scalar
+/// for any 32-byte input.
 pub(crate) fn decode_private_key(curve: &str, input: &str, format: &str) -> Result<DecodedKey, ApiError> {
-    let input = input.trim();
+    decode_private_key_with(curve, input, format, "", None).map(|c| c.key)
+}
+
+/// [`decode_private_key`] with an `encoding` to settle an ambiguous input
+/// (`hex`, `base58`, `base64`, `json`, `wif`, `keystore`; empty = the usual
+/// preference) and a keystore `password`.
+pub(crate) fn decode_private_key_with(
+    curve: &str,
+    input: &str,
+    format: &str,
+    encoding: &str,
+    password: Option<&str>,
+) -> Result<crate::privkey::Candidate, ApiError> {
     if !matches!(format, "" | "seed" | "scalar") {
         return Err(ApiError::new(400, format!("unsupported Format {format:?} (expected seed or scalar)")));
     }
-    let hex_body = input.strip_prefix("0x").or_else(|| input.strip_prefix("0X")).unwrap_or(input);
-    let as_hex = (hex_body.len() % 2 == 0 && hex_body.bytes().all(|b| b.is_ascii_hexdigit()))
-        .then(|| (0..hex_body.len()).step_by(2).map(|i| u8::from_str_radix(&hex_body[i..i + 2], 16).unwrap()).collect::<Vec<u8>>());
-
-    if curve == "secp256k1" {
-        if let Some(b) = as_hex {
-            if b.len() != 32 {
-                return Err(ApiError::new(400, format!("hex private key must be 64 chars, got {}", hex_body.len())));
-            }
-            return Ok(DecodedKey::Scalar(b));
-        }
-        return decode_wif(input).map(DecodedKey::Scalar);
-    }
-
-    // ed25519
-    let (bytes, is_hex) = if input.starts_with('[') {
-        let arr: Vec<u8> = serde_json::from_str(input).map_err(|e| ApiError::new(400, format!("bad JSON key array: {e}")))?;
-        (arr, false)
-    } else if let Some(b) = as_hex {
-        (b, true)
-    } else {
-        let b = bs58::decode(input).into_vec().map_err(|e| ApiError::new(400, format!("private key is neither hex nor base58: {e}")))?;
-        (b, false)
-    };
-    match bytes.len() {
-        64 => {
-            if format == "scalar" {
-                return Err(ApiError::new(400, "a 64-byte keypair carries a seed, not a scalar"));
-            }
-            let seed: [u8; 32] = bytes[..32].try_into().unwrap();
-            let derived = purecrypto::ec::ed25519::Ed25519PrivateKey::from_bytes(seed).public_key().to_bytes();
-            if derived[..] != bytes[32..] {
-                return Err(ApiError::new(400, "keypair public key does not match its secret key"));
-            }
-            Ok(DecodedKey::Ed25519Seed(seed))
-        }
-        32 if format == "scalar" || (is_hex && format != "seed") => Ok(DecodedKey::Scalar(bytes)),
-        32 => Ok(DecodedKey::Ed25519Seed(bytes.try_into().unwrap())),
-        n => Err(ApiError::new(400, format!("ed25519 private key must be 32 or 64 bytes, got {n}"))),
-    }
+    let parsed = crate::privkey::parse(input, password).map_err(|e| ApiError::new(400, e))?;
+    crate::privkey::select(&parsed, curve, encoding, format).cloned().map_err(|e| ApiError::new(400, e))
 }
 
-/// Decode a WIF private key (base58check: version ‖ 32-byte key ‖ [0x01]).
-fn decode_wif(input: &str) -> Result<Vec<u8>, ApiError> {
-    let raw = bs58::decode(input).into_vec().map_err(|_| ApiError::new(400, "private key is neither 32-byte hex nor WIF"))?;
-    if raw.len() != 37 && raw.len() != 38 {
-        return Err(ApiError::new(400, "private key is neither 32-byte hex nor WIF"));
+/// `Wallet:inspectPrivateKey` {PrivateKey, Curve?, Format?, Encoding?,
+/// Password?, ReturnKey?} — what a private key is, without storing anything:
+/// the detected `Format` / `Encoding`, the `Curve` it is read as (and every
+/// `Curves` it could be: `Ambiguous` when there is more than one reading), the
+/// `KeyType` (`scalar` / `seed`), a WIF's `Compressed` flag and Electrum
+/// `ScriptType`, `NeedsPassword` for a keystore given without one, and the
+/// `Addresses` an import would produce (EVM and Bitcoin P2WPKH / P2SH-P2WPKH /
+/// P2PKH — plus the uncompressed P2PKH of an uncompressed WIF — or Solana).
+/// `Candidates` lists every reading with its addresses. `ReturnKey: true`
+/// adds `Key`, the canonical hex (a keystore's decrypted key).
+pub fn inspect_private_key(params: &Value) -> ApiResult {
+    let s = |k: &str| params.get(k).and_then(Value::as_str).unwrap_or("");
+    let pk = params
+        .get("PrivateKey")
+        .and_then(Value::as_str)
+        .ok_or_else(|| ApiError::new(400, "PrivateKey required"))?;
+    let curve = s("Curve");
+    if !matches!(curve, "" | "secp256k1" | "ed25519") {
+        return Err(ApiError::new(400, format!("unsupported curve {curve:?}")));
     }
-    let (body, check) = raw.split_at(raw.len() - 4);
-    if purecrypto::hash::sha256(&purecrypto::hash::sha256(body))[..4] != *check {
-        return Err(ApiError::new(400, "WIF checksum mismatch"));
+    let format = s("Format");
+    if !matches!(format, "" | "seed" | "scalar") {
+        return Err(ApiError::new(400, format!("unsupported Format {format:?} (expected seed or scalar)")));
     }
-    if body.len() == 34 && body[33] != 0x01 {
-        return Err(ApiError::new(400, "bad WIF compression flag"));
-    }
-    Ok(body[1..33].to_vec())
+    let password = params.get("Password").and_then(Value::as_str);
+    let return_key = params.get("ReturnKey").and_then(Value::as_bool).unwrap_or(false);
+    crate::privkey::inspect(pk, curve, s("Encoding"), format, password, return_key).map_err(|e| ApiError::new(400, e))
 }
 
 /// `Wallet:generateMnemonic` — a fresh English BIP-39 phrase from the OS RNG
@@ -553,9 +532,12 @@ pub fn import_mnemonic(env: &Env, params: &Value) -> ApiResult {
     Ok(serde_json::to_value(w).unwrap())
 }
 
-/// `Wallet:importPrivateKey` {PrivateKey, Curve, Name, Keys(1), Format?} — wrap
-/// a private key as a 1-of-1 wallet (Go apiImportPrivateKey). See
-/// [`decode_private_key`] for the accepted encodings.
+/// `Wallet:importPrivateKey` {PrivateKey, Curve, Name, Keys(1), Format?,
+/// Encoding?, Password?} — wrap a private key as a 1-of-1 wallet (Go
+/// apiImportPrivateKey). See [`crate::privkey`] for the accepted encodings;
+/// `Password` opens an Ethereum keystore, `Encoding` settles an ambiguous
+/// input (see [`inspect_private_key`]). An uncompressed WIF imports as the
+/// same key, whose wallet signs with its compressed public key.
 pub fn import_private_key(env: &Env, params: &Value) -> ApiResult {
     let curve = params.get("Curve").and_then(Value::as_str).unwrap_or("");
     if curve != "secp256k1" && curve != "ed25519" {
@@ -574,9 +556,11 @@ pub fn import_private_key(env: &Env, params: &Value) -> ApiResult {
         .and_then(Value::as_str)
         .ok_or_else(|| ApiError::new(400, "PrivateKey required"))?;
     let format = params.get("Format").and_then(Value::as_str).unwrap_or("");
-    let w = match decode_private_key(curve, pk_s, format)? {
-        DecodedKey::Scalar(b) => crate::models::wallet::import_private_key(env, &name, curve, &b, &keys[0]),
-        DecodedKey::Ed25519Seed(seed) => crate::models::wallet::import_ed25519_seed(env, &name, &seed, &keys[0]),
+    let encoding = params.get("Encoding").and_then(Value::as_str).unwrap_or("");
+    let password = params.get("Password").and_then(Value::as_str);
+    let w = match &decode_private_key_with(curve, pk_s, format, encoding, password)?.key {
+        DecodedKey::Scalar(b) => crate::models::wallet::import_private_key(env, &name, curve, b, &keys[0]),
+        DecodedKey::Ed25519Seed(seed) => crate::models::wallet::import_ed25519_seed(env, &name, seed, &keys[0]),
     }
     .map_err(ApiError::internal)?;
     env.broadcast(&crate::response::event(

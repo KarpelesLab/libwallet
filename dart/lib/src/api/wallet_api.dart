@@ -8,6 +8,7 @@ import '../models/key_description.dart';
 import '../models/probe_activity.dart';
 import '../models/wallet.dart';
 import '../models/wallet_backup.dart';
+import '../models/private_key_inspection.dart';
 import '../models/wallet_secret.dart';
 
 export '../models/device_transfer.dart';
@@ -259,35 +260,49 @@ class WalletApi {
         Map<String, dynamic>.from(data as Map));
   }
 
-  /// Import an existing private key (hex or WIF) as a 1-of-1 wallet.
+  /// Import an existing private key as a 1-of-1 wallet.
   ///
   /// The wallet is signable immediately. Promote it to a normal multi-share
   /// TSS wallet later via [promote] when the user wants MPC security —
-  /// the address survives the upgrade.
+  /// the address survives the upgrade. Use [inspectPrivateKey] first to show
+  /// the user what the key is and which addresses it leads to.
   ///
-  /// - [privateKey]: for `secp256k1`, 0x-prefixed hex, bare hex, or a
-  ///   Bitcoin-family WIF (auto-sniffed). For `ed25519` (Solana), the
-  ///   standard wallet exports are accepted as-is: a base58 64-byte keypair
-  ///   (Phantom / Solflare "export private key"), a solana-keygen `id.json`
-  ///   byte array, or 128-char hex — the embedded public key is checked
-  ///   against the secret, so the resulting address is the one the source
-  ///   wallet showed. A 32-byte base58 string or byte array is a seed. A
-  ///   32-byte **hex** string is ambiguous and stays the raw Ed25519 secret
-  ///   scalar (historic behaviour) unless [format] is `'seed'`.
+  /// - [privateKey]: for `secp256k1`, 32 bytes as hex (`0x` optional),
+  ///   base64 / base64url or a JSON byte array; a Bitcoin-family WIF,
+  ///   optionally with an Electrum script prefix (`p2wpkh:…`); or an
+  ///   Ethereum v3 keystore JSON with [password]. A key of 0 or ≥ the curve
+  ///   order is refused. For `ed25519` (Solana), the standard wallet exports
+  ///   are accepted as-is: a 64-byte keypair as base58 (Phantom / Solflare
+  ///   "export private key"), a solana-keygen `id.json` byte array, hex or
+  ///   base64 — the embedded public key is checked against the secret, so the
+  ///   resulting address is the one the source wallet showed. A 32-byte
+  ///   base58, base64 or byte-array key is a seed. A 32-byte **hex** string
+  ///   stays the raw Ed25519 secret scalar (historic behaviour) unless
+  ///   [format] is `'seed'`.
   /// - [format]: optional `'seed'` or `'scalar'` to disambiguate a 32-byte
   ///   ed25519 key. Ignored for `secp256k1`.
+  /// - [encoding]: optional, settles an input with several readings (e.g. a
+  ///   string that is both base58 and base64): the
+  ///   [PrivateKeyInspection.encoding] of the reading to import.
+  /// - [password]: the password of an Ethereum keystore.
   /// - [curve]: `'secp256k1'` (EVM / Bitcoin family) or `'ed25519'` (Solana).
   /// - [name]: human-readable wallet name (untrusted display string).
   /// - [keys]: a single [KeyDescription] specifying how to encrypt the
   ///   imported share at rest. Typically a Password descriptor; supports
   ///   the same `Password` / `StoreKey` / `RemoteKey` / `Plain` types
   ///   the existing wallet creation flow accepts.
+  ///
+  /// An uncompressed WIF imports as the same key, and the wallet signs with
+  /// its compressed public key: Bitcoin held at the uncompressed address is
+  /// not reachable from it (see [PrivateKeyInspection.compressed]).
   Future<Wallet> importPrivateKey({
     required String privateKey,
     required String curve,
     required String name,
     required List<KeyDescription> keys,
     String? format,
+    String? encoding,
+    String? password,
   }) async {
     final data = await _conn.request('Wallet:importPrivateKey', 'POST', {
       'PrivateKey': privateKey,
@@ -295,8 +310,37 @@ class WalletApi {
       'Name': name,
       'Keys': keys.map((k) => k.toJson()).toList(),
       if (format != null) 'Format': format,
+      if (encoding != null) 'Encoding': encoding,
+      if (password != null) 'Password': password,
     });
     return Wallet.fromJson(data as Map<String, dynamic>);
+  }
+
+  /// Inspect a private key without storing anything: its format, the
+  /// curve(s) it can be, whether it is ambiguous, a WIF's compression, and
+  /// the addresses [importPrivateKey] with the same [curve] / [format] /
+  /// [encoding] / [password] would produce. A keystore given without
+  /// [password] comes back with [PrivateKeyInspection.needsPassword]; a wrong
+  /// password throws. [returnKey] adds the canonical hex key (a keystore's
+  /// decrypted key) — handle it as the secret it is.
+  Future<PrivateKeyInspection> inspectPrivateKey({
+    required String privateKey,
+    String? curve,
+    String? format,
+    String? encoding,
+    String? password,
+    bool returnKey = false,
+  }) async {
+    final data = await _conn.request('Wallet:inspectPrivateKey', 'POST', {
+      'PrivateKey': privateKey,
+      if (curve != null) 'Curve': curve,
+      if (format != null) 'Format': format,
+      if (encoding != null) 'Encoding': encoding,
+      if (password != null) 'Password': password,
+      if (returnKey) 'ReturnKey': true,
+    });
+    return PrivateKeyInspection.fromJson(
+        Map<String, dynamic>.from(data as Map));
   }
 
   /// Reveal the secret of a single-key imported wallet: its recovery phrase

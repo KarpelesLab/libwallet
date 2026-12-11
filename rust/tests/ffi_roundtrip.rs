@@ -2988,6 +2988,59 @@ fn wallet_import_private_key_formats_via_ffi() {
     LibwalletDestroy(h);
 }
 
+/// Wallet:inspectPrivateKey reports what Wallet:importPrivateKey will do, and
+/// the new encodings (base64, secp JSON arrays, Electrum prefixes, keystores)
+/// import to the same key as their hex form.
+#[test]
+fn wallet_inspect_and_import_new_formats_via_ffi() {
+    use base64::Engine;
+    let h = new_env();
+    let call = |path: &str, params: serde_json::Value| request(h, &serde_json::json!({"path": path, "params": params}).to_string());
+    let pw = serde_json::json!([{"Type": "Password", "Key": "password1"}]);
+    let key_hex = "0c28fca386c7a227600b2fe50b7cae11ec86d3bf1fbe471be89827e19d72aa1d";
+    let key: Vec<u8> = (0..64).step_by(2).map(|i| u8::from_str_radix(&key_hex[i..i + 2], 16).unwrap()).collect();
+    let pubkey_of = |pk: &str, extra: serde_json::Value| {
+        let mut p = serde_json::json!({"Curve": "secp256k1", "PrivateKey": pk, "Keys": pw});
+        for (k, v) in extra.as_object().unwrap() {
+            p[k] = v.clone();
+        }
+        let w = call("Wallet:importPrivateKey", p);
+        assert_eq!(w["result"], "success", "{pk}: {w}");
+        w["data"]["Pubkey"].clone()
+    };
+    let want = pubkey_of(key_hex, serde_json::json!({}));
+    for pk in [
+        base64::engine::general_purpose::STANDARD.encode(&key),
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&key),
+        serde_json::to_string(&key).unwrap(),
+        "p2wpkh:KwdMAjGmerYanjeui5SHS7JkmpZvVipYvB2LJGU1ZxJwYvP98617".to_owned(),
+    ] {
+        assert_eq!(pubkey_of(&pk, serde_json::json!({})), want, "{pk}");
+    }
+
+    let i = call("Wallet:inspectPrivateKey", serde_json::json!({"PrivateKey": "5HueCGU8rMjxEXxiPuD5BDku4MkFqeZyd4dZ1jvhTVqvbTLvyTJ"}));
+    assert_eq!(i["result"], "success", "{i}");
+    assert_eq!(i["data"]["Compressed"], false);
+    assert_eq!(i["data"]["Addresses"]["BitcoinP2PKHUncompressed"], "1GAehh7TsJAHuUAeKZcXf5CnwuGuGgyX2S");
+    assert!(i["data"].get("Key").is_none(), "no key unless asked");
+
+    // Keystore (Web3 Secret Storage pbkdf2 vector): needs its password.
+    let ks = r#"{"crypto":{"cipher":"aes-128-ctr","cipherparams":{"iv":"6087dab2f9fdbbfaddc31a909735c1e6"},"ciphertext":"5318b4d5bcd28de64ee5559e671353e16f075ecae9f99c7a79a38af5f869aa46","kdf":"pbkdf2","kdfparams":{"c":262144,"dklen":32,"prf":"hmac-sha256","salt":"ae3cd4e7013836a3df6bd7241b12db061dbe2c6785853cce422d148a624ce0bd"},"mac":"517ead924a9d0dc3124507e3393d175ce3ff7c1e96529c6c555ce9e51205e9b2"},"id":"3198bc9c-6672-5ab3-d995-4942343ae5b6","version":3}"#;
+    let i = call("Wallet:inspectPrivateKey", serde_json::json!({"PrivateKey": ks}));
+    assert_eq!(i["data"]["NeedsPassword"], true, "{i}");
+    let no_pw = call("Wallet:importPrivateKey", serde_json::json!({"Curve": "secp256k1", "PrivateKey": ks, "Keys": pw}));
+    assert_eq!(no_pw["result"], "error");
+    let bad_pw = call("Wallet:importPrivateKey", serde_json::json!({"Curve": "secp256k1", "PrivateKey": ks, "Password": "nope", "Keys": pw}));
+    assert!(bad_pw.to_string().contains("wrong password"), "{bad_pw}");
+    let from_ks = pubkey_of(ks, serde_json::json!({"Password": "testpassword"}));
+    assert_eq!(from_ks, pubkey_of("7a28b5ba57c53603b0b07b56bba752f7784bf506fa95edc395f5cf6c7514fe9d", serde_json::json!({})));
+
+    // An out-of-range secp256k1 key is refused.
+    let r = call("Wallet:importPrivateKey", serde_json::json!({"Curve": "secp256k1", "PrivateKey": "00".repeat(32), "Keys": pw}));
+    assert!(r.to_string().contains("range"), "{r}");
+    LibwalletDestroy(h);
+}
+
 /// Wallet:exportSecret hands back what was imported: the base58 keypair of a
 /// Solana seed import, the scalar of a scalar import, hex + WIF for secp256k1,
 /// the phrase + passphrase for a mnemonic. Wrong unlock and MPC wallets fail.

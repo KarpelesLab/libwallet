@@ -70,6 +70,8 @@ pub mod bitcoin;
 pub mod bitfi;
 /// Wallet recovery: open another wallet's secret, scan and sweep it.
 pub mod recovery;
+/// Raw private keys in the formats other wallets export them.
+pub(crate) mod privkey;
 // Tron (TRX / TRC-20) over java-tron's HTTP API; the round trips have async
 // twins, so the module builds on wasm too.
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]

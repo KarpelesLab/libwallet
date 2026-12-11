@@ -1,3 +1,20 @@
+## Unreleased
+
+- **Import more private-key formats.** `WalletApi.importPrivateKey` also
+  takes a raw 32-byte key as base64 / base64url or (for `secp256k1` too) a
+  JSON byte array, an Electrum script-typed WIF (`p2wpkh:…`, `p2pkh:…`,
+  `p2wpkh-p2sh:…`), and an Ethereum v3 keystore with the new `password`
+  argument. The new `encoding` argument picks one reading of an ambiguous
+  input. **(change)** A `secp256k1` key of 0 or ≥ the curve order is now
+  refused at import.
+- **`WalletApi.inspectPrivateKey`** reports what a key is without storing
+  it: format, possible curves (`ambiguous`), a WIF's compression, whether a
+  keystore needs its password, and the EVM / Bitcoin (P2WPKH, P2SH-P2WPKH,
+  P2PKH) / Solana addresses an import would produce
+  (`PrivateKeyInspection`). An uncompressed WIF is flagged: the imported
+  wallet signs with the compressed key, so Bitcoin at the uncompressed
+  address is not reachable from it.
+
 ## 0.5.16
 
 Security hardening release. Behaviour changes apps may notice are marked

@@ -314,6 +314,7 @@ pub fn route(handle: &Handle, path: &str, verb: &str, params: &Value) -> ApiResu
         #[cfg(not(target_arch = "wasm32"))]
         "Bitfi:broadcast" => crate::rt::block_on(bitfi::broadcast(params)),
         "Wallet:importPrivateKey" => wallet::import_private_key(&handle.env, params),
+        "Wallet:inspectPrivateKey" => wallet::inspect_private_key(params),
         "Wallet:importMnemonic" => wallet::import_mnemonic(&handle.env, params),
         "Wallet:generateMnemonic" => wallet::generate_mnemonic(params),
         "Wallet:validateMnemonic" => wallet::validate_mnemonic(params),
