@@ -3206,7 +3206,7 @@ function confirmRemove() {
     <div class="card-pad stack" style="--gap:16px">
       <div class="eyebrow" style="color:var(--danger)">Irreversible</div>
       <h2 class="title">Remove this wallet?</h2>
-      <p class="subtitle">The encrypted vault will be deleted from this browser. You can only get it back with your recovery phrase — make sure you have it written down.</p>
+      <p class="subtitle">The encrypted vault will be deleted from this browser. You can only get it back with your ${isKeyVault() ? 'private key' : 'recovery phrase'} — make sure you have it written down.</p>
       <div class="btn-row">
         <button class="btn subtle" type="button" data-close>Keep wallet</button>
         <button class="btn danger grow" type="button" id="confirmRemoveGo">Remove wallet</button>
