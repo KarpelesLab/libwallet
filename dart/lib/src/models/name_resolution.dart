@@ -1,25 +1,31 @@
-/// Result of resolving an ENS or SNS name to a blockchain address.
+/// Result of resolving an ENS or SNS name to a blockchain address
+/// (`Names:resolve`, which replies `{name, address}`).
 class NameResolution {
-  /// The original name that was resolved (e.g. `vitalik.eth`).
+  /// The name as it was resolved: trimmed, lowercased and normalized (e.g.
+  /// `vitalik.eth`). Show this, not what was typed.
   final String name;
 
   /// The resolved on-chain address.
   final String address;
 
-  /// The network family: `ethereum` (ENS) or `solana` (SNS).
-  final String network;
+  final String? _network;
 
   const NameResolution({
     required this.name,
     required this.address,
-    required this.network,
-  });
+    String? network,
+  }) : _network = network;
+
+  /// The network family: `solana` (SNS, `.sol` names) or `ethereum` (ENS).
+  /// Not part of the `Names:resolve` reply: derived from [name].
+  String get network =>
+      _network ?? (name.endsWith('.sol') ? 'solana' : 'ethereum');
 
   factory NameResolution.fromJson(Map<String, dynamic> json) {
     return NameResolution(
       name: json['name'] as String,
       address: json['address'] as String,
-      network: json['network'] as String,
+      network: json['network'] as String?,
     );
   }
 }

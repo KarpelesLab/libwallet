@@ -2,6 +2,55 @@ import 'package:test/test.dart';
 import 'package:libwallet/libwallet.dart';
 
 void main() {
+  group('PasswordCheck', () {
+    test('parses a refused password', () {
+      final r = PasswordCheck.fromJson({
+        'Ok': false,
+        'Reasons': [
+          {
+            'Code': 'common',
+            'Message': 'This is one of the most common passwords.',
+          },
+        ],
+        'Strength': 0,
+      });
+      expect(r.ok, isFalse);
+      expect(r.reasons.single.code, 'common');
+      expect(r.reasons.single.message, contains('common'));
+      expect(r.strength, 0);
+    });
+
+    test('parses an accepted password', () {
+      final r = PasswordCheck.fromJson({
+        'Ok': true,
+        'Reasons': [],
+        'Strength': 4,
+      });
+      expect(r.ok, isTrue);
+      expect(r.reasons, isEmpty);
+      expect(r.strength, 4);
+    });
+  });
+
+  group('NameResolution', () {
+    test('parses the Names:resolve reply, which has no network field', () {
+      final r = NameResolution.fromJson({
+        'name': 'vitalik.eth',
+        'address': '0xd8da6bf26964af9d7eed9e03e53415d37aa96045',
+      });
+      expect(r.name, 'vitalik.eth');
+      expect(r.address, '0xd8da6bf26964af9d7eed9e03e53415d37aa96045');
+      expect(r.network, 'ethereum');
+      expect(
+        NameResolution.fromJson({
+          'name': 'bonfida.sol',
+          'address': 'x',
+        }).network,
+        'solana',
+      );
+    });
+  });
+
   group('RecipientCheck', () {
     test('parses a lookalike first-time recipient', () {
       final r = RecipientCheck.fromJson({

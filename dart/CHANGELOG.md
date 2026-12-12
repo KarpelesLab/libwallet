@@ -32,6 +32,26 @@
   stripped. A stored network saved earlier with such a URL keeps working:
   its links fall back to the chain registry's explorer, and an update
   resets it to `auto`.
+- **`client.passwords.check`.** New `PasswordApi` wrapping `Password:check`:
+  `check(password, context: [walletName, email])` returns a `PasswordCheck`
+  with `ok`, `reasons` (`PasswordReason` `code` / `message`) and `strength`
+  0–4, for live feedback as the user types a new password.
+- **`names.resolve` works without an RPC.** `Names:resolve` now falls back to
+  the stored Ethereum mainnet (ENS) / Solana mainnet (SNS) network, as
+  `Names:reverse` does; before, the Dart call (which sent no `RPC`) always
+  failed with "RPC endpoint required". `resolve` takes an optional `rpc`
+  override. `NameResolution.fromJson` no longer requires a `network` field,
+  which the reply never had (`{name, address}`): `network` is now derived
+  from the name (`solana` for `.sol`, else `ethereum`).
+- **Sends through `accounts.signAndSendTransaction` are recorded.** Native
+  builds now store a `Transaction` row for them, as `Transaction:signAndSend`
+  does (once per transaction hash, so retries and a later history backfill
+  add no duplicate): they appear in the local history and count as past
+  sends for `Recipient:check`. The reply is unchanged.
+- **Solana SPL past sends.** `Recipient:check` now counts SPL transfers from
+  the backfilled history, whose rows name token accounts: a destination that
+  is the associated token account of the checked address (or of a contact
+  or own account) counts as a send to that wallet.
 - **EIP-55 checks on every EVM signing path.** **(change)** A recipient
   written in mixed case must be its exact EIP-55 checksum on every EVM
   signer: the Ledger, air-gap, CatCard and Bitfi flows used to sign such a
@@ -203,8 +223,8 @@
   and `recrypt` to the same password (the KDF upgrade) still works. Check a
   password before submitting it with the `Password:check` request
   (`{Password, Context?}` → `{Ok, Reasons: [{Code, Message}], Strength}`
-  0–4; put the wallet name / email in `Context`); there is no typed Dart
-  wrapper yet.
+  0–4; put the wallet name / email in `Context`), typed as
+  `client.passwords.check(password, context: [...])` → `PasswordCheck`.
 - **Vault unlock backoff.** **(change)** Wrong passwords on a password vault
   entry back off: after 3 in a row the entry refuses attempts for 1 s,
   then 2 s, 4 s … up to 5 minutes, failing at once with an error that gives

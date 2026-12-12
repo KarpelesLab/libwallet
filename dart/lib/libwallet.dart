@@ -97,6 +97,7 @@ export 'src/models/origin_check.dart'
 export 'src/models/name_resolution.dart' show NameResolution, ReverseName;
 export 'src/models/recipient_check.dart'
     show RecipientCheck, RecipientLookalike;
+export 'src/models/password_check.dart' show PasswordCheck, PasswordReason;
 export 'src/models/signed_message.dart' show SignedMessage;
 export 'src/models/remote_key_session.dart'
     show RemoteKeySession, RemoteKeyValidation;
@@ -194,6 +195,7 @@ export 'src/api/lifecycle_api.dart' show LifecycleApi;
 export 'src/api/spot_api.dart' show SpotApi, SpotStatus;
 export 'src/api/name_api.dart' show NameApi;
 export 'src/api/recipient_api.dart' show RecipientApi;
+export 'src/api/password_api.dart' show PasswordApi;
 export 'src/api/store_key_api.dart' show StoreKeyApi, StoreKeyPair;
 export 'src/api/vault_api.dart'
     show VaultApi, VaultEntry, VaultPolicy, VaultCapabilities;
