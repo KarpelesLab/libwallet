@@ -1,0 +1,424 @@
+//! `KeyTool:evm*` — EVM transactions from KeyTool keys (`docs/keytool.md`),
+//! over the engine in [`crate::txbuild::evm`].
+//!
+//! Offline unless asked: `evmSign`, `evmPrepare`, `evmAttachSignature` and
+//! `evmPreview` never touch the network; `evmFill`, `evmBroadcast`,
+//! `evmBalance` and the `Fill` / `Broadcast` flags do, at the caller's `Rpc`
+//! or the chain registry's public endpoint.
+//!
+//! The KeyTool lock is never held across a network call: the key's address
+//! is read under the lock, the network work runs without it, and the lock is
+//! taken again only for the signing call itself.
+
+use outscript::evmtx::EvmTx;
+use serde_json::{json, Value};
+
+use super::keytool::{bad, opt, session, text};
+use super::{ApiError, ApiResult};
+use crate::keytool::Session;
+use crate::txbuild::evm::{self as engine, online, units, EvmTxSpec, PreviewOptions, Quantity};
+
+fn net(e: String) -> ApiError {
+    ApiError::new(502, e)
+}
+
+fn flag(params: &Value, name: &str) -> bool {
+    params.get(name).and_then(Value::as_bool).unwrap_or(false)
+}
+
+fn has_session(params: &Value) -> bool {
+    opt(params, "Session").is_some()
+}
+
+fn to_json<T: serde::Serialize>(v: &T) -> Result<Value, ApiError> {
+    serde_json::to_value(v).map_err(ApiError::internal)
+}
+
+/// The RPC endpoint: the caller's `Rpc` (checked like a network's RPC URL),
+/// else the chain registry's public endpoint for `chain_id`.
+fn rpc(params: &Value, chain_id: u64) -> Result<String, ApiError> {
+    if let Some(u) = opt(params, "Rpc") {
+        crate::models::network::validate_rpc_url(u).map_err(|e| bad(e.to_string()))?;
+    }
+    online::rpc_url(chain_id, opt(params, "Rpc")).map_err(bad)
+}
+
+/// The held secp256k1 key named by its KeyTool id or by one of its
+/// addresses: `(id, EIP-55 address)`.
+fn resolve(s: &Session, name: &str) -> Result<(String, String), ApiError> {
+    let key = s
+        .key(name)
+        .or_else(|| s.key_by_address(name).map(|(k, _)| k))
+        .ok_or_else(|| ApiError::new(404, format!("no key {name:?} in this session (a key id or one of its addresses)")))?;
+    let public = key.secp_public().ok_or_else(|| bad(format!("key {} is an ed25519 key: EVM transactions need secp256k1", key.id())))?;
+    let address = crate::hdderive::evm_address(&public).map_err(|e| ApiError::internal(e.to_string()))?;
+    Ok((key.id().to_owned(), address))
+}
+
+/// `Tx`, the engine's JSON spec. `key` may be left out where nothing is
+/// signed here (prepare, attach, preview).
+fn spec_param(params: &Value, key_required: bool) -> Result<EvmTxSpec, ApiError> {
+    let mut v = params.get("Tx").filter(|v| v.is_object()).cloned().ok_or_else(|| bad("Tx required (the transaction spec)"))?;
+    if v.get("key").is_none() {
+        if key_required {
+            return Err(bad("Tx.key required (the key id or address that signs)"));
+        }
+        v["key"] = json!("");
+    }
+    serde_json::from_value(v).map_err(|e| bad(format!("Tx: {e}")))
+}
+
+/// With a session, name `spec.key` by its KeyTool id and set `spec.from` to
+/// its address (refusing a `from` that is another address). Returns the
+/// sender: the key's address, or else the spec's `from`.
+fn bind_key(params: &Value, spec: &mut EvmTxSpec) -> Result<Option<String>, ApiError> {
+    if has_session(params) && !spec.key.is_empty() {
+        let (id, address) = session(params, |s| resolve(s, &spec.key))?;
+        if let Some(f) = &spec.from {
+            if !f.eq_ignore_ascii_case(&address) {
+                return Err(bad(format!("key {id} is {address}, not the expected sender {f}")));
+            }
+        }
+        spec.key = id;
+        spec.from = Some(address.clone());
+        return Ok(Some(address));
+    }
+    Ok(spec.from.clone())
+}
+
+fn preview_options(params: &Value, balance: Option<Quantity>) -> Result<PreviewOptions, ApiError> {
+    let balance = match (balance, params.get("Balance")) {
+        (Some(b), _) => Some(b),
+        (None, None | Some(Value::Null)) => None,
+        (None, Some(v)) => Some(Quantity(units::quantity_from_json(v).map_err(|e| bad(format!("Balance: {e}")))?)),
+    };
+    let signatures = match params.get("Signatures") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(a)) => a.iter().map(|s| s.as_str().map(str::to_owned).ok_or_else(|| bad("Signatures must be strings"))).collect::<Result<_, _>>()?,
+        Some(_) => return Err(bad("Signatures must be a list of function signatures")),
+    };
+    Ok(PreviewOptions { balance, signatures })
+}
+
+/// Complete `spec` from the node (`Fill`), with the sender `from`. Adds
+/// `Filled`, `Balance` and `Rpc` to `out`.
+async fn fill_into(params: &Value, from: &str, spec: &mut EvmTxSpec, out: &mut Value) -> Result<Quantity, ApiError> {
+    let url = rpc(params, spec.chain_id.0)?;
+    let f = online::fill_from(from, spec, &url).await.map_err(net)?;
+    *spec = f.spec;
+    out["Filled"] = json!(f.filled);
+    out["Balance"] = json!(f.balance.0.to_string());
+    out["Rpc"] = json!(url);
+    Ok(f.balance)
+}
+
+/// `KeyTool:evmSign` {Session, Tx, Fill?, Broadcast?, Rpc?, Balance?,
+/// Signatures?} — build and sign `Tx` with its key (`Tx.key`: a KeyTool key
+/// id or one of its addresses). `Fill` first completes the spec from the
+/// node; `Broadcast` sends the signed transaction. Returns `{Signed: {type,
+/// chainId, from, raw, hash, unsigned, signingHash}, Preview, Tx, Filled?,
+/// Balance?, Rpc?, Hash?}`.
+pub(super) async fn sign(params: &Value) -> ApiResult {
+    let mut spec = spec_param(params, true)?;
+    let from = bind_key(params, &mut spec)?.ok_or_else(|| bad("Session required"))?;
+    let mut out = json!({});
+    let mut balance = None;
+    if flag(params, "Fill") {
+        balance = Some(fill_into(params, &from, &mut spec, &mut out).await?);
+    }
+    // The lock is held for the signing call only.
+    let signed = session(params, |s| engine::sign(s, &spec).map_err(bad))?;
+    let preview = engine::preview_raw(&signed.raw, &preview_options(params, balance)?).map_err(bad)?;
+    if flag(params, "Broadcast") {
+        let url = rpc(params, spec.chain_id.0)?;
+        online::check_chain(&url, spec.chain_id.0).await.map_err(net)?;
+        out["Hash"] = json!(online::broadcast(&url, &signed.raw).await.map_err(net)?);
+        out["Rpc"] = json!(url);
+    }
+    out["Signed"] = to_json(&signed)?;
+    out["Preview"] = to_json(&preview)?;
+    out["Tx"] = to_json(&spec)?;
+    Ok(out)
+}
+
+/// `KeyTool:evmPrepare` {Tx, Session?, Fill?, Rpc?, Balance?, Signatures?} —
+/// the unsigned transaction and the hash an external signer signs. With a
+/// session, `Tx.key` names the sender; otherwise `Tx.from` does (needed for
+/// `Fill`). Returns `{Unsigned: {type, chainId, unsigned, signingHash},
+/// Preview, Tx, Filled?, Balance?, Rpc?}`.
+pub(super) async fn prepare(params: &Value) -> ApiResult {
+    let mut spec = spec_param(params, false)?;
+    let from = bind_key(params, &mut spec)?;
+    let mut out = json!({});
+    let mut balance = None;
+    if flag(params, "Fill") {
+        let from = from.ok_or_else(|| bad("Fill needs the sender: Tx.key with a Session, or Tx.from"))?;
+        balance = Some(fill_into(params, &from, &mut spec, &mut out).await?);
+    }
+    out["Unsigned"] = to_json(&engine::prepare(&spec).map_err(bad)?)?;
+    out["Preview"] = to_json(&engine::preview_spec(&spec, &preview_options(params, balance)?).map_err(bad)?)?;
+    out["Tx"] = to_json(&spec)?;
+    Ok(out)
+}
+
+/// `KeyTool:evmAttachSignature` {Tx, Signature, From?, Session?} — put an
+/// external signer's 65-byte `r ‖ s ‖ v` (or 64-byte `r ‖ s`) hex signature
+/// on `Tx`. It must recover to `From`, `Tx.from` or (with a session) the
+/// key's address when any is given. Returns `{Signed, Preview}`.
+pub(super) fn attach_signature(params: &Value) -> ApiResult {
+    let mut spec = spec_param(params, false)?;
+    let bound = bind_key(params, &mut spec)?;
+    let sig = engine::hex_decode(text(params, "Signature")?).map_err(|_| bad("Signature must be hex"))?;
+    let expected = opt(params, "From").map(str::to_owned).or(bound);
+    let signed = engine::attach_signature(&spec, &sig, expected.as_deref()).map_err(bad)?;
+    let preview = engine::preview_raw(&signed.raw, &preview_options(params, None)?).map_err(bad)?;
+    Ok(json!({ "Signed": to_json(&signed)?, "Preview": to_json(&preview)? }))
+}
+
+/// `KeyTool:evmPreview` {Raw | Tx, Session?, Balance?, Signatures?} —
+/// explain a raw transaction (signed, or an unsigned encoding) or what a spec
+/// builds: fees, decoded calldata, warnings. Returns `{Preview}`.
+pub(super) fn preview(params: &Value) -> ApiResult {
+    let opts = preview_options(params, None)?;
+    let p = match opt(params, "Raw") {
+        Some(raw) => engine::preview_raw(raw, &opts).map_err(bad)?,
+        None => {
+            let mut spec = spec_param(params, false)?;
+            bind_key(params, &mut spec)?;
+            engine::preview_spec(&spec, &opts).map_err(bad)?
+        }
+    };
+    Ok(json!({ "Preview": to_json(&p)? }))
+}
+
+/// `KeyTool:evmFill` {Tx, Session?, Rpc?} — online: complete `Tx` from the
+/// node (nonce, fees, gas, ERC-20 decimals) without overriding what is set,
+/// after checking the node's chain id. Returns `{Tx, From, Balance, Filled,
+/// Rpc, Preview}`.
+pub(super) async fn fill(params: &Value) -> ApiResult {
+    let mut spec = spec_param(params, false)?;
+    let from = bind_key(params, &mut spec)?.ok_or_else(|| bad("the sender is needed: Tx.key with a Session, or Tx.from"))?;
+    let mut out = json!({ "From": from });
+    let balance = fill_into(params, &from, &mut spec, &mut out).await?;
+    let opts = PreviewOptions { balance: Some(balance), ..Default::default() };
+    out["Preview"] = to_json(&engine::preview_spec(&spec, &opts).map_err(bad)?)?;
+    out["Tx"] = to_json(&spec)?;
+    Ok(out)
+}
+
+/// `KeyTool:evmBroadcast` {Raw, Rpc?, ChainId?} — online: check the node's
+/// chain id against the transaction's, then `eth_sendRawTransaction`. The
+/// node's answer must be the transaction's own hash. Returns `{Hash,
+/// ChainId, Rpc}`.
+pub(super) async fn broadcast(params: &Value) -> ApiResult {
+    let raw = text(params, "Raw")?;
+    let tx = EvmTx::from_bytes(&engine::hex_decode(raw).map_err(bad)?).map_err(|e| bad(format!("not an EVM transaction: {e}")))?;
+    let mut chain_id = tx.chain_id;
+    if chain_id == 0 {
+        // a pre-EIP-155 transaction carries none
+        chain_id = chain_id_param(params)?.ok_or_else(|| bad("ChainId required: the transaction does not say"))?;
+    }
+    let url = rpc(params, chain_id)?;
+    online::check_chain(&url, chain_id).await.map_err(net)?;
+    let hash = online::broadcast(&url, raw).await.map_err(net)?;
+    Ok(json!({ "Hash": hash, "ChainId": chain_id, "Rpc": url }))
+}
+
+fn chain_id_param(params: &Value) -> Result<Option<u64>, ApiError> {
+    match params.get("ChainId") {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => units::u64_from_json(v).map(Some).map_err(|e| bad(format!("ChainId: {e}"))),
+    }
+}
+
+/// `KeyTool:evmBalance` {ChainId, Address | (Session, Key), Rpc?} — online:
+/// the native balance at the latest block, after checking the node's chain.
+/// `Key` is a key id or one of its addresses. Returns `{Address, ChainId,
+/// Balance (wei), Formatted, Symbol?, Rpc}`.
+pub(super) async fn balance(params: &Value) -> ApiResult {
+    let chain_id = chain_id_param(params)?.ok_or_else(|| bad("ChainId required"))?;
+    let address = match opt(params, "Address") {
+        Some(a) => {
+            engine::parse_address(a).map_err(bad)?;
+            a.to_owned()
+        }
+        None => {
+            let name = text(params, "Key").map_err(|_| bad("Address or Key required"))?;
+            session(params, |s| resolve(s, name))?.1
+        }
+    };
+    let url = rpc(params, chain_id)?;
+    online::check_chain(&url, chain_id).await.map_err(net)?;
+    let wei = online::balance(&url, &address).await.map_err(net)?;
+    let native = ethrpc_rs::chains::get(chain_id).and_then(|c| c.native_currency.as_ref());
+    let decimals = native.and_then(|c| u8::try_from(c.decimals).ok()).unwrap_or(18);
+    Ok(json!({
+        "Address": address,
+        "ChainId": chain_id,
+        "Balance": wei.to_string(),
+        "Formatted": units::format_units(wei, decimals),
+        "Symbol": native.map(|c| c.symbol.clone()),
+        "Rpc": url,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{json, Value};
+
+    fn call(action: &str, params: Value) -> Result<Value, String> {
+        crate::rt::block_on(crate::handlers::keytool::route(action, &params)).map_err(|e| e.message)
+    }
+
+    fn ok(action: &str, params: Value) -> Value {
+        call(action, params.clone()).unwrap_or_else(|e| panic!("KeyTool:{action} {params}: {e}"))
+    }
+
+    /// A session holding `secret` (hex secp256k1); returns (session, key id, EVM address).
+    fn session_with(secret: &str) -> (String, String, String) {
+        let s = ok("open", json!({}))["Session"].as_str().unwrap().to_owned();
+        let r = ok("import", json!({ "Session": s, "Key": secret, "Curve": "secp256k1" }));
+        let k = &r["Keys"][0];
+        (s, k["Id"].as_str().unwrap().to_owned(), k["Addresses"]["evm"].as_str().unwrap().to_owned())
+    }
+
+    // ethers.js testcases/transactions.json "random-2", signed as EIP-1559
+    // (the same vector as txbuild/evm/tests.rs).
+    const RANDOM2_KEY: &str = "a248ca1e9bd9c10fb163baefd567da6658f7419f3b7ec8bb13800ef2c546cdc9";
+    const RANDOM2_LONDON: &str = "0x02f89884ac9f74e30f8391bcff8558e8d1dda185331bce0f9094d0f118afa9c2c9cc50f10d94ccc1cbdda2758b368591e32e2f5a8be0d1a7227d34c2ca72e3c0d7d694032f5546f1b932555cb43e2b16c844d118078430c001a0e97853a3f394ebb19b1a152324c7f3f7ffde2e2a0dfa295dc61f8788dcfebe00a02f0c9626e967c4494ccd02f4e60c840ecce64216438f051efa95f0b8f196f7c9";
+
+    fn random2(key: &str) -> Value {
+        json!({
+            "key": key, "chainId": "0xac9f74e3", "type": "eip1559", "nonce": 15, "gasLimit": "0x331bce0f90",
+            "maxFeePerGas": "0x58e8d1dda1", "maxPriorityFeePerGas": "0x91bcff",
+            "to": "0xD0F118AFa9C2c9cc50F10d94cCC1cbDda2758b36", "value": "0x91e32e2f5a", "data": "0xe0d1a7227d34c2ca72e3c0",
+            "accessList": [{ "address": "0x032f5546f1B932555cB43e2b16C844d118078430", "storageKeys": [] }]
+        })
+    }
+
+    #[test]
+    fn sign_eip1559_by_id_and_by_address() {
+        let (s, id, address) = session_with(RANDOM2_KEY);
+        let by_id = ok("evmSign", json!({ "Session": s, "Tx": random2(&id) }));
+        assert_eq!(by_id["Signed"]["raw"], RANDOM2_LONDON);
+        assert_eq!(by_id["Signed"]["type"], "eip1559");
+        assert_eq!(by_id["Signed"]["from"], address);
+        assert_eq!(by_id["Preview"]["from"], address);
+        assert_eq!(by_id["Tx"]["key"], id);
+        assert!(by_id.get("Rpc").is_none() && by_id.get("Hash").is_none(), "offline");
+        let by_addr = ok("evmSign", json!({ "Session": s, "Tx": random2(&address.to_lowercase()) }));
+        assert_eq!(by_addr["Signed"]["raw"], RANDOM2_LONDON);
+
+        // prepare + an external signature over the signing hash = the same tx
+        let p = ok("evmPrepare", json!({ "Session": s, "Tx": random2(&id) }));
+        assert_eq!(p["Unsigned"]["signingHash"], by_id["Signed"]["signingHash"]);
+        let sig = &RANDOM2_LONDON[RANDOM2_LONDON.len() - 134..];
+        let (r, ss) = (&sig[4..68], &sig[70..134]);
+        let attached = ok("evmAttachSignature", json!({ "Tx": random2(""), "Signature": format!("{r}{ss}"), "From": address }));
+        assert_eq!(attached["Signed"]["raw"], RANDOM2_LONDON);
+
+        // errors name keys by id, never their secret
+        let mut wrong = random2(&id);
+        wrong["from"] = json!("0x3535353535353535353535353535353535353535");
+        let e = call("evmSign", json!({ "Session": s, "Tx": wrong })).unwrap_err();
+        assert!(e.contains("not the expected sender") && !e.to_lowercase().contains(RANDOM2_KEY), "{e}");
+        let e = call("evmSign", json!({ "Session": s, "Tx": random2("k99") })).unwrap_err();
+        assert!(e.contains("no key"), "{e}");
+        let ed = ok("generate", json!({ "Session": s, "Curve": "ed25519" }))["Key"]["Id"].as_str().unwrap().to_owned();
+        assert!(call("evmSign", json!({ "Session": s, "Tx": random2(&ed) })).unwrap_err().contains("secp256k1"));
+        ok("close", json!({ "Session": s }));
+    }
+
+    // go-ethereum core/types/transaction_test.go signedEip2718Tx, through the
+    // request API: prepare (no session), attach, preview.
+    #[test]
+    fn prepare_attach_preview_without_a_session() {
+        let tx = json!({
+            "chainId": 1, "type": "eip2930", "nonce": 3, "gasPrice": 1, "gas": 25000,
+            "to": "0xb94f5374fce5edbc8e2a8697c15331677e6ebf0b", "value": 10, "data": "0x5544"
+        });
+        let p = ok("evmPrepare", json!({ "Tx": tx }));
+        assert_eq!(p["Unsigned"]["signingHash"], "0x49b486f0ec0a60dfbbca2d30cb07c9e8ffb2a2ff41f29a1ab6737475f6ff69f3");
+        let sig = "0xc9519f4f2b30335884581971573fadf60c6204f59a911df35ee8a540456b266032f1e8e2c5dd761f9e4f88f41c8310aeaba26a8bfcdacfedfa12ec3862d3752101";
+        let a = ok("evmAttachSignature", json!({ "Tx": tx, "Signature": sig }));
+        let raw = "0x01f8630103018261a894b94f5374fce5edbc8e2a8697c15331677e6ebf0b0a825544c001a0c9519f4f2b30335884581971573fadf60c6204f59a911df35ee8a540456b2660a032f1e8e2c5dd761f9e4f88f41c8310aeaba26a8bfcdacfedfa12ec3862d37521";
+        assert_eq!(a["Signed"]["raw"], raw);
+        let pv = ok("evmPreview", json!({ "Raw": raw, "Balance": "0" }));
+        assert_eq!(pv["Preview"]["from"], a["Signed"]["from"]);
+        assert!(pv["Preview"]["warnings"].as_array().unwrap().iter().any(|w| w["code"] == "insufficientBalance"));
+        let ps = ok("evmPreview", json!({ "Tx": tx }));
+        assert_eq!(ps["Preview"]["signingHash"], p["Unsigned"]["signingHash"]);
+        // Fill needs a sender
+        assert!(call("evmFill", json!({ "Tx": tx, "Rpc": "http://127.0.0.1:1" })).unwrap_err().contains("sender"));
+    }
+
+    // EIP-712 "Mail" example: key keccak256("cow").
+    #[test]
+    fn sign_message_eip712() {
+        let cow = crate::keytool::hex(&purecrypto::hash::keccak256(b"cow"));
+        let (s, id, address) = session_with(&cow);
+        assert_eq!(address, "0xCD2a3d9F938E13CD947Ec05AbC7FE734Df8DD826");
+        let mail = r#"{"types":{"EIP712Domain":[{"name":"name","type":"string"},{"name":"version","type":"string"},{"name":"chainId","type":"uint256"},{"name":"verifyingContract","type":"address"}],"Person":[{"name":"name","type":"string"},{"name":"wallet","type":"address"}],"Mail":[{"name":"from","type":"Person"},{"name":"to","type":"Person"},{"name":"contents","type":"string"}]},"primaryType":"Mail","domain":{"name":"Ether Mail","version":"1","chainId":1,"verifyingContract":"0xCcCCccccCCCCcCCCCCCcCcCccCcCCCcCcccccccC"},"message":{"from":{"name":"Cow","wallet":"0xCD2a3d9F938E13CD947Ec05AbC7FE734Df8DD826"},"to":{"name":"Bob","wallet":"0xbBbBBBBbbBBBbbbBbbBbbbbBBbBbbbbBbBbbBBbB"},"contents":"Hello, Bob!"}}"#;
+        let sig = ok("signMessage", json!({ "Session": s, "Key": id, "Scheme": "eip712", "Message": mail }));
+        assert_eq!(sig["Digest"], "0xbe609aee343fb3c4b28e1df9e632fca64fcfaede20f02e86244efddf30957bd2");
+        assert_eq!(
+            sig["Signature"],
+            "0x4355c47d63924e8a72e509b65029052eb6c299d53a04e167c5775fd466751c9d07299936d304c153f6443dfa05f40ff007d72911b6f72307f996231605b915621c"
+        );
+        let v = ok("verifyMessage", json!({ "Scheme": "eip712", "Message": mail, "Signature": sig["Signature"], "Address": address }));
+        assert_eq!(v["Valid"], true);
+        let other = mail.replace("Hello, Bob!", "Hello, Eve!");
+        let v = ok("verifyMessage", json!({ "Scheme": "eip712", "Message": other, "Signature": sig["Signature"], "Address": address }));
+        assert_eq!(v["Valid"], false);
+        ok("close", json!({ "Session": s }));
+    }
+
+    #[test]
+    fn fill_sign_broadcast_and_balance_against_a_mock_node() {
+        use crate::txbuild::evm::online::tests::mock;
+        let (s, id, address) = session_with("4646464646464646464646464646464646464646464646464646464646464646");
+        let (url, seen) = mock(vec![
+            ("eth_chainId", json!("0x1")),
+            ("eth_getTransactionCount", json!("0x9")),
+            ("eth_gasPrice", json!("0x3b9aca00")),
+            ("eth_feeHistory", json!({"baseFeePerGas": ["0x3b9aca00"], "reward": [["0x5"], ["0x7"], ["0x6"]]})),
+            ("eth_estimateGas", json!("0x5208")),
+            ("eth_getBalance", json!("0xde0b6b3a7640000")),
+        ]);
+        let tx = json!({ "key": id, "chainId": 1, "to": "0x3535353535353535353535353535353535353535", "value": "1000" });
+        // offline, the spec is incomplete
+        assert!(call("evmSign", json!({ "Session": s, "Tx": tx })).unwrap_err().contains("missing"));
+        assert!(seen.lock().unwrap().is_empty());
+        let out = ok("evmSign", json!({ "Session": s, "Tx": tx, "Fill": true, "Rpc": url }));
+        assert_eq!(out["Tx"]["nonce"], 9);
+        assert_eq!(out["Tx"]["gas"], 21000);
+        assert_eq!(out["Tx"]["maxPriorityFeePerGas"], "6");
+        assert_eq!(out["Signed"]["type"], "eip1559");
+        assert_eq!(out["Signed"]["from"], address);
+        assert_eq!(out["Balance"], "1000000000000000000");
+        assert_eq!(out["Rpc"], url);
+        // the same filled spec signs to the same bytes offline
+        let again = ok("evmSign", json!({ "Session": s, "Tx": out["Tx"] }));
+        assert_eq!(again["Signed"]["raw"], out["Signed"]["raw"]);
+
+        let filled = ok("evmFill", json!({ "Session": s, "Tx": tx, "Rpc": url }));
+        assert_eq!(filled["Tx"], out["Tx"]);
+        assert_eq!(filled["From"], address);
+
+        let bal = ok("evmBalance", json!({ "Session": s, "Key": address, "ChainId": 1, "Rpc": url }));
+        assert_eq!(bal["Balance"], "1000000000000000000");
+        assert_eq!(bal["Formatted"], "1");
+
+        let hash = out["Signed"]["hash"].clone();
+        let (url2, _) = mock(vec![("eth_chainId", json!("0x1")), ("eth_sendRawTransaction", hash.clone())]);
+        let sent = ok("evmBroadcast", json!({ "Raw": out["Signed"]["raw"], "Rpc": url2 }));
+        assert_eq!(sent["Hash"], hash);
+        let signed_and_sent = ok("evmSign", json!({ "Session": s, "Tx": out["Tx"], "Broadcast": true, "Rpc": url2 }));
+        assert_eq!(signed_and_sent["Hash"], hash);
+        // a node for another chain is refused before anything is sent
+        let (url3, seen3) = mock(vec![("eth_chainId", json!("0x38")), ("eth_sendRawTransaction", hash)]);
+        assert!(call("evmBroadcast", json!({ "Raw": out["Signed"]["raw"], "Rpc": url3 })).unwrap_err().contains("chain 56"));
+        assert!(seen3.lock().unwrap().iter().all(|r| r["method"] != "eth_sendRawTransaction"));
+        ok("close", json!({ "Session": s }));
+    }
+}

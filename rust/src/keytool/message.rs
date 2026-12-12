@@ -11,6 +11,8 @@
 //!   P2TR addresses. Verification runs the full script interpreter, so any
 //!   witness-only address (P2WPKH, P2TR, P2WSH) verifies. The "full" and
 //!   "legacy" BIP-322 forms (P2PKH, P2SH-P2WPKH) are not supported.
+//! - `eip712`: EIP-712 typed data (`eth_signTypedData_v4`): the message is
+//!   the typed-data JSON document; same signature form as `evm`.
 //! - `solana`: a raw Ed25519 signature over the message bytes, base58 (what
 //!   Phantom's `signMessage` returns).
 
@@ -27,6 +29,7 @@ use super::{hex, Curve, HeldKey};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Scheme {
     Evm,
+    Eip712,
     Bitcoin,
     Bip322,
     Solana,
@@ -36,6 +39,7 @@ impl Scheme {
     pub fn parse(s: &str) -> Option<Scheme> {
         Some(match s.to_ascii_lowercase().as_str() {
             "evm" | "eip191" | "personal_sign" | "ethereum" => Scheme::Evm,
+            "eip712" | "typeddata" | "eth_signtypeddata_v4" => Scheme::Eip712,
             "bitcoin" | "bip137" | "legacy" => Scheme::Bitcoin,
             "bip322" | "bip322-simple" => Scheme::Bip322,
             "solana" | "ed25519" => Scheme::Solana,
@@ -46,6 +50,7 @@ impl Scheme {
     pub fn name(self) -> &'static str {
         match self {
             Scheme::Evm => "evm",
+            Scheme::Eip712 => "eip712",
             Scheme::Bitcoin => "bitcoin",
             Scheme::Bip322 => "bip322",
             Scheme::Solana => "solana",
@@ -90,6 +95,15 @@ pub fn sign(key: &HeldKey, scheme: Scheme, message: &[u8], chain: Option<&str>, 
             let sig = key.sign_ecdsa(&crate::evm::personal_sign_digest(message))?;
             let address = crate::hdderive::evm_address(&key.secp_public().expect("secp")).map_err(|e| e.to_string())?;
             Ok(json!({ "Scheme": "evm", "Signature": format!("0x{}", hex(&sig.to_rsv(27))), "Address": address }))
+        }
+        Scheme::Eip712 => {
+            let (digest, domain, msg) = typed_data_hashes(message)?;
+            let sig = key.sign_ecdsa(&digest)?;
+            let address = crate::hdderive::evm_address(&key.secp_public().expect("secp")).map_err(|e| e.to_string())?;
+            Ok(json!({
+                "Scheme": "eip712", "Signature": format!("0x{}", hex(&sig.to_rsv(27))), "Address": address,
+                "Digest": format!("0x{}", hex(&digest)), "DomainHash": format!("0x{}", hex(&domain)), "MessageHash": format!("0x{}", hex(&msg)),
+            }))
         }
         Scheme::Bitcoin => {
             let net = network(chain)?;
@@ -147,6 +161,13 @@ pub fn verify(scheme: Scheme, message: &[u8], signature: &str, address: &str, ch
             let signer = crate::evm::personal_ec_recover(message, &sig).map_err(|e| e.to_string())?;
             Ok(json!({ "Scheme": "evm", "Valid": signer.eq_ignore_ascii_case(address), "Address": address, "Signer": signer }))
         }
+        Scheme::Eip712 => {
+            let h = signature.strip_prefix("0x").unwrap_or(signature);
+            let sig = unhex(h).filter(|s| s.len() == 65).ok_or("Signature must be 65 bytes of hex")?;
+            let (digest, _, _) = typed_data_hashes(message)?;
+            let signer = crate::evm::recover_digest_address(&digest, &sig).map_err(|e| e.to_string())?;
+            Ok(json!({ "Scheme": "eip712", "Valid": signer.eq_ignore_ascii_case(address), "Address": address, "Signer": signer }))
+        }
         Scheme::Bitcoin => {
             let net = match chain.filter(|c| !c.is_empty()) {
                 Some(c) => network(Some(c))?,
@@ -181,6 +202,15 @@ pub fn verify(scheme: Scheme, message: &[u8], signature: &str, address: &str, ch
             Ok(json!({ "Scheme": "solana", "Valid": ok, "Address": address }))
         }
     }
+}
+
+/// The EIP-712 digest, domain separator and struct hash of a typed-data JSON
+/// document.
+fn typed_data_hashes(message: &[u8]) -> Result<([u8; 32], [u8; 32], [u8; 32]), String> {
+    let text = std::str::from_utf8(message).map_err(|_| "eip712: the message must be the typed-data JSON document")?;
+    let td = crate::eip712::parse(text)?;
+    let (domain, msg) = td.hashes()?;
+    Ok((td.hash()?, domain, msg))
 }
 
 /// The network an address belongs to, when the request doesn't say.

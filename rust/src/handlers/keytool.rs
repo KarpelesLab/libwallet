@@ -1,10 +1,15 @@
 //! `KeyTool:*` — a memory-only key workbench: import keys in many formats,
-//! list the addresses they control, export them, sign and verify messages.
-//! See [`crate::keytool`] and `docs/keytool.md`.
+//! list the addresses they control, export them, sign and verify messages,
+//! and build / sign EVM and Solana transactions with them
+//! ([`super::keytool_evm`], [`super::keytool_sol`]). See [`crate::keytool`]
+//! and `docs/keytool.md`.
 //!
 //! Nothing here touches the database: keys live in process memory under the
 //! session `open` returns, until `close`, `remove` or the process ends. Only
-//! `export` returns secret material, and only when asked.
+//! `export` returns secret material, and only when asked. Only the requests
+//! documented as online (`evmFill`, `evmBroadcast`, `solPrepare`, …, or a
+//! `Fill` / `Prepare` / `Simulate` / `Send` / `Broadcast` flag) touch the
+//! network, and never while the session lock is held.
 
 use base64::Engine;
 use serde_json::{json, Map, Value};
@@ -29,27 +34,41 @@ pub async fn route(action: &str, params: &Value) -> ApiResult {
         "export" => export_key(params),
         "signMessage" => sign_message(params),
         "verifyMessage" => verify_message(params),
+        "evmSign" => super::keytool_evm::sign(params).await,
+        "evmPrepare" => super::keytool_evm::prepare(params).await,
+        "evmAttachSignature" => super::keytool_evm::attach_signature(params),
+        "evmPreview" => super::keytool_evm::preview(params),
+        "evmFill" => super::keytool_evm::fill(params).await,
+        "evmBroadcast" => super::keytool_evm::broadcast(params).await,
+        "evmBalance" => super::keytool_evm::balance(params).await,
+        "solBuild" => super::keytool_sol::build(params).await,
+        "solSign" => super::keytool_sol::sign(params),
+        "solAddSignatures" => super::keytool_sol::add_signatures(params),
+        "solInspect" => super::keytool_sol::inspect(params),
+        "solPrepare" => super::keytool_sol::prepare(params).await,
+        "solSimulate" => super::keytool_sol::simulate(params).await,
+        "solSend" => super::keytool_sol::send(params).await,
         _ => Err(ApiError::not_found(&format!("KeyTool:{action}"))),
     }
 }
 
-fn text<'a>(params: &'a Value, name: &str) -> Result<&'a str, ApiError> {
+pub(super) fn text<'a>(params: &'a Value, name: &str) -> Result<&'a str, ApiError> {
     params.get(name).and_then(Value::as_str).filter(|s| !s.is_empty()).ok_or_else(|| ApiError::new(400, format!("{name} required")))
 }
 
-fn opt<'a>(params: &'a Value, name: &str) -> Option<&'a str> {
+pub(super) fn opt<'a>(params: &'a Value, name: &str) -> Option<&'a str> {
     params.get(name).and_then(Value::as_str).filter(|s| !s.is_empty())
 }
 
-fn bad(e: impl Into<String>) -> ApiError {
+pub(super) fn bad(e: impl Into<String>) -> ApiError {
     ApiError::new(400, e)
 }
 
-fn not_open() -> ApiError {
+pub(super) fn not_open() -> ApiError {
     ApiError::new(404, "KeyTool session not found (closed, or the app restarted): open a new one")
 }
 
-fn session<T>(params: &Value, f: impl FnOnce(&Session) -> Result<T, ApiError>) -> Result<T, ApiError> {
+pub(super) fn session<T>(params: &Value, f: impl FnOnce(&Session) -> Result<T, ApiError>) -> Result<T, ApiError> {
     keytool::with_session(text(params, "Session")?, f).ok_or_else(not_open)?
 }
 
@@ -356,7 +375,7 @@ fn export_key(params: &Value) -> ApiResult {
 
 /// `Message` decoded per `MessageEncoding`: `utf8` (default), `hex` or
 /// `base64`.
-fn message_bytes(params: &Value) -> Result<Vec<u8>, ApiError> {
+pub(super) fn message_bytes(params: &Value) -> Result<Vec<u8>, ApiError> {
     let m = params.get("Message").and_then(Value::as_str).ok_or_else(|| bad("Message required"))?;
     match opt(params, "MessageEncoding").unwrap_or("utf8") {
         "utf8" | "text" => Ok(m.as_bytes().to_vec()),
@@ -368,13 +387,14 @@ fn message_bytes(params: &Value) -> Result<Vec<u8>, ApiError> {
 
 fn scheme(params: &Value) -> Result<message::Scheme, ApiError> {
     let s = text(params, "Scheme")?;
-    message::Scheme::parse(s).ok_or_else(|| bad(format!("unknown Scheme {s:?} (evm, bitcoin, bip322, solana)")))
+    message::Scheme::parse(s).ok_or_else(|| bad(format!("unknown Scheme {s:?} (evm, eip712, bitcoin, bip322, solana)")))
 }
 
 /// `KeyTool:signMessage` {Session, Key | Address, Scheme, Message,
 /// MessageEncoding?, Chain?, Kind?} — sign with a held key, named by `Key`
 /// or by one of its addresses (which also sets Chain and Kind). `Scheme`:
-/// `evm` (EIP-191 personal_sign), `bitcoin` (legacy signed message,
+/// `evm` (EIP-191 personal_sign), `eip712` (typed data: Message is the
+/// JSON document), `bitcoin` (legacy signed message,
 /// BIP-137 header), `bip322` (BIP-322 simple; P2WPKH / P2TR), `solana`
 /// (ed25519 over the bytes). Returns `{Scheme, Signature, Address, …}`.
 fn sign_message(params: &Value) -> ApiResult {
