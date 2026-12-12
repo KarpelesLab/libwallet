@@ -1254,7 +1254,8 @@ async fn sign_bitcoin<T: Transport>(env: &Env, link: &T, account: &Account, info
     if tx.get("ChainId").and_then(Value::as_str).is_some_and(|c| c != "bitcoin") {
         return Err(bad("a CatCard signs Bitcoin PSBTs only (its other UTXO chains are address-only)"));
     }
-    let rpc = rpc_for(env, params, "bitcoin")?;
+    // The Bitcoin node, also when the current network is another chain's.
+    let (_, rpc) = crate::handlers::airgap::bitcoin_chain_and_rpc(env, params, account, &tx)?;
 
     if tx.get("UTXOs").and_then(Value::as_array).map_or(true, |a| a.is_empty()) {
         let url = rpc.as_deref().ok_or_else(|| bad("no node: pass Transaction.UTXOs, or a Network to discover them"))?;

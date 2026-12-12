@@ -174,6 +174,7 @@ pub fn import_keys(env: &Env, params: &Value) -> ApiResult {
     let imported = import::import(env, &export, &opts).map_err(bad)?;
     env.broadcast(&crate::response::event("wallet:created", json!({ "id": imported.wallet.id, "protocol": "airgap", "imported": true })));
     let mut j = serde_json::to_value(&imported).unwrap();
+    super::account::with_account_chains(env, &mut j);
     j["export"] = json!({ "format": export.format, "device": export.device, "masterFingerprint": export.master_fingerprint });
     Ok(j)
 }
@@ -213,6 +214,37 @@ fn rpc_from_params(env: &Env, params: &Value, account_kind: &str) -> Result<Opti
         other => other,
     };
     Ok(super::resolve_rpc_for_kind(env, params, want).ok())
+}
+
+/// A bitcoin `Transaction` for the chain it is signed on, and that chain's
+/// node. The chain is the transaction's `ChainId`, else the `Network`'s, else
+/// the account's own (a signer's Litecoin account signs Litecoin), else the
+/// current / default network's; it is written into the `Transaction` so the
+/// request is built for the chain whose coins it spends. The node is the
+/// `RPC` param or that chain's — never another chain's — and none when
+/// `Offline`. A chain no node serves is refused unless the coins are given.
+pub(crate) fn bitcoin_chain_and_rpc(env: &Env, params: &Value, account: &crate::models::account::Account, tx: &Value) -> Result<(Value, Option<String>), ApiError> {
+    let mut tx = tx.clone();
+    let offline = params.get("Offline").and_then(Value::as_bool) == Some(true);
+    let chain = tx.get("ChainId").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned);
+    // Offline, only the account's own chain is taken (no network is read).
+    if offline {
+        if let (None, Some((own, _)), Some(obj)) = (&chain, account.bitcoin_chain(env), tx.as_object_mut()) {
+            obj.insert("ChainId".into(), json!(own));
+        }
+        return Ok((tx, None));
+    }
+    let net = super::bitcoin_network_for(env, params, account, chain.as_deref(), || super::network_for_kind(env, params, "bitcoin"))?;
+    if let (None, Some(obj)) = (&chain, tx.as_object_mut()) {
+        obj.insert("ChainId".into(), json!(net.chain_id));
+    }
+    let has_coins = tx.get("UTXOs").and_then(Value::as_array).is_some_and(|a| !a.is_empty());
+    let rpc = match super::bitcoin_rpc_for(params, &net) {
+        Ok(url) => Some(url),
+        Err(_) if has_coins => None,
+        Err(e) => return Err(e),
+    };
+    Ok((tx, rpc))
 }
 
 /// At most this many previous transactions are fetched for one spend.
@@ -336,9 +368,12 @@ pub async fn sign_request_impl(env: &Env, params: &Value) -> ApiResult {
     }
     let tx = params.get("Transaction").ok_or_else(|| ApiError::new(400, "Transaction, Message or TypedData required"))?;
     let account = crate::models::account::fetch(env, account_id).map_err(ApiError::internal)?.ok_or_else(|| ApiError::new(404, "account not found"))?;
-    let rpc = rpc_from_params(env, params, &account.kind)?;
+    let (tx, rpc) = match account.kind.as_str() {
+        "bitcoin" => bitcoin_chain_and_rpc(env, params, &account, tx)?,
+        kind => (tx.clone(), rpc_from_params(env, params, kind)?),
+    };
     let framing = framing_from_params(params)?;
-    let tx = prefill(env, &account, params, tx, rpc.as_deref()).await?;
+    let tx = prefill(env, &account, params, &tx, rpc.as_deref()).await?;
     let built = airgap::sign::build_request(env, account_id, &tx, &framing, None).map_err(bad)?;
     let mut j = serde_json::to_value(&built).unwrap();
     j["count"] = json!(built.parts.len());
@@ -374,7 +409,19 @@ pub(crate) async fn broadcast_accepted(env: &Env, params: &Value, accepted: &Val
     if accepted.get("type").and_then(Value::as_str) == Some("message") {
         return Err(ApiError::new(400, "a message signature is not broadcast"));
     }
-    let url = rpc_from_params(env, params, chain)?.ok_or_else(|| ApiError::new(400, "Broadcast needs an RPC/Network (not Offline)"))?;
+    let url = match chain {
+        // The chain the PSBT was built for (a Litecoin spend goes to a
+        // Litecoin node), and the account's own.
+        "bitcoin" if params.get("Offline").and_then(Value::as_bool) != Some(true) => {
+            let account_id = accepted.get("account").and_then(Value::as_str).unwrap_or_default();
+            let account = crate::models::account::fetch(env, account_id).map_err(ApiError::internal)?.ok_or_else(|| ApiError::new(404, "account not found"))?;
+            let chain_id = accepted.get("chainId").and_then(Value::as_str);
+            let net = super::bitcoin_network_for(env, params, &account, chain_id, || super::network_for_kind(env, params, "bitcoin"))?;
+            Some(super::bitcoin_rpc_for(params, &net)?)
+        }
+        _ => rpc_from_params(env, params, chain)?,
+    }
+    .ok_or_else(|| ApiError::new(400, "Broadcast needs an RPC/Network (not Offline)"))?;
     if chain == "tron" {
         let signed = airgap::unhex(raw).map_err(bad)?;
         let txid: [u8; 32] = accepted.get("id").and_then(Value::as_str).and_then(|h| airgap::unhex(h).ok()).and_then(|b| b.try_into().ok()).unwrap_or([0; 32]);

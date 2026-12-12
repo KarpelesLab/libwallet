@@ -959,7 +959,57 @@ pub fn delete(env: &Env, id: &str) -> Result<()> {
     .map(|_| ())
 }
 
+/// The Bitcoin-family chain of a SLIP-44 coin type: `(chain id, name)`.
+/// Coin type 0 (Bitcoin) is listed too, though only a signer's account is
+/// pinned by it (see [`Account::bitcoin_chain`]).
+pub fn bitcoin_chain_of_coin(coin: u32) -> Option<(&'static str, &'static str)> {
+    match coin {
+        0 => Some(("bitcoin", "Bitcoin")),
+        1 => Some(("bitcoin-testnet", "Bitcoin testnet")),
+        2 => Some(("litecoin", "Litecoin")),
+        3 => Some(("dogecoin", "Dogecoin")),
+        22 => Some(("monacoin", "Monacoin")),
+        133 => Some((crate::zcash::CHAIN_ID, "Zcash")),
+        145 => Some(("bitcoin-cash", "Bitcoin Cash")),
+        _ => None,
+    }
+}
+
+/// The SLIP-44 coin type of a BIP-44-shaped path (`m/<purpose>'/<coin>'/…`).
+pub fn path_coin_type(path: &str) -> Option<u32> {
+    let mut parts = path.split('/');
+    if parts.next()? != "m" {
+        return None;
+    }
+    parts.next()?;
+    parts.next()?.trim_end_matches(['\'', 'h', 'H']).parse().ok()
+}
+
 impl Account {
+    /// The one Bitcoin-family chain this account's keys are for, when there is
+    /// one: an external signer's account is its coin type's (a Keystone
+    /// `m/49'/2'/0'` export is Litecoin's, `m/44'/3'/0'` Dogecoin's,
+    /// `m/84'/0'/0'` Bitcoin's), and the signer signs no other chain with it.
+    /// Its coins, balance and addresses are of that chain only: asking another
+    /// chain's node about them reads the wrong ledger.
+    ///
+    /// `None` for an account that is not bitcoin, or that serves every
+    /// Bitcoin-family chain: a wallet's own HD account (`m/84'/0'/n'`, the
+    /// same key on each chain, encoded per network), a view-only xpub, a
+    /// single key.
+    pub fn bitcoin_chain(&self, env: &Env) -> Option<(&'static str, &'static str)> {
+        if self.kind != "bitcoin" {
+            return None;
+        }
+        let chain = bitcoin_chain_of_coin(path_coin_type(&self.path)?)?;
+        // Coin type 0 is also the path of the wallet's own (multi-chain)
+        // accounts: it pins only a signer's key.
+        if chain.0 == "bitcoin" && !crate::airgap::import::account_key_info(env, &self.id).is_ok_and(|i| i.is_some()) {
+            return None;
+        }
+        Some(chain)
+    }
+
     /// A **single-key** Bitcoin account: the index-0 account of a wallet
     /// imported from one secp256k1 private key. Its coins are at that key's
     /// own addresses (P2WPKH, P2SH-P2WPKH, P2PKH) and every Bitcoin operation

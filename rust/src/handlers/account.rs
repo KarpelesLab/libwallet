@@ -561,11 +561,12 @@ pub async fn prepare_transaction_impl(env: &Env, params: &Value) -> ApiResult {
     let bad = |e: crate::Error| ApiError::new(400, e.to_string());
 
     // The chain: named by the transaction, else the network's (the `Network`
-    // param, the current network when it is a Bitcoin-family one, or Bitcoin).
-    let chain_id = match tx.get("ChainId").and_then(Value::as_str).filter(|s| !s.is_empty()) {
-        Some(id) => id.to_owned(),
-        None => super::network_for_kind(env, params, "bitcoin")?.chain_id,
-    };
+    // param, the account's own chain for a signer's Litecoin/Dogecoin/…
+    // account, the current network when it is a Bitcoin-family one, or
+    // Bitcoin). Its node is the one asked about the coins, the fee and the
+    // previous transactions: never another chain's.
+    let net = bitcoin_net(env, params, &account, tx.get("ChainId").and_then(Value::as_str))?;
+    let chain_id = net.chain_id.clone();
     let script = own_script(env, &account);
     let (default_script, _) = crate::bitcoin::hd_address_kind(&chain_id).map_err(bad)?;
     let script_kind = script.as_deref().unwrap_or(default_script);
@@ -620,7 +621,7 @@ pub async fn prepare_transaction_impl(env: &Env, params: &Value) -> ApiResult {
             .collect::<Result<_, _>>()
             .map_err(bad)?,
         None => {
-            let url = resolve_rpc(env, params, "bitcoin")?;
+            let url = super::bitcoin_rpc_for(params, &net)?;
             let all = crate::bitcoin::list_account_utxos_async(&url, &account, &chain_id).await.map_err(ApiError::internal)?;
             node = Some(url);
             all
@@ -632,7 +633,7 @@ pub async fn prepare_transaction_impl(env: &Env, params: &Value) -> ApiResult {
         _ if zcash => 0,
         Some(r) => r,
         None => {
-            let url = resolve_rpc(env, params, "bitcoin")?;
+            let url = super::bitcoin_rpc_for(params, &net)?;
             let target = match tx.get("Priority").and_then(Value::as_str) {
                 Some("low") => 144,
                 Some("high") => 2,
@@ -668,7 +669,7 @@ pub async fn prepare_transaction_impl(env: &Env, params: &Value) -> ApiResult {
     }
     if zcash {
         // The upgrade the transaction is for and when it expires, from the node.
-        let url = resolve_rpc(env, params, "bitcoin")?;
+        let url = super::bitcoin_rpc_for(params, &net)?;
         let zparams = crate::zcash::fetch_params(&url).await.map_err(|e| ApiError::new(502, e.to_string()))?;
         zparams.write_json(&mut transaction);
     }
@@ -726,8 +727,8 @@ pub async fn utxos_impl(env: &Env, params: &Value) -> ApiResult {
     if account.kind != "bitcoin" {
         return Err(ApiError::new(400, "utxos is bitcoin-only"));
     }
-    let net = super::network_for_kind(env, params, "bitcoin")?;
-    let url = resolve_rpc(env, params, "bitcoin")?;
+    let net = bitcoin_net(env, params, &account, None)?;
+    let url = super::bitcoin_rpc_for(params, &net)?;
     let all = crate::bitcoin::list_account_utxos_async(&url, &account, &net.chain_id).await.map_err(ApiError::internal)?;
     utxos_reply(env, &account, &net.chain_id, &all)
 }
@@ -782,7 +783,10 @@ fn record_send(env: &Env, account: &crate::models::account::Account, params: &Va
     if kind == "ethereum" {
         hash = hash.to_ascii_lowercase();
     }
-    let net = super::network_for_kind(env, params, if kind == "ethereum" { "evm" } else { kind }).ok();
+    let net = match kind {
+        "bitcoin" => bitcoin_net(env, params, account, params.get("Transaction").and_then(|t| t.get("ChainId")).and_then(Value::as_str)).ok(),
+        _ => super::network_for_kind(env, params, if kind == "ethereum" { "evm" } else { kind }).ok(),
+    };
     let network = net.as_ref().map(|n| n.id.clone()).unwrap_or_default();
     let known = env
         .query(
@@ -906,12 +910,19 @@ pub async fn sign_and_send_impl(env: &Env, params: &Value) -> ApiResult {
     if let Some(protocol) = super::signer::hardware_protocol(env, &account) {
         return super::signer::sign_transaction(env, &account, &protocol, params, true).await;
     }
+    if account.kind == "bitcoin" {
+        // The chain the transaction is for (its `ChainId`, else the
+        // network's), and that chain's node.
+        let chain = params.get("Transaction").and_then(|t| t.get("ChainId")).and_then(Value::as_str);
+        let net = bitcoin_net(env, params, &account, chain)?;
+        let url = super::bitcoin_rpc_for(params, &net)?;
+        return bitcoin_send_async(env, &account, &url, &net.chain_id, params).await;
+    }
     let url = resolve_rpc(env, params, &account.kind)?;
 
     match account.kind.as_str() {
         "ethereum" => evm_send_async(env, &account, &url, params).await,
         "solana" => solana_send_async(env, &account, &url, params).await,
-        "bitcoin" => bitcoin_send_async(env, &account, &url, params).await,
         "tron" => tron_send_async(env, &account, &url, params).await,
         other => Err(ApiError::new(400, format!("signAndSend (async) not supported for {other}"))),
     }
@@ -1137,7 +1148,7 @@ async fn tron_send_async(env: &Env, account: &crate::models::account::Account, u
 /// call_async, builds+signs through the shared offline core, and broadcasts;
 /// an explicit-UTXO Transaction goes through the offline sign_tx_bitcoin. One
 /// impl for native (block_on) and the browser (await).
-async fn bitcoin_send_async(env: &Env, account: &crate::models::account::Account, url: &str, params: &Value) -> ApiResult {
+async fn bitcoin_send_async(env: &Env, account: &crate::models::account::Account, url: &str, chain_id: &str, params: &Value) -> ApiResult {
     let tx = params.get("Transaction").ok_or_else(|| ApiError::new(400, "Transaction required"))?;
     let unlock = unlock_keys(params);
 
@@ -1149,11 +1160,11 @@ async fn bitcoin_send_async(env: &Env, account: &crate::models::account::Account
         if let (Some(to), Some(amount)) =
             (tx.get("To").and_then(Value::as_str), tx.get("Amount").and_then(Value::as_u64))
         {
-            // Bitcoin-family chain id (for SIGHASH_FORKID + change address);
-            // defaults to mainnet "bitcoin", overridable via Transaction.ChainId.
-            let chain_id = tx.get("ChainId").and_then(Value::as_str).unwrap_or("bitcoin").to_owned();
+            // Bitcoin-family chain id (for SIGHASH_FORKID + change address):
+            // Transaction.ChainId, else the network's — the chain `url` is a
+            // node of.
             let fee_rate = tx.get("FeeRate").and_then(Value::as_u64).unwrap_or(10);
-            let all = crate::bitcoin::list_account_utxos_async(url, account, &chain_id).await.map_err(ApiError::internal)?;
+            let all = crate::bitcoin::list_account_utxos_async(url, account, chain_id).await.map_err(ApiError::internal)?;
             let control = coin_control(tx)?;
             let raw = if chain_id == crate::zcash::CHAIN_ID {
                 let zparams = crate::zcash::fetch_params(url).await.map_err(|e| ApiError::new(502, e.to_string()))?;
@@ -1162,7 +1173,7 @@ async fn bitcoin_send_async(env: &Env, account: &crate::models::account::Account
                     .0
             } else {
                 crate::bitcoin::build_and_sign_controlled_async(
-                    env, &account.id, &unlock, &chain_id, to, amount, fee_rate, url, &all, &control,
+                    env, &account.id, &unlock, chain_id, to, amount, fee_rate, url, &all, &control,
                 )
                 .await
                 .map_err(ApiError::internal)?
@@ -1221,7 +1232,15 @@ pub async fn balance_impl(env: &Env, params: &Value) -> ApiResult {
     let account = crate::models::account::fetch(env, account_id)
         .map_err(ApiError::internal)?
         .ok_or_else(|| ApiError::new(404, "account not found"))?;
-    let url = resolve_rpc(env, params, &account.kind)?;
+    // A Bitcoin-family account is read on its own chain's node.
+    let btc_net = match account.kind.as_str() {
+        "bitcoin" => Some(bitcoin_net(env, params, &account, None)?),
+        _ => None,
+    };
+    let url = match &btc_net {
+        Some(net) => super::bitcoin_rpc_for(params, net)?,
+        None => resolve_rpc(env, params, &account.kind)?,
+    };
 
     let bal = match account.kind.as_str() {
         "ethereum" => {
@@ -1254,8 +1273,8 @@ pub async fn balance_impl(env: &Env, params: &Value) -> ApiResult {
         }
         "bitcoin" if account.is_single_key() => {
             // A single key: the sum over its own addresses on the network's chain.
-            let chain_id = super::network_for_kind(env, params, "bitcoin").map_or_else(|_| "bitcoin".to_owned(), |n| n.chain_id);
-            crate::bitcoin::single_key_balance_async(&url, &account, &chain_id).await.map_err(ApiError::internal)?.to_string()
+            let chain_id = btc_net.as_ref().map_or("bitcoin", |n| n.chain_id.as_str());
+            crate::bitcoin::single_key_balance_async(&url, &account, chain_id).await.map_err(ApiError::internal)?.to_string()
         }
         "bitcoin" => {
             // Prefer the xpub (gap-limit scan across receive+change) when the
@@ -1336,8 +1355,15 @@ pub fn max_sendable(env: &Env, params: &Value) -> ApiResult {
         np.insert("RPC".into(), Value::String(r.to_owned()));
     }
     let np = Value::Object(np);
-    let net = super::network_for_kind(env, &np, kind)?;
-    let rpc = super::resolve_rpc_for_kind(env, &np, kind)?;
+    let (net, rpc) = match kind {
+        // A Bitcoin-family account's coins are asked of its own chain's node.
+        "bitcoin" => {
+            let net = bitcoin_net(env, &np, &account, None)?;
+            let rpc = super::bitcoin_rpc_for(&np, &net)?;
+            (net, rpc)
+        }
+        _ => (super::network_for_kind(env, &np, kind)?, super::resolve_rpc_for_kind(env, &np, kind)?),
+    };
 
     // Token: the legacy `Token` contract, else the non-native `asset`.
     let token: Option<String> = match p(&["Token", "token"]) {
@@ -1494,7 +1520,7 @@ pub fn max_sendable(env: &Env, params: &Value) -> ApiResult {
             // inputs + rate are returned so the send can pin them.
             // A single-key account's coins are at its own addresses.
             let single_chain = match account.is_single_key() {
-                true => Some(super::network_for_kind(env, params, "bitcoin").map_or_else(|_| "bitcoin".to_owned(), |n| n.chain_id)),
+                true => Some(net.chain_id.clone()),
                 false => None,
             };
             let xpub = match single_chain {
@@ -1640,7 +1666,7 @@ pub fn address_formats(env: &Env, params: &Value) -> ApiResult {
     if account.kind != "bitcoin" {
         return Err(ApiError::new(400, "addressFormats is bitcoin-only"));
     }
-    let net = resolve_bitcoin_network(env, params)?;
+    let net = super::bitcoin_network_for(env, params, &account, None, || resolve_bitcoin_network(env, params))?;
     if account.is_single_key() {
         // The key's own addresses: it has no HD children.
         let formats = crate::bitcoin::single_key_address_formats(&account, &net.chain_id).map_err(ApiError::internal)?;
@@ -1667,7 +1693,7 @@ pub fn all_addresses(env: &Env, params: &Value) -> ApiResult {
     if account.kind != "bitcoin" {
         return Err(ApiError::new(400, "allAddresses is bitcoin-only"));
     }
-    let net = resolve_bitcoin_network(env, params)?;
+    let net = super::bitcoin_network_for(env, params, &account, None, || resolve_bitcoin_network(env, params))?;
     if account.is_single_key() {
         // The key's own addresses, its primary one first; no change chain.
         let receive: Vec<crate::bitcoin::HdAddress> = crate::bitcoin::single_key_addresses(&account, &net.chain_id)
@@ -1677,7 +1703,7 @@ pub fn all_addresses(env: &Env, params: &Value) -> ApiResult {
             .collect();
         return Ok(serde_json::json!({ "receive": receive, "change": [] }));
     }
-    let rpc = rpc_for_network(params, &net)?;
+    let rpc = super::bitcoin_rpc_for(params, &net)?;
     let xpub = account.xpub().map_err(ApiError::internal)?;
     let pubkey = decode_b64url_33(&account.pubkey)?;
     let chaincode = decode_b64url_32(&account.chaincode)?;
@@ -1703,8 +1729,8 @@ pub fn utxos(env: &Env, params: &Value) -> ApiResult {
     if account.kind != "bitcoin" {
         return Err(ApiError::new(400, "utxos is bitcoin-only"));
     }
-    let net = resolve_bitcoin_network(env, params)?;
-    let rpc = rpc_for_network(params, &net)?;
+    let net = super::bitcoin_network_for(env, params, &account, None, || resolve_bitcoin_network(env, params))?;
+    let rpc = super::bitcoin_rpc_for(params, &net)?;
     let utxos = crate::bitcoin::list_account_utxos(&rpc, &account, &net.chain_id).map_err(ApiError::internal)?;
     utxos_reply(env, &account, &net.chain_id, &utxos)
 }
@@ -1727,7 +1753,7 @@ pub fn next_address(env: &Env, params: &Value) -> ApiResult {
     let change = params.get("Change").and_then(Value::as_bool).unwrap_or(false);
 
     // The requested (or current) bitcoin-family network gives the chain id + RPC.
-    let net = resolve_bitcoin_network(env, params)?;
+    let net = super::bitcoin_network_for(env, params, &account, None, || resolve_bitcoin_network(env, params))?;
     if account.is_single_key() {
         // A single key has one address per kind and no change chain: its
         // primary address, whether receiving or taking change.
@@ -1743,7 +1769,7 @@ pub fn next_address(env: &Env, params: &Value) -> ApiResult {
             "chain": if change { "change" } else { "receive" },
         }));
     }
-    let rpc = rpc_for_network(params, &net)?;
+    let rpc = super::bitcoin_rpc_for(params, &net)?;
     let xpub = account.xpub().map_err(ApiError::internal)?;
     let pubkey = decode_b64url_33(&account.pubkey)?;
     let chaincode = decode_b64url_32(&account.chaincode)?;
@@ -1798,7 +1824,10 @@ pub fn native_asset(env: &Env, params: &Value) -> ApiResult {
         "ethereum" => "evm",
         other => other,
     };
-    let net = super::network_for_kind(env, params, want)?;
+    let net = match want {
+        "bitcoin" => bitcoin_net(env, params, &account, None)?,
+        _ => super::network_for_kind(env, params, want)?,
+    };
     let rpc = match params.get("RPC").and_then(Value::as_str).filter(|s| !s.is_empty()) {
         Some(url) => url.to_owned(),
         None => net.resolved_rpc().map_err(ApiError::internal)?,
@@ -1832,13 +1861,35 @@ fn resolve_bitcoin_network(env: &Env, params: &Value) -> Result<crate::models::n
     Ok(net)
 }
 
-/// The RPC endpoint for `net`, unless the caller overrides it with `params["RPC"]`.
-#[cfg(not(target_arch = "wasm32"))]
-fn rpc_for_network(params: &Value, net: &crate::models::network::Network) -> Result<String, ApiError> {
-    if let Some(url) = params.get("RPC").and_then(Value::as_str).filter(|s| !s.is_empty()) {
-        return Ok(url.to_owned());
+/// An account as JSON, with `Chain` added for a bitcoin account whose keys
+/// are for one Bitcoin-family chain only (a signer's Litecoin account:
+/// `"litecoin"`; see [`Account::bitcoin_chain`](crate::models::account::Account::bitcoin_chain)).
+/// An account without `Chain` serves every Bitcoin-family chain.
+pub(crate) fn account_json(env: &Env, a: &crate::models::account::Account) -> Value {
+    let mut v = serde_json::to_value(a).unwrap_or(Value::Null);
+    if let (Some((chain, _)), Some(obj)) = (a.bitcoin_chain(env), v.as_object_mut()) {
+        obj.insert("Chain".into(), Value::String(chain.to_owned()));
     }
-    net.resolved_rpc().map_err(ApiError::internal)
+    v
+}
+
+/// [`account_json`] for each of an import reply's `accounts`.
+pub(crate) fn with_account_chains(env: &Env, reply: &mut Value) {
+    if let Some(list) = reply.get_mut("accounts").and_then(Value::as_array_mut) {
+        for a in list.iter_mut() {
+            if let Ok(acct) = serde_json::from_value::<crate::models::account::Account>(a.clone()) {
+                *a = account_json(env, &acct);
+            }
+        }
+    }
+}
+
+/// The Bitcoin-family network a request on the bitcoin `account` runs on (see
+/// [`super::bitcoin_network_for`]): the `Network` param, else `chain` (a
+/// transaction's `ChainId`), else the account's own chain, else the current
+/// network when it is a Bitcoin-family one, else Bitcoin.
+fn bitcoin_net(env: &Env, params: &Value, account: &crate::models::account::Account, chain: Option<&str>) -> Result<crate::models::network::Network, ApiError> {
+    super::bitcoin_network_for(env, params, account, chain, || super::network_for_kind(env, params, "bitcoin"))
 }
 
 /// The RPC URL for a request touching an account of `account_kind`: the `RPC`
@@ -1879,12 +1930,41 @@ pub fn route(env: &Env, verb: &str, params: &Value) -> ApiResult {
     match verb {
         "GET" => match params.get("Id").and_then(Value::as_str) {
             Some(id) => match crate::models::account::fetch(env, id).map_err(ApiError::internal)? {
-                Some(a) => Ok(serde_json::to_value(a).unwrap()),
+                Some(a) => Ok(account_json(env, &a)),
                 None => Err(ApiError::new(404, "account not found")),
             },
             None => {
-                let list = crate::models::account::list(env).map_err(ApiError::internal)?;
-                Ok(serde_json::to_value(list).unwrap())
+                let str_param = |k: &str| params.get(k).and_then(Value::as_str).filter(|s| !s.is_empty());
+                let wallet = str_param("Wallet");
+                // `Chain`: a Bitcoin-family chain id (`litecoin`), or a
+                // `bitcoin.<chainId>` / network id: only the bitcoin accounts
+                // whose coins can be on that chain — a signer's account of that
+                // chain, or one that serves every chain — never a signer's
+                // account of another chain.
+                let chain = match str_param("Chain") {
+                    None => None,
+                    Some(c) if c.contains('.') || c.starts_with("net-") => {
+                        let net = crate::models::network::fetch(env, &super::network_ref(env, c))
+                            .map_err(ApiError::internal)?
+                            .ok_or_else(|| ApiError::new(404, format!("network {c} not found")))?;
+                        if net.kind != "bitcoin" {
+                            return Err(ApiError::new(400, format!("Chain {c} is {}, not a Bitcoin-family chain", net.kind)));
+                        }
+                        Some(net.chain_id)
+                    }
+                    Some(c) => Some(c.to_owned()),
+                };
+                let list: Vec<Value> = crate::models::account::list(env)
+                    .map_err(ApiError::internal)?
+                    .into_iter()
+                    .filter(|a| wallet.is_none_or(|w| a.wallet == w))
+                    .filter(|a| match &chain {
+                        None => true,
+                        Some(c) => a.kind == "bitcoin" && a.bitcoin_chain(env).is_none_or(|(own, _)| own == c),
+                    })
+                    .map(|a| account_json(env, &a))
+                    .collect();
+                Ok(Value::Array(list))
             }
         },
         "POST" => {
@@ -2605,4 +2685,185 @@ mod balance_tests {
         assert_eq!(prepare_transaction(&env, &serde_json::json!({ "Id": sol.id, "Transaction": { "To": "x", "Amount": 1 } })).unwrap_err().code, 400);
     }
 
+    /// A Keystone-style signer's accounts at `keys` (`(origin path, script)`),
+    /// imported as a host hands them over: each key's first address named in
+    /// Bitcoin's format, whatever its chain.
+    fn import_signer(env: &Env, keys: &[(&str, &str)]) -> Vec<crate::models::account::Account> {
+        use crate::airgap::import::{DiscoveredKey, Export};
+        let seed = [0x42u8; 64];
+        let keys = keys
+            .iter()
+            .map(|(path, script)| {
+                let (_, cc) = crate::hdderive::derive_secp_privkey_and_chaincode(&seed, path).unwrap();
+                let pk: [u8; 33] = crate::hdderive::derive_pubkey_for_path(&seed, "secp256k1", path).unwrap().try_into().unwrap();
+                let child = crate::hdderive::derive_pub(&pk, &cc, &[0, 0]).unwrap();
+                DiscoveredKey {
+                    chain: "bitcoin".into(),
+                    curve: "secp256k1".into(),
+                    coin_type: crate::models::account::path_coin_type(path),
+                    path: (*path).into(),
+                    master_fingerprint: Some("73c5da0a".into()),
+                    pubkey: crate::airgap::hex(&pk),
+                    chain_code: Some(crate::airgap::hex(&cc)),
+                    script: (*script).into(),
+                    address: crate::bitcoin::address_for(&child, script, "bitcoin").unwrap(),
+                    name: None,
+                    note: None,
+                    reason: None,
+                }
+            })
+            .collect();
+        let export = Export { format: "test".into(), keys, ..Default::default() };
+        crate::airgap::import::import(env, &export, &Default::default()).unwrap().accounts
+    }
+
+    /// The first receive address of `a` on `network` in `script`.
+    fn first_address(a: &crate::models::account::Account, script: &str, network: &str) -> String {
+        let pk = decode_b64url_33(&a.pubkey).unwrap();
+        let cc = decode_b64url_32(&a.chaincode).unwrap();
+        crate::bitcoin::address_for(&crate::hdderive::derive_pub(&pk, &cc, &[0, 0]).unwrap(), script, network).unwrap()
+    }
+
+    fn signer_env() -> Env {
+        let env = Env::init_memory().unwrap();
+        crate::models::wallet::init(&env).unwrap();
+        crate::models::account::init(&env).unwrap();
+        crate::models::network::init(&env).unwrap();
+        env
+    }
+
+    const BTC: (&str, &str) = ("m/84'/0'/0'", "p2wpkh");
+    const LTC: (&str, &str) = ("m/49'/2'/0'", "p2sh:p2wpkh");
+    const DOGE: (&str, &str) = ("m/44'/3'/0'", "p2pkh");
+
+    /// A signer's Litecoin and Dogecoin accounts show their own chain's first
+    /// address and URI — not Bitcoin's, nor the current network's — and say
+    /// which chain they are for (`Chain`); `Account` lists the accounts of a
+    /// chain (`Chain`) and of a wallet (`Wallet`).
+    #[test]
+    fn signer_accounts_are_shown_and_listed_on_their_own_chain() {
+        let env = signer_env();
+        // Whatever network is current when they are imported.
+        env.set_current("network", "bitcoin.dogecoin").unwrap();
+        let accts = import_signer(&env, &[BTC, LTC, DOGE]);
+        let (btc, ltc, doge) = (&accts[0], &accts[1], &accts[2]);
+        assert_eq!(btc.address, first_address(btc, "p2wpkh", "bitcoin"));
+        assert!(btc.address.starts_with("bc1q"), "{}", btc.address);
+        assert_eq!(btc.uri, format!("bitcoin:{}", btc.address));
+        assert_eq!(ltc.address, first_address(ltc, "p2sh:p2wpkh", "litecoin"));
+        assert!(ltc.address.starts_with('M'), "{}", ltc.address);
+        assert_eq!(ltc.uri, format!("litecoin:{}", ltc.address));
+        assert_eq!(doge.address, first_address(doge, "p2pkh", "dogecoin"));
+        assert!(doge.address.starts_with('D'), "{}", doge.address);
+        assert_eq!(doge.uri, format!("dogecoin:{}", doge.address));
+
+        // Each says its chain; a view-only xpub serves every chain.
+        let view = crate::models::account::create_view_xpub(&env, "v", "bitcoin", &crate::bitcoin::build_xpub(&decode_b64url_33(&btc.pubkey).unwrap(), &decode_b64url_32(&btc.chaincode).unwrap())).unwrap();
+        let get = |id: &str| route(&env, "GET", &serde_json::json!({ "Id": id })).unwrap();
+        assert_eq!(get(&btc.id)["Chain"], "bitcoin");
+        assert_eq!(get(&ltc.id)["Chain"], "litecoin");
+        assert_eq!(get(&doge.id)["Chain"], "dogecoin");
+        assert!(get(&view.id).get("Chain").is_none());
+
+        let ids = |params: Value| -> Vec<String> {
+            let mut v: Vec<String> = route(&env, "GET", &params).unwrap().as_array().unwrap().iter().map(|a| a["Id"].as_str().unwrap().to_owned()).collect();
+            v.sort();
+            v
+        };
+        let sorted = |mut v: Vec<&String>| -> Vec<String> {
+            v.sort();
+            v.into_iter().cloned().collect()
+        };
+        assert_eq!(ids(serde_json::json!({})).len(), 4);
+        assert_eq!(ids(serde_json::json!({ "Chain": "litecoin" })), sorted(vec![&ltc.id, &view.id]));
+        assert_eq!(ids(serde_json::json!({ "Chain": "bitcoin.dogecoin" })), sorted(vec![&doge.id, &view.id]));
+        assert_eq!(ids(serde_json::json!({ "Chain": "bitcoin" })), sorted(vec![&btc.id, &view.id]));
+        assert_eq!(ids(serde_json::json!({ "Chain": "litecoin", "Wallet": ltc.wallet })), vec![ltc.id.clone()]);
+        assert_eq!(ids(serde_json::json!({ "Wallet": btc.wallet })).len(), 3);
+        assert_eq!(route(&env, "GET", &serde_json::json!({ "Chain": "evm.1" })).unwrap_err().code, 400);
+    }
+
+    /// A signer's Litecoin/Dogecoin account is read on its own chain's node:
+    /// whatever network is current, its coins, balance and addresses are
+    /// asked of that chain's, and a request naming another chain is refused
+    /// rather than sent to that chain's node.
+    #[test]
+    fn signer_account_coins_are_asked_of_its_own_chain() {
+        let env = signer_env();
+        let accts = import_signer(&env, &[BTC, LTC, DOGE]);
+        let (btc, ltc, doge) = (&accts[0], &accts[1], &accts[2]);
+        let view = crate::models::account::create_view_xpub(&env, "v", "bitcoin", &ltc.xpub().unwrap()).unwrap();
+        env.set_current("network", "bitcoin.bitcoin").unwrap();
+        let none = serde_json::json!({});
+        let net_of = |a: &crate::models::account::Account, params: &Value, chain: Option<&str>| bitcoin_net(&env, params, a, chain);
+        let node_of = |a: &crate::models::account::Account, chain: Option<&str>| super::super::bitcoin_rpc_for(&none, &net_of(a, &none, chain).unwrap()).unwrap();
+
+        // The account's own chain, and its node, while Bitcoin is current.
+        assert_eq!(net_of(ltc, &none, None).unwrap().chain_id, "litecoin");
+        assert_eq!(node_of(ltc, None), crate::models::network::modchain_rpc("litecoin"));
+        assert_eq!(node_of(doge, Some("dogecoin")), crate::models::network::modchain_rpc("dogecoin"));
+        // The signer's Bitcoin account stays on Bitcoin while Litecoin is current.
+        env.set_current("network", "bitcoin.litecoin").unwrap();
+        assert_eq!(node_of(btc, None), crate::models::network::modchain_rpc("bitcoin"));
+        // An account of every chain follows the current network, or the chain asked.
+        assert_eq!(net_of(&view, &none, None).unwrap().chain_id, "litecoin");
+        assert_eq!(node_of(&view, Some("dogecoin")), crate::models::network::modchain_rpc("dogecoin"));
+        env.set_current("network", "bitcoin.bitcoin").unwrap();
+
+        // Another chain named: refused, saying whose key it is.
+        let e = net_of(ltc, &serde_json::json!({ "Network": "bitcoin.bitcoin" }), None).unwrap_err();
+        assert_eq!(e.code, 400);
+        assert!(e.message.contains("Litecoin") && e.message.contains("only on litecoin"), "{}", e.message);
+        assert_eq!(net_of(doge, &none, Some("bitcoin")).unwrap_err().code, 400);
+        assert_eq!(net_of(btc, &none, Some("litecoin")).unwrap_err().code, 400);
+        // A Network and a ChainId that disagree.
+        assert_eq!(net_of(&view, &serde_json::json!({ "Network": "bitcoin.litecoin" }), Some("dogecoin")).unwrap_err().code, 400);
+
+        // Through the requests, with the node mocked: the Litecoin account's
+        // coins are described on Litecoin, prepared for Litecoin.
+        let txo = format!("{}:0", "11".repeat(32));
+        let url = mock_rpc_needles(vec![
+            ("\"method\":\"modchain_assets\"".into(), format!(r#"{{"assets":[{{"asset":"NATIVE","balance":"0.002","txo":[{{"txo":"{txo}","amt":"0.002","height":5,"path":"m/0/0","script":"p2sh:p2wpkh"}}]}}]}}"#)),
+            ("\"method\":\"estimatesmartfee\"".into(), r#"{"feerate":0.00002}"#.into()),
+        ]);
+        let listed = utxos(&env, &serde_json::json!({ "Id": ltc.id, "RPC": url })).unwrap();
+        assert_eq!(listed["chainId"], "litecoin");
+        assert_eq!(listed["utxos"][0]["address"], ltc.address.as_str());
+        let to = first_address(doge, "p2pkh", "litecoin");
+        let prepared = crate::rt::block_on(prepare_transaction_impl(&env, &serde_json::json!({
+            "Id": ltc.id, "RPC": url, "Transaction": { "To": to, "Amount": 100_000u64 }
+        })))
+        .unwrap();
+        assert_eq!(prepared["Chain"], "litecoin");
+        assert_eq!(prepared["Transaction"]["ChainId"], "litecoin");
+        // A Bitcoin request with the Litecoin account is refused before any lookup.
+        let refused = crate::rt::block_on(prepare_transaction_impl(&env, &serde_json::json!({
+            "Id": ltc.id, "Transaction": { "ChainId": "bitcoin", "To": btc.address, "Amount": 100_000u64 }
+        })))
+        .unwrap_err();
+        assert_eq!(refused.code, 400, "{}", refused.message);
+        assert_eq!(utxos(&env, &serde_json::json!({ "Id": doge.id, "Network": "bitcoin.bitcoin", "RPC": url })).unwrap_err().code, 400);
+        assert_eq!(crate::rt::block_on(balance_impl(&env, &serde_json::json!({ "Id": ltc.id, "Network": "bitcoin.bitcoin", "RPC": url }))).unwrap_err().code, 400);
+        // Its address formats are Litecoin's.
+        let formats = address_formats(&env, &serde_json::json!({ "Id": ltc.id })).unwrap();
+        assert_eq!(formats["chainId"], "litecoin");
+    }
+
+    /// A Bitcoin-family chain no node serves (a signer's testnet account,
+    /// coin type 1) is refused, rather than asked of a mainnet node.
+    #[test]
+    fn bitcoin_family_chain_without_a_node_is_refused() {
+        let env = signer_env();
+        let accts = import_signer(&env, &[("m/84'/1'/0'", "p2wpkh")]);
+        let tb = &accts[0];
+        assert!(tb.address.starts_with("tb1q"), "{}", tb.address);
+        env.set_current("network", "bitcoin.bitcoin").unwrap();
+        let e = utxos(&env, &serde_json::json!({ "Id": tb.id })).unwrap_err();
+        assert_eq!(e.code, 400);
+        assert!(e.message.contains("no node for the bitcoin-family chain \"bitcoin-testnet\""), "{}", e.message);
+        assert!(crate::rt::block_on(balance_impl(&env, &serde_json::json!({ "Id": tb.id }))).unwrap_err().message.contains("no node"));
+        // A network of that chain with its own node is used.
+        let net = crate::models::network::Network { kind: "bitcoin".into(), chain_id: "bitcoin-testnet".into(), rpc: "http://127.0.0.1:1/".into(), ..Default::default() };
+        assert_eq!(net.resolved_rpc().unwrap(), "http://127.0.0.1:1/");
+    }
 }

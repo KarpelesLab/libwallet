@@ -225,8 +225,10 @@ async fn bitcoin_utxos(
     if account.kind != "bitcoin" {
         return Err(ApiError::new(400, format!("from account is {}, not bitcoin", account.kind)));
     }
-    let net = super::network_for_kind(env, params, "bitcoin")?;
-    let rpc = super::resolve_rpc_for_kind(env, params, "bitcoin")?;
+    // The account's own chain for a signer's Litecoin/Dogecoin/… account, and
+    // that chain's node.
+    let net = super::bitcoin_network_for(env, params, &account, None, || super::network_for_kind(env, params, "bitcoin"))?;
+    let rpc = super::bitcoin_rpc_for(params, &net)?;
     if account.is_single_key() {
         // The coins at the key's own addresses.
         let utxos = crate::bitcoin::list_account_utxos_async(&rpc, &account, &net.chain_id)

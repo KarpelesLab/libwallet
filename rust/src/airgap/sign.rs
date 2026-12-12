@@ -300,6 +300,7 @@ fn accept_message(env: &Env, p: &Pending, signature: &[u8]) -> Result<Accepted> 
         id: String::new(),
         signature: encoded,
         psbt: None,
+        chain_id: None,
     })
 }
 
@@ -807,6 +808,11 @@ pub struct Accepted {
     /// bitcoin only: the finalized PSBT (base64).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub psbt: Option<String>,
+    /// bitcoin only: the Bitcoin-family chain the transaction is for
+    /// (`bitcoin`, `litecoin`, `dogecoin`, `bitcoin-cash`), whose node it is
+    /// sent to.
+    #[serde(rename = "chainId", skip_serializing_if = "Option::is_none")]
+    pub chain_id: Option<String>,
 }
 
 /// Turn the signer's response into a signed transaction. `request_id` is
@@ -960,6 +966,7 @@ pub(crate) fn accept_psbt(env: &Env, signed: &[u8], request_id: Option<&str>) ->
         super::hex(&t)
     };
     use base64::Engine;
+    let chain_id = pending_chain_id(&pending);
     let _ = pending_delete(env, &pending.request_id);
     Ok(Accepted {
         request_id: Some(pending.request_id),
@@ -970,6 +977,7 @@ pub(crate) fn accept_psbt(env: &Env, signed: &[u8], request_id: Option<&str>) ->
         id: txid,
         signature: String::new(),
         psbt: Some(base64::engine::general_purpose::STANDARD.encode(&finalized)),
+        chain_id,
     })
 }
 
@@ -998,6 +1006,7 @@ fn accept_signed_raw_tx(env: &Env, raw: &[u8], request_id: Option<&str>) -> Resu
         t.reverse();
         super::hex(&t)
     };
+    let chain_id = pending_chain_id(&pending);
     let _ = pending_delete(env, &pending.request_id);
     Ok(Accepted {
         request_id: Some(pending.request_id),
@@ -1008,7 +1017,13 @@ fn accept_signed_raw_tx(env: &Env, raw: &[u8], request_id: Option<&str>) -> Resu
         id: txid,
         signature: String::new(),
         psbt: None,
+        chain_id,
     })
+}
+
+/// The chain a pending bitcoin request's PSBT was built for.
+fn pending_chain_id(p: &Pending) -> Option<String> {
+    Some(p.unsigned.get("chainId").and_then(Json::as_str).unwrap_or("bitcoin").to_owned())
 }
 
 /// The txid (display byte order) of `raw` with every scriptSig and witness
@@ -1081,6 +1096,7 @@ fn accept_eth(env: &Env, rid: &str, signature: &[u8]) -> Result<Accepted> {
                         id: format!("0x{}", super::hex(&hash)),
                         signature: format!("0x{}", super::hex(signature)),
                         psbt: None,
+                        chain_id: None,
                     });
                 }
                 Ok(from) => last_err = Some(format!("signature recovers to {from}, expected {}", account.address)),
@@ -1118,6 +1134,7 @@ fn accept_sol(env: &Env, rid: &str, signature: &[u8]) -> Result<Accepted> {
         id: bs58::encode(&sig).into_string(),
         signature: super::hex(&sig),
         psbt: None,
+        chain_id: None,
     })
 }
 
@@ -1180,6 +1197,7 @@ fn accept_tron(env: &Env, rid: &str, signature: &[u8]) -> Result<Accepted> {
         id: super::hex(&txid),
         signature: format!("0x{}", super::hex(signature)),
         psbt: None,
+        chain_id: None,
     })
 }
 

@@ -207,6 +207,11 @@ pub fn backfill(env: &Env, params: &Value) -> ApiResult {
     if provider.is_empty() {
         return Ok(json!({ "started": false, "provider": provider, "reason": format!("no tx-history provider ported for {}", net.kind) }));
     }
+    // A signer's Litecoin/Dogecoin/… account has no history on another chain:
+    // its xpub is not asked of that chain's node.
+    if let Some((own, name)) = account.bitcoin_chain(env).filter(|(own, _)| net.kind == "bitcoin" && *own != net.chain_id) {
+        return Ok(json!({ "started": false, "provider": provider, "reason": format!("current account is a {name} account ({own}), not {}", net.chain_id) }));
+    }
     let rpc = match params.get("RPC").and_then(Value::as_str) {
         Some(u) if !u.is_empty() => u.to_string(),
         _ => net.resolved_rpc().map_err(|e| ApiError::new(400, e.to_string()))?,
@@ -245,6 +250,12 @@ pub fn sign_and_send(env: &Env, params: &Value) -> ApiResult {
     // Resolve the network (tx.network, else the current one when it is on the
     // account's chain, else that chain's default) and its RPC.
     let net = match tx.get("network").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+        // A Bitcoin-family account: on its own chain (a signer's Litecoin
+        // account on Litecoin), whose node is the one asked about its coins.
+        _ if account.kind == "bitcoin" => {
+            let np = json!({ "Network": tx.get("network").cloned().unwrap_or(Value::Null) });
+            super::bitcoin_network_for(env, &np, &account, None, || super::network_for_kind(env, &json!({}), "bitcoin"))?
+        }
         Some(n) => crate::models::network::fetch(env, &super::network_ref(env, n))
             .map_err(ApiError::internal)?
             .ok_or_else(|| ApiError::new(400, "network not found"))?,

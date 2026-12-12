@@ -130,23 +130,33 @@ fn clean_label(s: Option<&str>) -> Option<String> {
     }
 }
 
-/// The first receive address (m/0/0) of an account xpub. Fails — rather than
-/// falling back to some other key or script — when the child cannot be derived
-/// or the script cannot be encoded: an address shown for a key the signer does
-/// not hold is worse than no account.
-fn bitcoin_display_address(env: &Env, root: &[u8; 33], cc: &[u8; 32], script: &str) -> std::result::Result<String, String> {
+/// The outscript address network of a Bitcoin-family SLIP-44 coin type: the
+/// chain the signer's account at that coin type is for (Litecoin for 2,
+/// Dogecoin for 3, …). No coin type is Bitcoin's.
+fn bitcoin_address_network(coin: Option<u32>) -> std::result::Result<&'static str, String> {
+    match coin.map(|c| crate::models::account::bitcoin_chain_of_coin(c).map(|(id, _)| id)) {
+        None => Ok("bitcoin"),
+        Some(Some("bitcoin-cash")) => Ok("bitcoincash"),
+        Some(Some(id)) => Ok(id),
+        Some(None) => Err(format!("coin type {} is not a Bitcoin-family chain", coin.unwrap_or_default())),
+    }
+}
+
+/// The first receive address (m/0/0) of an account xpub, in the address
+/// format of the chain its coin type names: a Litecoin (coin type 2) account
+/// shows its `ltc1…`/`M…` address, a Dogecoin (3) one its `D…`, never a
+/// Bitcoin one — whatever network is current. Fails — rather than falling
+/// back to some other key, script or chain — when the child cannot be
+/// derived or the script cannot be encoded on that chain: an address shown
+/// for a key the signer does not hold is worse than no account.
+fn bitcoin_display_address(coin: Option<u32>, root: &[u8; 33], cc: &[u8; 32], script: &str) -> std::result::Result<String, String> {
     let child = crate::hdderive::derive_pub(root, cc, &[0, 0]).map_err(|e| e.to_string())?;
-    let tag = crate::models::network::fetch(env, "@")
-        .ok()
-        .flatten()
-        .filter(|n| n.kind == "bitcoin")
-        .map(|n| if n.chain_id == "bitcoin-cash" { "bitcoincash".to_owned() } else { n.chain_id })
-        .unwrap_or_else(|| "bitcoin".into());
-    crate::bitcoin::address_for(&child, script, &tag).or_else(|_| crate::bitcoin::address_for(&child, script, "bitcoin")).map_err(|e| e.to_string())
+    let network = bitcoin_address_network(coin)?;
+    crate::bitcoin::address_for(&child, script, network).map_err(|e| e.to_string())
 }
 
 /// Normalize one hdkey (+ optional script wrapper) into a DiscoveredKey.
-fn key_from_hdkey(env: &Env, k: &HdKey, script_hint: Option<&str>, xfp: Option<u32>) -> DiscoveredKey {
+fn key_from_hdkey(k: &HdKey, script_hint: Option<&str>, xfp: Option<u32>) -> DiscoveredKey {
     let origin = k.origin.clone().unwrap_or_default();
     let xfp = k.master_fingerprint().or(xfp);
     let coin = k.coin_type();
@@ -183,7 +193,7 @@ fn key_from_hdkey(env: &Env, k: &HdKey, script_hint: Option<&str>, xfp: Option<u
                 dk.reason = Some(format!("{} descriptors are not supported", dk.script));
                 return dk;
             }
-            match bitcoin_display_address(env, &root, &cc, &dk.script) {
+            match bitcoin_display_address(coin, &root, &cc, &dk.script) {
                 Ok(a) => dk.address = a,
                 Err(e) => {
                     dk.chain = "unsupported".into();
@@ -311,7 +321,7 @@ fn parse_origin(s: &str) -> Result<(Option<u32>, KeyPath)> {
 }
 
 /// `[origin]xpub…` or bare `xpub…` → a bitcoin/ethereum hdkey-shaped key.
-pub(crate) fn key_from_extended(env: &Env, text: &str, script_hint: Option<&str>) -> Result<DiscoveredKey> {
+pub(crate) fn key_from_extended(_env: &Env, text: &str, script_hint: Option<&str>) -> Result<DiscoveredKey> {
     let t = text.trim();
     let (origin, key_str) = match t.strip_prefix('[') {
         Some(rest) => {
@@ -349,7 +359,7 @@ pub(crate) fn key_from_extended(env: &Env, text: &str, script_hint: Option<&str>
         parent_fingerprint: Some(x.parent_fingerprint),
         ..Default::default()
     };
-    Ok(key_from_hdkey(env, &hd, script.as_deref(), fp))
+    Ok(key_from_hdkey(&hd, script.as_deref(), fp))
 }
 
 /// `wpkh([xfp/84h/0h/0h]zpub…/0/*)` and friends.
@@ -442,7 +452,7 @@ pub fn parse(env: &Env, payload: &Payload) -> Result<Export> {
                         device: clean_label(m.device.as_deref()),
                         device_id: clean_label(m.device_id.as_deref()),
                         version: clean_label(m.version.as_deref()),
-                        keys: m.keys.iter().map(|k| key_from_hdkey(env, k, None, Some(m.master_fingerprint))).collect(),
+                        keys: m.keys.iter().map(|k| key_from_hdkey(k, None, Some(m.master_fingerprint))).collect(),
                     })
                 }
                 registry::UR_ACCOUNT => {
@@ -451,7 +461,7 @@ pub fn parse(env: &Env, payload: &Payload) -> Result<Export> {
                     Ok(Export {
                         format: registry::UR_ACCOUNT.into(),
                         master_fingerprint: Some(fp_hex(a.master_fingerprint)),
-                        keys: a.outputs.iter().map(|o| key_from_hdkey(env, &o.key, Some(&o.script), Some(a.master_fingerprint))).collect(),
+                        keys: a.outputs.iter().map(|o| key_from_hdkey(&o.key, Some(&o.script), Some(a.master_fingerprint))).collect(),
                         ..Default::default()
                     })
                 }
@@ -461,7 +471,7 @@ pub fn parse(env: &Env, payload: &Payload) -> Result<Export> {
                     Ok(Export {
                         format: registry::UR_HDKEY.into(),
                         master_fingerprint: k.master_fingerprint().map(fp_hex),
-                        keys: vec![key_from_hdkey(env, &k, None, None)],
+                        keys: vec![key_from_hdkey(&k, None, None)],
                         ..Default::default()
                     })
                 }
@@ -601,7 +611,7 @@ pub fn import(env: &Env, export: &Export, opts: &ImportOptions) -> Result<Import
     // them as parameters) rather than from `parse` here: an account is never
     // created at an address its key does not derive.
     for k in &usable {
-        check_key_address(env, k)?;
+        check_key_address(k)?;
     }
 
     let now = crate::now_rfc3339();
@@ -673,7 +683,14 @@ pub fn import(env: &Env, export: &Export, opts: &ImportOptions) -> Result<Import
         let idx = index_for.entry(chain.to_owned()).or_insert(0);
         let index = *idx;
         *idx += 1;
-        let uri_scheme = chain;
+        // A Bitcoin-family address's URI names its own chain (BIP-21 style:
+        // `litecoin:`, `dogecoin:`); a cashaddr carries its `bitcoincash:`.
+        let uri = match (chain, k.coin_type.and_then(crate::models::account::bitcoin_chain_of_coin)) {
+            ("bitcoin", Some(("bitcoin-cash", _))) if address.contains(':') => address.clone(),
+            ("bitcoin", Some(("bitcoin-cash", _))) => format!("bitcoincash:{address}"),
+            ("bitcoin", Some((id @ ("litecoin" | "dogecoin" | "monacoin" | "zcash"), _))) => format!("{id}:{address}"),
+            _ => format!("{chain}:{address}"),
+        };
         let a = Account {
             id: Xuid::new("acct").to_string(),
             wallet: wallet.id.clone(),
@@ -683,7 +700,7 @@ pub fn import(env: &Env, export: &Export, opts: &ImportOptions) -> Result<Import
             curve: curve.to_owned(),
             path: path.clone(),
             address: address.clone(),
-            uri: format!("{uri_scheme}:{address}"),
+            uri,
             pubkey: b64url(pubkey),
             chaincode: chaincode.map(b64url).unwrap_or_default(),
             il: Json::Null,
@@ -702,7 +719,12 @@ pub fn import(env: &Env, export: &Export, opts: &ImportOptions) -> Result<Import
         let cc = k.chain_code.as_deref().map(super::unhex).transpose()?;
         match k.chain.as_str() {
             "bitcoin" => {
-                push(env, "bitcoin", "secp256k1", k.path.clone(), &pk, cc.as_deref(), k.address.clone(), &k.script, k, None)?;
+                // Shown in its own chain's format (a host-supplied key may name
+                // its address in another's: check_key_address took any).
+                let root: [u8; 33] = pk.as_slice().try_into().map_err(|_| Error::Env("bitcoin key is not 33 bytes".into()))?;
+                let ccb: [u8; 32] = cc.as_deref().and_then(|c| c.try_into().ok()).ok_or_else(|| Error::Env("bitcoin key has no 32-byte chain code".into()))?;
+                let address = bitcoin_display_address(k.coin_type, &root, &ccb, &k.script).map_err(|e| Error::Env(format!("key {}: {e}", k.path)))?;
+                push(env, "bitcoin", "secp256k1", k.path.clone(), &pk, cc.as_deref(), address, &k.script, k, None)?;
             }
             chain @ ("ethereum" | "tron") => {
                 let address = |l: &[u8]| if chain == "tron" { crate::hdderive::tron_address(l) } else { crate::hdderive::evm_address(l) }.map_err(|e| Error::Env(e.to_string()));
@@ -741,7 +763,7 @@ const BITCOIN_NETWORKS: &[&str] = &["bitcoin", "litecoin", "monacoin", "dogecoin
 
 /// Refuse a key whose `address` is not the one its `pubkey` derives (see
 /// [`DiscoveredKey::address`] for which address that is per chain).
-fn check_key_address(env: &Env, k: &DiscoveredKey) -> Result<()> {
+fn check_key_address(k: &DiscoveredKey) -> Result<()> {
     let bad = |why: &str| Error::Env(format!("key {} ({}): {why}", k.path, k.chain));
     let mismatch = |expected: &str| bad(&format!("address {} does not match its public key ({expected})", k.address));
     let pk = super::unhex(&k.pubkey)?;
@@ -753,7 +775,7 @@ fn check_key_address(env: &Env, k: &DiscoveredKey) -> Result<()> {
             let root = secp()?;
             let cc = cc32(cc.as_deref().ok_or_else(|| bad("no chain code (need an account extended key)"))?)?;
             let child = crate::hdderive::derive_pub(&root, &cc, &[0, 0]).map_err(|e| bad(&e.to_string()))?;
-            let current = bitcoin_display_address(env, &root, &cc, &k.script).ok();
+            let current = bitcoin_display_address(k.coin_type, &root, &cc, &k.script).ok();
             let matches = current.as_deref() == Some(k.address.as_str())
                 || BITCOIN_NETWORKS.iter().any(|n| crate::bitcoin::address_for(&child, &k.script, n).is_ok_and(|a| a == k.address));
             if !matches {

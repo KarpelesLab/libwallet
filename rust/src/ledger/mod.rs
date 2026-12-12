@@ -565,7 +565,8 @@ pub async fn sign_bitcoin<T: Transport>(env: &Env, device: &Device<T>, account: 
         return Err(bad("the Ledger Bitcoin app signs for bitcoin only"));
     }
     let (kind, key) = btc_policy(account, info)?;
-    let rpc = rpc_for(env, params, "bitcoin")?;
+    // The Bitcoin node, also when the current network is another chain's.
+    let (_, rpc) = crate::handlers::airgap::bitcoin_chain_and_rpc(env, params, account, &tx)?;
 
     if tx.get("UTXOs").and_then(Value::as_array).map_or(true, |a| a.is_empty()) {
         let url = rpc.as_deref().ok_or_else(|| bad("no node: pass Transaction.UTXOs, or a Network to discover them"))?;

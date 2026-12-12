@@ -153,5 +153,7 @@ fn import_keys(env: &Env, params: &Value) -> ApiResult {
     if opts.wallet.is_none() {
         env.broadcast(&crate::response::event("wallet:created", json!({ "id": imported.wallet.id, "protocol": "catcard", "imported": true })));
     }
-    Ok(serde_json::to_value(&imported).map_err(ApiError::internal)?)
+    let mut j = serde_json::to_value(&imported).map_err(ApiError::internal)?;
+    super::account::with_account_chains(env, &mut j);
+    Ok(j)
 }

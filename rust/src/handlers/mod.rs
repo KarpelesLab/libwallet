@@ -139,6 +139,67 @@ pub(crate) fn resolve_rpc_for_kind(env: &Env, params: &Value, kind: &str) -> Res
     network_for_kind(env, params, kind)?.resolved_rpc().map_err(ApiError::internal)
 }
 
+/// The Bitcoin-family network a request on the bitcoin `account` runs on:
+///
+/// - the `Network` param when given (a network id or `bitcoin.<chainId>`);
+/// - else `chain`, a transaction's `ChainId`;
+/// - else the account's own chain, for an account whose keys are for one
+///   chain only ([`Account::bitcoin_chain`](crate::models::account::Account::bitcoin_chain):
+///   a signer's Litecoin or Dogecoin account);
+/// - else `fallback` (the current / default network, as the caller reads it).
+///
+/// A `Network` and a `chain` that disagree, or either naming another chain
+/// than the account's own, are refused: the lookup would otherwise ask one
+/// chain's node about another chain's coins.
+pub(crate) fn bitcoin_network_for(
+    env: &Env,
+    params: &Value,
+    account: &crate::models::account::Account,
+    chain: Option<&str>,
+    fallback: impl FnOnce() -> Result<crate::models::network::Network, ApiError>,
+) -> Result<crate::models::network::Network, ApiError> {
+    let chain = chain.filter(|c| !c.is_empty());
+    let own = account.bitcoin_chain(env);
+    let net = match params.get("Network").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+        Some(id) => {
+            let net = crate::models::network::fetch(env, &network_ref(env, id))
+                .map_err(ApiError::internal)?
+                .ok_or_else(|| ApiError::new(404, format!("network {id} not found")))?;
+            if net.kind != "bitcoin" {
+                return Err(ApiError::new(400, format!("requested network is {}, not bitcoin ({id})", net.kind)));
+            }
+            if let Some(c) = chain.filter(|c| *c != net.chain_id) {
+                return Err(ApiError::new(400, format!("Transaction.ChainId {c} is not the network's chain ({})", net.chain_id)));
+            }
+            net
+        }
+        None => match chain.or(own.map(|(id, _)| id)) {
+            Some(c) => crate::models::network::fetch(env, &network_ref(env, &format!("bitcoin.{c}")))
+                .map_err(ApiError::internal)?
+                .ok_or_else(|| ApiError::new(400, format!("no network for the bitcoin-family chain {c}")))?,
+            None => fallback()?,
+        },
+    };
+    if let Some((id, name)) = own.filter(|(id, _)| *id != net.chain_id) {
+        return Err(ApiError::new(
+            400,
+            format!("account {} holds the signer's {name} key ({}): it has no coins on {}, only on {id}", account.id, account.path, net.chain_id),
+        ));
+    }
+    Ok(net)
+}
+
+/// The node for a Bitcoin-family `net`: the `RPC` param (checked like a
+/// stored one), else the network's own ([`Network::resolved_rpc`](crate::models::network::Network::resolved_rpc)),
+/// which refuses a chain no node serves.
+pub(crate) fn bitcoin_rpc_for(params: &Value, net: &crate::models::network::Network) -> Result<String, ApiError> {
+    if let Some(url) = params.get("RPC").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+        crate::models::network::validate_rpc_url(url).map_err(|e| ApiError::new(400, e.to_string()))?;
+        return Ok(url.to_owned());
+    }
+    net.resolved_rpc().map_err(|e| ApiError::new(400, e.to_string()))
+}
+
 /// Canonicalise a client network reference: a "<type>.<chainId>" key whose
 /// deterministic `net-…` row is stored maps to that row (so its configured RPC
 /// applies); anything else (a `net-…` id, an unstored key) passes through.

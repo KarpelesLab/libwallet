@@ -543,6 +543,7 @@ fn import_then_sign_bitcoin_via_psbt() {
     let done = request(h, &format!(r#"{{"path":"Airgap:submitSignature","params":{{"DecoderId":"{dec_id}","RequestId":"{rid}","Broadcast":true,"RPC":"{node}"}}}}"#));
     assert_eq!(done["result"], "success", "{done}");
     assert_eq!(done["data"]["chain"], "bitcoin");
+    assert_eq!(done["data"]["chainId"], "bitcoin");
     assert_eq!(done["data"]["broadcast"], "deadbeef");
     let raw = libwallet::airgap::unhex(done["data"]["raw"].as_str().unwrap()).unwrap();
     let tx = outscript::btctx::BtcTx::from_bytes(&raw).unwrap();
@@ -1133,24 +1134,31 @@ fn a_chain_is_not_signed_with_another_chains_account() {
     LibwalletDestroy(h);
 }
 
-/// Dogecoin has no segwit: a segwit account of coin type 3, or a segwit input
-/// on the Dogecoin account, is refused.
+/// Dogecoin has no segwit: a segwit key of coin type 3 has no Dogecoin
+/// address, so it is not imported (it used to be, under a Bitcoin `bc1…`
+/// address); a segwit input on the Dogecoin account is refused.
 #[test]
 fn dogecoin_is_signed_with_p2pkh_only() {
     let doge_to = addr_on("p2pkh", "dogecoin");
-    let r = {
+    {
         let h = new_env();
-        let imported = import_accounts(h, &["m/84'/3'/0'"]);
-        let id = account_at(&imported, "m/84'/3'/0'");
-        let r = request(h, &serde_json::json!({ "path": "Airgap:signRequest", "params": { "Account": id, "Offline": true, "Transaction": {
-            "ChainId": "dogecoin", "To": doge_to, "Amount": 5_000_000, "FeeRate": 1,
-            "UTXOs": [{ "txo": format!("{}:1", "11".repeat(32)), "amount_sats": 10_000_000, "path": "m/0/0" }],
-        } } }).to_string());
+        let frames = {
+            let seed = seed();
+            let p = "m/84'/3'/0'";
+            let (_, cc) = libwallet::hdderive::derive_secp_privkey_and_chaincode(&seed, p).unwrap();
+            let key = libwallet::hdderive::derive_pubkey_for_path(&seed, "secp256k1", p).unwrap();
+            let k = HdKey { key_data: key, chain_code: Some(cc), origin: Some(KeyPath { components: KeyPath::parse(p).unwrap().components, source_fingerprint: Some(XFP), depth: None }), ..Default::default() };
+            let m = MultiAccounts { master_fingerprint: XFP, keys: vec![k], device: Some("Keystone 3 Pro".into()), device_id: Some("TEST-2".into()), version: Some("1.0".into()) };
+            ur_parts(registry::UR_MULTI_ACCOUNTS, &cbor::to_bytes(&m.to_cbor()).unwrap(), None, None).unwrap()
+        };
+        let parsed = request(h, &serde_json::json!({ "path": "Airgap:parseKeys", "params": { "Parts": frames } }).to_string());
+        assert_eq!(parsed["result"], "success", "{parsed}");
+        let key = &parsed["data"]["keys"][0];
+        assert_eq!(key["chain"], "unsupported", "{parsed}");
+        assert!(key["reason"].as_str().unwrap().contains("cannot derive"), "{parsed}");
+        assert!(key["address"].as_str().unwrap().is_empty(), "{parsed}");
         LibwalletDestroy(h);
-        r
-    };
-    assert_eq!(r["result"], "error", "{r}");
-    assert!(r["error"].as_str().unwrap().contains("no segwit"), "{r}");
+    }
 
     let h = new_env();
     let imported = import_accounts(h, &[DOGE_ACCOUNT]);
@@ -1161,6 +1169,57 @@ fn dogecoin_is_signed_with_p2pkh_only() {
     } } }).to_string());
     assert_eq!(r["result"], "error", "{r}");
     assert!(r["error"].as_str().unwrap().contains("no segwit"), "{r}");
+    LibwalletDestroy(h);
+}
+
+/// The signer's Litecoin account, asked to sign with no `ChainId` while
+/// Bitcoin is the current network: the request is for Litecoin (its coins
+/// were asked of the node for Litecoin), it shows its Litecoin address, the
+/// signed transaction says it is Litecoin's, and naming Bitcoin is refused.
+#[test]
+fn litecoin_account_requests_are_for_litecoin() {
+    use outscript::psbt::Psbt;
+    let h = new_env();
+    let imported = import_accounts(h, &[BTC_ACCOUNT, LTC_ACCOUNT]);
+    let id = account_at(&imported, LTC_ACCOUNT);
+    let ltc = imported["accounts"].as_array().unwrap().iter().find(|a| a["Id"] == id.as_str()).unwrap();
+    assert_eq!(ltc["Chain"], "litecoin", "{ltc}");
+    assert_eq!(ltc["Address"], addr_at("m/49'/2'/0'/0/0", "p2sh:p2wpkh", "litecoin"));
+    let set = request(h, &serde_json::json!({ "path": "Network:setCurrent", "params": { "Id": "bitcoin.bitcoin" } }).to_string());
+    let _ = set; // (the current network does not decide the chain either way)
+
+    let utxos = r#"{"assets":[{"asset":"NATIVE","txo":[{"txo":"1111111111111111111111111111111111111111111111111111111111111111:0","amt":"0.00100000","path":"m/0/0","script":"p2sh:p2wpkh"}]}]}"#;
+    let node = mock_rpc_dispatch(vec![("modchain_assets", utxos.into()), ("sendrawtransaction", r#""feedface""#.into())]);
+    let to = addr_on("p2wpkh", "litecoin");
+    let req = request(h, &serde_json::json!({ "path": "Airgap:signRequest", "params": { "Account": id, "RPC": node, "Transaction": { "To": to, "Amount": 50_000, "FeeRate": 1 } } }).to_string());
+    assert_eq!(req["result"], "success", "{req}");
+    assert_eq!(req["data"]["payload"]["summary"]["chainId"], "litecoin", "{req}");
+    let rid = req["data"]["request_id"].as_str().unwrap().to_owned();
+    let unsigned = base64::engine::general_purpose::STANDARD.decode(req["data"]["payload"]["psbt"].as_str().unwrap()).unwrap();
+    let k = libwallet::hdderive::derive_privkey_from_seed(&seed(), "secp256k1", "m/49'/2'/0'/0/0").unwrap();
+    let sk = outscript::crypto::secp256k1::SecpPrivateKey::from_bytes(&k).unwrap();
+    let (signed, count) = Psbt::parse(&unsigned).unwrap().sign_to_vec(&sk).unwrap();
+    assert_eq!(count, 1);
+    let frames = ur_parts(registry::UR_PSBT, &registry::psbt_to_cbor(&signed), None, None).unwrap();
+    let done = request(h, &serde_json::json!({ "path": "Airgap:submitSignature", "params": { "Parts": frames, "RequestId": rid, "Broadcast": true, "RPC": node } }).to_string());
+    assert_eq!(done["result"], "success", "{done}");
+    assert_eq!(done["data"]["chain"], "bitcoin");
+    assert_eq!(done["data"]["chainId"], "litecoin");
+    assert_eq!(done["data"]["broadcast"], "feedface");
+
+    // A Bitcoin request, or the Bitcoin network, with the Litecoin account.
+    let r = request(h, &serde_json::json!({ "path": "Airgap:signRequest", "params": { "Account": id, "Network": "bitcoin.bitcoin", "Transaction": { "To": to, "Amount": 50_000, "FeeRate": 1 } } }).to_string());
+    assert_eq!(r["result"], "error", "{r}");
+    assert!(r["error"].as_str().unwrap().contains("Litecoin"), "{r}");
+    let r = request(h, &serde_json::json!({ "path": "Airgap:signRequest", "params": { "Account": id, "Transaction": { "ChainId": "bitcoin", "To": addr_on("p2wpkh", "bitcoin"), "Amount": 50_000, "FeeRate": 1 } } }).to_string());
+    assert_eq!(r["result"], "error", "{r}");
+    // Offline, with no ChainId: built for Litecoin, the account's chain.
+    let r = request(h, &serde_json::json!({ "path": "Airgap:signRequest", "params": { "Account": id, "Offline": true, "Transaction": {
+        "To": to, "Amount": 50_000, "FeeRate": 1,
+        "UTXOs": [{ "txo": format!("{}:1", "22".repeat(32)), "amount_sats": 100_000, "path": "m/0/0" }],
+    } } }).to_string());
+    assert_eq!(r["result"], "success", "{r}");
+    assert_eq!(r["data"]["payload"]["summary"]["chainId"], "litecoin", "{r}");
     LibwalletDestroy(h);
 }
 
