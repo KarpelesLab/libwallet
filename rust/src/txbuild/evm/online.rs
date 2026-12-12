@@ -271,7 +271,9 @@ pub(crate) async fn fill_from(from: &str, spec: &EvmTxSpec, rpc: &str) -> Result
                     filled.extend(["maxFeePerGas", "maxPriorityFeePerGas"]);
                 }
             }
-            spec.tx_type.get_or_insert(TxKind::Eip1559);
+            // eip1559, or the blob / set-code type the fields call for
+            let kind = spec.kind().filter(|k| k.dynamic_fee()).unwrap_or(TxKind::Eip1559);
+            spec.tx_type.get_or_insert(kind);
         } else {
             spec.gas_price = Some(fees.gas_price);
             filled.push("gasPrice");

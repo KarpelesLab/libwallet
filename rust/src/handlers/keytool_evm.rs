@@ -689,6 +689,102 @@ mod tests {
         ok("close", json!({ "Session": s }));
     }
 
+    // EIP-7702 through the request API: the confirmation flags, the
+    // authority bound to the key, the lone authorization for a sponsor.
+    #[test]
+    fn set_code_needs_the_confirmation_flags() {
+        let (s, id, address) = session_with("4646464646464646464646464646464646464646464646464646464646464646");
+        let delegate = "0x69e6bd1c4082403fc7917a61f6216552fc1a541d";
+        let tx = |auth: Value| {
+            json!({ "key": id, "chainId": 1, "nonce": 7, "gas": 100000, "maxFeePerGas": "1000000000", "maxPriorityFeePerGas": "1",
+                    "to": address, "authorizationList": [auth] })
+        };
+        let auth = json!({ "chainId": 1, "address": delegate, "key": address });
+        let e = call("evmSign", json!({ "Session": s, "Tx": tx(auth.clone()) })).unwrap_err();
+        assert!(e.contains("ConfirmDelegation"), "{e}");
+        // a string "true" is no confirmation
+        assert!(call("evmSign", json!({ "Session": s, "Tx": tx(auth.clone()), "ConfirmDelegation": "true" })).is_err());
+        let out = ok("evmSign", json!({ "Session": s, "Tx": tx(auth.clone()), "ConfirmDelegation": true }));
+        assert_eq!(out["Signed"]["type"], "eip7702");
+        assert_eq!(out["Tx"]["authorizationList"][0]["key"], id);
+        assert_eq!(out["Tx"]["authorizationList"][0]["authority"], address);
+        let a = &out["Preview"]["authorizations"][0];
+        assert_eq!((a["authority"].clone(), a["nonce"].clone(), a["signed"].clone()), (json!(address), json!(8), json!(true)));
+        assert!(out["Preview"]["warnings"].as_array().unwrap().iter().any(|w| w["code"] == "delegation"));
+        // the unsigned spec previews, and prepare refuses to leave it unsigned
+        let pv = ok("evmPreview", json!({ "Session": s, "Tx": tx(auth.clone()) }));
+        assert_eq!(pv["Preview"]["authorizations"][0]["signed"], false);
+        assert!(call("evmPrepare", json!({ "Session": s, "Tx": tx(auth.clone()) })).unwrap_err().contains("evmSign"));
+        // another expected authority is refused
+        let mut other = auth.clone();
+        other["authority"] = json!("0x3535353535353535353535353535353535353535");
+        assert!(call("evmSign", json!({ "Session": s, "Tx": tx(other), "ConfirmDelegation": true })).unwrap_err().contains("expected authority"));
+        // every chain: its own flag
+        let mut any = auth.clone();
+        any["chainId"] = json!(0);
+        assert!(call("evmSign", json!({ "Session": s, "Tx": tx(any.clone()), "ConfirmDelegation": true })).unwrap_err().contains("ConfirmAnyChain"));
+        ok("evmSign", json!({ "Session": s, "Tx": tx(any), "ConfirmDelegation": true, "ConfirmAnyChain": true }));
+
+        // a lone authorization, for a sponsor
+        let lone = json!({ "Session": s, "Key": id, "Authorization": { "chainId": 1, "address": delegate, "nonce": 0 } });
+        assert!(call("evmSignAuthorization", lone.clone()).unwrap_err().contains("ConfirmDelegation"));
+        let mut confirmed = lone.clone();
+        confirmed["ConfirmDelegation"] = json!(true);
+        let signed = ok("evmSignAuthorization", confirmed);
+        assert_eq!(signed["Authority"], address);
+        assert_eq!(signed["Revocation"], false);
+        assert_eq!(signed["Warnings"][0]["code"], "delegation");
+        // which a sponsor carries as is (here an offline spec, no key)
+        let mut sponsored = tx(signed["Authorization"].clone());
+        sponsored.as_object_mut().unwrap().remove("key");
+        let p = ok("evmPrepare", json!({ "Tx": sponsored }));
+        assert_eq!(p["Unsigned"]["type"], "eip7702");
+        assert_eq!(p["Preview"]["authorizations"][0]["authority"], address);
+        // revoking needs no confirmation
+        let revoke = ok("evmSignAuthorization", json!({ "Session": s, "Key": id, "Authorization": { "chainId": 1, "address": "0x0000000000000000000000000000000000000000", "nonce": 1 } }));
+        assert_eq!(revoke["Revocation"], true);
+        assert!(call("evmSignAuthorization", json!({ "Session": s, "Key": id, "Authorization": { "chainId": 1, "address": delegate, "nonce": 0, "key": "x" }, "ConfirmDelegation": true })).is_err());
+        ok("close", json!({ "Session": s }));
+    }
+
+    #[test]
+    fn fill_completes_a_delegation_and_a_blob_transaction() {
+        use crate::txbuild::evm::online::tests::mock;
+        let (s, id, address) = session_with("4646464646464646464646464646464646464646464646464646464646464646");
+        let (url, seen) = mock(vec![
+            ("eth_chainId", json!("0x1")),
+            ("eth_getTransactionCount", json!("0x9")),
+            ("eth_gasPrice", json!("0x3b9aca00")),
+            ("eth_feeHistory", json!({"baseFeePerGas": ["0x3b9aca00"], "reward": [["0x5"]]})),
+            ("eth_estimateGas", json!("0x7530")),
+            ("eth_getBalance", json!("0xde0b6b3a7640000")),
+            ("eth_blobBaseFee", json!("0x10")),
+        ]);
+        let delegate = "0x69e6bd1c4082403fc7917a61f6216552fc1a541d";
+        let tx = json!({ "key": id, "chainId": 1, "to": "0x3535353535353535353535353535353535353535",
+                         "authorizationList": [{ "chainId": 1, "address": delegate, "key": id }] });
+        let out = ok("evmSign", json!({ "Session": s, "Tx": tx, "Fill": true, "Rpc": url, "ConfirmDelegation": true }));
+        assert_eq!(out["Tx"]["nonce"], 9);
+        assert_eq!(out["Tx"]["authorizationList"][0]["nonce"], 10, "the sender's own: nonce + 1");
+        assert_eq!(out["Signed"]["type"], "eip7702");
+        let est = seen.lock().unwrap().iter().find(|r| r["method"] == "eth_estimateGas").cloned().unwrap();
+        assert_eq!(est["params"][0]["authorizationList"][0]["address"], delegate);
+        // a call into the account being delegated cannot be estimated
+        let mut self_call = tx.clone();
+        self_call["to"] = json!(address);
+        assert!(call("evmFill", json!({ "Session": s, "Tx": self_call, "Rpc": url })).unwrap_err().contains("set the gas limit"));
+
+        let blob = json!({ "key": id, "chainId": 1, "to": "0x3535353535353535353535353535353535353535",
+                           "blobVersionedHashes": ["0x012a14620978049bf8f016dc98f214d0361f37422aa3fa5fe3b32ddb587f782c"] });
+        let f = ok("evmFill", json!({ "Session": s, "Tx": blob, "Rpc": url }));
+        assert_eq!(f["Tx"]["maxFeePerBlobGas"], "32");
+        assert_eq!(f["Tx"]["type"], "eip4844");
+        assert!(f["Filled"].as_array().unwrap().contains(&json!("maxFeePerBlobGas")));
+        // broadcasting a blob transaction needs its sidecar
+        assert!(call("evmSign", json!({ "Session": s, "Tx": f["Tx"], "Broadcast": true, "Rpc": url })).unwrap_err().contains("BlobSidecar"));
+        ok("close", json!({ "Session": s }));
+    }
+
     #[test]
     fn default_rpcs_from_the_chain_registry() {
         let out = ok("evmDefaultRpc", json!({ "ChainIds": [1, "10", 999_999_999_999u64] }));
