@@ -301,6 +301,12 @@ pub trait RelayTransport {
     fn send_text(&mut self, text: &str) -> Result<()>;
     /// Receive the next text frame, or `None` if none is available / closed.
     fn recv_text(&mut self) -> Result<Option<String>>;
+    /// Whether the connection is gone for good (closed by the peer, reset, or
+    /// a failed read or write), so the owner should dial a new one. Transports
+    /// that cannot tell answer `false`.
+    fn is_closed(&self) -> bool {
+        false
+    }
 }
 
 /// A JSON-RPC relay client over a [`RelayTransport`] (Go `RelayClient`): assigns
@@ -349,6 +355,12 @@ impl<T: RelayTransport> RelayClient<T> {
         Ok(Some(frame))
     }
 
+    /// Whether the underlying connection is gone (see
+    /// [`RelayTransport::is_closed`]).
+    pub fn is_closed(&self) -> bool {
+        self.transport.is_closed()
+    }
+
     /// Consume the client, returning the underlying transport.
     pub fn into_transport(self) -> T {
         self.transport
@@ -362,11 +374,14 @@ impl<T: RelayTransport> RelayClient<T> {
 /// instead of blocking.
 pub struct WsTransport<S: std::io::Read + std::io::Write> {
     socket: tungstenite::WebSocket<S>,
+    /// Set once a read or write failed for a reason other than "no data yet",
+    /// or the peer sent a Close frame: the socket is not used again.
+    closed: bool,
 }
 
 impl<S: std::io::Read + std::io::Write> WsTransport<S> {
     pub fn new(socket: tungstenite::WebSocket<S>) -> Self {
-        WsTransport { socket }
+        WsTransport { socket, closed: false }
     }
 }
 
@@ -378,6 +393,9 @@ impl RelayTransport for Box<dyn RelayTransport + Send> {
     }
     fn recv_text(&mut self) -> Result<Option<String>> {
         (**self).recv_text()
+    }
+    fn is_closed(&self) -> bool {
+        (**self).is_closed()
     }
 }
 
@@ -720,6 +738,50 @@ pub fn connect_relay(
     Ok(WsTransport::new(socket))
 }
 
+/// Dials a new relay connection: what the WalletConnect reader calls to
+/// reconnect after the relay dropped the previous one.
+pub type RelayDialer = std::sync::Arc<dyn Fn() -> Result<Box<dyn RelayTransport + Send>> + Send + Sync>;
+
+/// A [`RelayDialer`] for `relay_url`. With `auth` (`project id`, client key)
+/// every dial builds a fresh [`authenticated_relay_url`]: a new JWT with a
+/// new `sub` nonce and `iat`, so a reconnect never replays a token and never
+/// presents one past its `exp`. The client key is the same on every dial,
+/// so the relay sees the same client id. Without `auth` the URL is dialled
+/// bare. `roots` is as for [`connect_relay`].
+pub fn relay_dialer(
+    relay_url: &str,
+    auth: Option<(String, purecrypto::ec::ed25519::Ed25519PrivateKey)>,
+    roots: Option<rsurl::tls::RootCertStore>,
+) -> RelayDialer {
+    let base = relay_url.to_owned();
+    std::sync::Arc::new(move || {
+        let url = match &auth {
+            Some((project_id, key)) => authenticated_relay_url(&base, project_id, key)?,
+            None => base.clone(),
+        };
+        let t = connect_relay(&url, roots.clone())?;
+        Ok(Box::new(t) as Box<dyn RelayTransport + Send>)
+    })
+}
+
+/// First reconnect delay, before jitter.
+pub const RECONNECT_BASE_DELAY: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Longest delay between two reconnect attempts, before jitter.
+pub const RECONNECT_MAX_DELAY: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// The wait before reconnect attempt `attempt` (1-based): exponential from
+/// [`RECONNECT_BASE_DELAY`], doubling per attempt, capped at
+/// [`RECONNECT_MAX_DELAY`], then jittered to between half and all of that
+/// (`jitter` in `[0, 1)`), so wallets dropped together by a relay restart do
+/// not all come back in the same instant.
+pub fn reconnect_delay(attempt: u32, jitter: f64) -> std::time::Duration {
+    let exp = attempt.saturating_sub(1).min(16);
+    let full = RECONNECT_BASE_DELAY.saturating_mul(1u32 << exp).min(RECONNECT_MAX_DELAY);
+    let jitter = if jitter.is_finite() { jitter.clamp(0.0, 1.0) } else { 0.0 };
+    full / 2 + full.mul_f64(jitter / 2.0)
+}
+
 /// Connect to a plain `ws://` relay. Kept for callers that only dial local or
 /// test relays; [`connect_relay`] handles both schemes.
 pub fn connect_ws(url: &str) -> Result<WsTransport<RelayStream>> {
@@ -731,23 +793,44 @@ pub fn connect_ws(url: &str) -> Result<WsTransport<RelayStream>> {
 
 impl<S: std::io::Read + std::io::Write> RelayTransport for WsTransport<S> {
     fn send_text(&mut self, text: &str) -> Result<()> {
-        self.socket
-            .send(tungstenite::Message::Text(text.into()))
-            .map_err(|e| Error::Env(format!("ws send: {e}")))
+        if self.closed {
+            return Err(Error::Env("ws send: relay connection closed".into()));
+        }
+        self.socket.send(tungstenite::Message::Text(text.into())).map_err(|e| {
+            self.closed = true;
+            Error::Env(format!("ws send: {e}"))
+        })
     }
 
     fn recv_text(&mut self) -> Result<Option<String>> {
+        if self.closed {
+            return Err(Error::Env("ws read: relay connection closed".into()));
+        }
         match self.socket.read() {
             Ok(tungstenite::Message::Text(t)) => Ok(Some(t.as_str().to_owned())),
-            Ok(_) => Ok(None), // ping/pong/binary/close — no payload for the client
+            Ok(tungstenite::Message::Close(_)) => {
+                // tungstenite has queued the closing reply; nothing more will
+                // arrive on this connection.
+                self.closed = true;
+                let _ = self.socket.flush();
+                Ok(None)
+            }
+            Ok(_) => Ok(None), // ping/pong/binary — no payload for the client
             // No bytes within the read timeout (or on a non-blocking socket).
             Err(tungstenite::Error::Io(e))
                 if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) =>
             {
                 Ok(None)
             }
-            Err(e) => Err(Error::Env(format!("ws read: {e}"))),
+            Err(e) => {
+                self.closed = true;
+                Err(Error::Env(format!("ws read: {e}")))
+            }
         }
+    }
+
+    fn is_closed(&self) -> bool {
+        self.closed
     }
 }
 

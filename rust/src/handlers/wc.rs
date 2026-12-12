@@ -11,7 +11,10 @@ use crate::Env;
 use super::{ApiError, ApiResult};
 
 /// `WalletConnect:start` {ProjectId?, RelayUrl?, RotateClientId?} — connect to
-/// the relay and start the reader thread. Errors if already started.
+/// the relay and start the reader thread. Errors if already started. When the
+/// relay drops the connection it is re-established (fresh auth token, topics
+/// resubscribed) with backoff until `WalletConnect:stop`; `wc:connection`
+/// events report it (see [`crate::Env::wc_start_with_dialer`]).
 ///
 /// - `ProjectId` (WalletConnect Cloud project id; `ProjectID` also accepted):
 ///   the connection authenticates as the relay requires — `projectId` plus an
@@ -45,7 +48,7 @@ pub fn start(env: &Arc<Env>, params: &Value) -> ApiResult {
     if env.wc_manager().is_some() {
         return Err(ApiError::new(400, "walletconnect already started"));
     }
-    let (dial, client_id) = match project_id {
+    let auth = match project_id {
         Some(pid) => {
             crate::walletconnect::validate_project_id(pid).map_err(|e| ApiError::new(400, e.to_string()))?;
             let key = if rotate {
@@ -54,21 +57,26 @@ pub fn start(env: &Arc<Env>, params: &Value) -> ApiResult {
                 crate::wcmanager::relay_client_key(env)
             }
             .map_err(ApiError::internal)?;
-            let url = crate::walletconnect::authenticated_relay_url(base, pid, &key)
+            // Checked now, so a bad URL is a 400 rather than a failed dial.
+            crate::walletconnect::authenticated_relay_url(base, pid, &key)
                 .map_err(|e| ApiError::new(400, e.to_string()))?;
-            (url, Some(crate::walletconnect::relay_client_id(&key)))
+            Some((pid.to_owned(), key))
         }
         None => {
             if rotate {
                 crate::wcmanager::rotate_relay_client_key(env).map_err(ApiError::internal)?;
             }
-            (base.to_owned(), None)
+            None
         }
     };
-    let transport = crate::walletconnect::connect_relay(&dial, None).map_err(ApiError::internal)?;
+    let client_id = auth.as_ref().map(|(_, key)| crate::walletconnect::relay_client_id(key));
+    // The same dialer opens this connection and every reconnection, each with
+    // a freshly signed auth token.
+    let dialer = crate::walletconnect::relay_dialer(base, auth, None);
+    let transport = dialer().map_err(ApiError::internal)?;
     // Sessions that expired while the app was closed lose their connection.
     crate::wcmanager::prune_wc_connections(env).map_err(ApiError::internal)?;
-    env.wc_start(Box::new(transport)).map_err(ApiError::internal)?;
+    env.wc_start_with_dialer(transport, Some(dialer)).map_err(ApiError::internal)?;
     // Sessions approved earlier (before a restart, or on a previous
     // connection) need their topics subscribed on this connection.
     let resubscribed = match env.wc_manager() {
@@ -82,7 +90,8 @@ pub fn start(env: &Arc<Env>, params: &Value) -> ApiResult {
     Ok(serde_json::json!({ "started": true, "relayUrl": base, "clientId": client_id }))
 }
 
-/// `WalletConnect:stop` — disconnect the relay and stop the reader.
+/// `WalletConnect:stop` — disconnect the relay and stop the reader, cancelling
+/// any reconnection in progress.
 pub fn stop(env: &Env) -> ApiResult {
     env.wc_stop();
     Ok(serde_json::json!({ "stopped": true }))

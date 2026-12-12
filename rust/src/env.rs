@@ -334,7 +334,28 @@ impl Env {
     /// the manager over `transport` and spawn a reader thread that pumps inbound
     /// relay frames and broadcasts them to the host. The reader holds a `Weak`
     /// self-reference so it exits when the Env is dropped (or on `wc_stop`).
+    /// A connection started this way is not re-established when it drops; see
+    /// [`Self::wc_start_with_dialer`].
     pub fn wc_start(self: &Arc<Self>, transport: Box<dyn RelayTransport + Send>) -> Result<()> {
+        self.wc_start_with_dialer(transport, None)
+    }
+
+    /// [`Self::wc_start`], and when the relay drops the connection, dial a
+    /// new one with `dialer` (which re-runs the relay auth), resubscribe every
+    /// live topic on it ([`WcManager::reconnect`]) and carry on. Attempts are
+    /// spaced by [`crate::walletconnect::reconnect_delay`] (jittered
+    /// exponential backoff, capped) and go on until one succeeds or
+    /// [`Self::wc_stop`] is called, which also abandons a dial in flight.
+    ///
+    /// The host is told through `wc:connection` events: `{state: "connected",
+    /// attempt}` on start (attempt 0) and after a reconnect (the attempt that
+    /// succeeded), `{state: "reconnecting", attempt, delayMs}` before each
+    /// attempt, and `{state: "stopped", attempt: 0}` from `wc_stop`.
+    pub fn wc_start_with_dialer(
+        self: &Arc<Self>,
+        transport: Box<dyn RelayTransport + Send>,
+        dialer: Option<crate::walletconnect::RelayDialer>,
+    ) -> Result<()> {
         let mut guard = self.wc.lock().unwrap();
         if guard.is_some() {
             return Err(Error::Env("walletconnect already started".into()));
@@ -344,31 +365,54 @@ impl Env {
         let weak: Weak<Env> = Arc::downgrade(self);
         let (mgr, stop2) = (manager.clone(), stop.clone());
         let reader = std::thread::spawn(move || {
+            // Attempts since the connection was last stable: a relay that
+            // accepts and then drops at once keeps backing off.
+            let mut attempts: u32 = 0;
+            let mut up_since = std::time::Instant::now();
             while !stop2.load(Ordering::SeqCst) {
                 let env = match weak.upgrade() {
                     Some(e) => e,
                     None => break,
                 };
-                let got = mgr.lock().unwrap().pump(&env);
+                let (got, closed) = {
+                    let mut m = mgr.lock().unwrap();
+                    let got = m.pump(&env);
+                    (got, m.transport_closed())
+                };
                 if let Ok(Some((topic, msg))) = got {
                     env.broadcast(&crate::wcmanager::inbound_event_for(&env, &topic, &msg));
                 }
                 drop(env);
+                if closed {
+                    if let Some(dialer) = &dialer {
+                        if up_since.elapsed() >= WC_STABLE_CONNECTION {
+                            attempts = 0;
+                        }
+                        attempts = wc_reconnect(&weak, &mgr, &stop2, dialer, attempts);
+                        up_since = std::time::Instant::now();
+                        continue;
+                    }
+                }
                 std::thread::sleep(Duration::from_millis(50));
             }
         });
         *guard = Some(WcRuntime { manager, stop, reader: Some(reader) });
+        drop(guard);
+        self.broadcast(&wc_connection_event("connected", 0, None));
         Ok(())
     }
 
     /// Stop the WalletConnect connection and join its reader (`WalletConnect:stop`;
-    /// also called on Destroy).
+    /// also called on Destroy). Cancels any reconnection in progress, and
+    /// emits `wc:connection {state: "stopped"}` when a connection was running.
     pub fn wc_stop(&self) {
-        if let Some(mut rt) = self.wc.lock().unwrap().take() {
+        let rt = self.wc.lock().unwrap().take();
+        if let Some(mut rt) = rt {
             rt.stop.store(true, Ordering::SeqCst);
             if let Some(h) = rt.reader.take() {
                 let _ = h.join();
             }
+            self.broadcast(&wc_connection_event("stopped", 0, None));
         }
     }
 
@@ -376,6 +420,94 @@ impl Env {
     /// endpoints.
     pub fn wc_manager(&self) -> Option<Arc<Mutex<BoxedWcManager>>> {
         self.wc.lock().unwrap().as_ref().map(|rt| rt.manager.clone())
+    }
+}
+
+/// A relay connection that stayed up this long resets the reconnect backoff.
+#[cfg(not(target_arch = "wasm32"))]
+const WC_STABLE_CONNECTION: Duration = Duration::from_secs(30);
+
+/// A `wc:connection` host event.
+#[cfg(not(target_arch = "wasm32"))]
+fn wc_connection_event(state: &str, attempt: u32, delay: Option<Duration>) -> String {
+    let mut data = serde_json::json!({ "state": state, "attempt": attempt });
+    if let Some(d) = delay {
+        data["delayMs"] = serde_json::json!(d.as_millis() as u64);
+    }
+    crate::response::event("wc:connection", data)
+}
+
+/// Sleep for `d` in short slices; false once `stop` is set (or the Env is
+/// gone), so `wc_stop` never waits out a long backoff.
+#[cfg(not(target_arch = "wasm32"))]
+fn wc_sleep(d: Duration, stop: &AtomicBool, weak: &Weak<Env>) -> bool {
+    let until = std::time::Instant::now() + d;
+    loop {
+        if stop.load(Ordering::SeqCst) || weak.strong_count() == 0 {
+            return false;
+        }
+        let now = std::time::Instant::now();
+        if now >= until {
+            return true;
+        }
+        std::thread::sleep((until - now).min(Duration::from_millis(50)));
+    }
+}
+
+/// Re-establish a dropped relay connection (the reader thread of
+/// [`Env::wc_start_with_dialer`]): back off, dial, swap the new transport in
+/// and resubscribe, until that succeeds or `stop` is set. The dial runs on
+/// its own thread, so a stop during a slow TCP / TLS handshake returns at
+/// once; the abandoned dial's connection is dropped when it completes. The
+/// manager lock is held only to swap the transport in. Attempts are numbered
+/// on from `attempt`; returns the one that succeeded.
+#[cfg(not(target_arch = "wasm32"))]
+fn wc_reconnect(
+    weak: &Weak<Env>,
+    mgr: &Arc<Mutex<BoxedWcManager>>,
+    stop: &AtomicBool,
+    dialer: &crate::walletconnect::RelayDialer,
+    mut attempt: u32,
+) -> u32 {
+    use purecrypto::rng::RngCore;
+    loop {
+        attempt = attempt.saturating_add(1);
+        let jitter = f64::from(purecrypto::rng::OsRng.next_u32()) / (f64::from(u32::MAX) + 1.0);
+        let delay = crate::walletconnect::reconnect_delay(attempt, jitter);
+        match weak.upgrade() {
+            Some(env) => env.broadcast(&wc_connection_event("reconnecting", attempt, Some(delay))),
+            None => return attempt,
+        }
+        if !wc_sleep(delay, stop, weak) {
+            return attempt;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let dial = dialer.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(dial());
+        });
+        let dialed = loop {
+            if stop.load(Ordering::SeqCst) || weak.strong_count() == 0 {
+                return attempt;
+            }
+            match rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(r) => break r,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    break Err(Error::Env("relay dial thread ended".into()))
+                }
+            }
+        };
+        let Ok(transport) = dialed else { continue };
+        let Some(env) = weak.upgrade() else { return attempt };
+        if stop.load(Ordering::SeqCst) {
+            return attempt;
+        }
+        let resubscribed = mgr.lock().unwrap().reconnect(&env, transport);
+        if resubscribed.is_ok() {
+            env.broadcast(&wc_connection_event("connected", attempt, None));
+            return attempt;
+        }
     }
 }
 

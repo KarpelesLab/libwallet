@@ -823,3 +823,245 @@ fn wss_relay_refuses_a_certificate_for_another_host() {
     assert!(err.to_string().contains("TLS"), "{err}");
     let _ = server.join();
 }
+
+// ── Relay reconnection ──────────────────────────────────────────────────────
+
+#[test]
+fn reconnect_delay_is_jittered_exponential_and_capped() {
+    use std::time::Duration;
+    let s = Duration::from_secs;
+    // Between half and all of base·2^(attempt-1).
+    assert_eq!(wc::reconnect_delay(1, 0.0), Duration::from_millis(500));
+    assert_eq!(wc::reconnect_delay(1, 1.0), s(1));
+    assert_eq!(wc::reconnect_delay(2, 0.0), s(1));
+    assert_eq!(wc::reconnect_delay(3, 1.0), s(4));
+    assert_eq!(wc::reconnect_delay(4, 0.5), s(6));
+    // Capped at a minute, however many attempts.
+    for attempt in [7, 8, 30, u32::MAX] {
+        assert_eq!(wc::reconnect_delay(attempt, 1.0), wc::RECONNECT_MAX_DELAY, "{attempt}");
+        assert_eq!(wc::reconnect_delay(attempt, 0.0), wc::RECONNECT_MAX_DELAY / 2, "{attempt}");
+    }
+    // Out-of-range jitter is clamped, never a longer or negative wait.
+    assert_eq!(wc::reconnect_delay(1, 7.0), s(1));
+    assert_eq!(wc::reconnect_delay(1, -1.0), Duration::from_millis(500));
+    assert_eq!(wc::reconnect_delay(1, f64::NAN), Duration::from_millis(500));
+}
+
+/// End to end through the FFI: `WalletConnect:start` against a local relay
+/// that drops the wallet's connection server-side, first with a Close frame,
+/// then by closing the socket without a closing handshake. Each time the
+/// wallet dials again with a freshly signed auth token (same client id, new
+/// `sub`), resubscribes the stored active session, and reports
+/// `wc:connection` events. `stop()` while a reconnect is pending cancels it.
+mod reconnect {
+    use std::ffi::{CStr, CString};
+    use std::os::raw::c_char;
+    use std::sync::mpsc::{channel, Receiver, Sender};
+    use std::time::{Duration, Instant};
+
+    use libwallet::{
+        EventCallback, LibwalletDestroy, LibwalletFree, LibwalletInit, LibwalletRequest, LibwalletSetEventCallback,
+        ResponseCallback,
+    };
+
+    use super::{query_param, verify_relay_jwt};
+
+    extern "C" fn capture(resp: *const c_char, user_data: usize) {
+        let json = unsafe { CStr::from_ptr(resp) }.to_str().unwrap().to_owned();
+        LibwalletFree(resp as *mut c_char);
+        let tx = unsafe { &*(user_data as *const Sender<String>) };
+        let _ = tx.send(json);
+    }
+
+    fn request(h: usize, body: &str) -> serde_json::Value {
+        let (tx, rx) = channel::<String>();
+        let ud = Box::into_raw(Box::new(tx));
+        let req = CString::new(body).unwrap();
+        LibwalletRequest(h, req.as_ptr(), Some(capture as ResponseCallback), ud as usize);
+        let json = rx.recv_timeout(Duration::from_secs(30)).expect("callback fired");
+        drop(unsafe { Box::from_raw(ud) });
+        serde_json::from_str(&json).unwrap()
+    }
+
+    /// What the test relay saw.
+    #[derive(Debug)]
+    enum Seen {
+        /// Connection `n` (1-based) upgraded on this URI.
+        Connect(usize, String),
+        /// A text frame on connection `n`.
+        Frame(usize, String),
+    }
+
+    /// How the relay treats connection `n` once it has seen the first
+    /// subscribe on it.
+    fn drop_mode(n: usize) -> Option<&'static str> {
+        match n {
+            1 => Some("close-frame"),
+            2 => Some("reset"),
+            3 => Some("close-frame"),
+            _ => None,
+        }
+    }
+
+    fn test_relay() -> (String, Receiver<Seen>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            for (i, stream) in listener.incoming().flatten().enumerate() {
+                let n = i + 1;
+                let tx = tx.clone();
+                std::thread::spawn(move || {
+                    let tx2 = tx.clone();
+                    let ws = tungstenite::accept_hdr(stream, move |req: &tungstenite::handshake::server::Request, resp| {
+                        let _ = tx2.send(Seen::Connect(n, req.uri().to_string()));
+                        Ok(resp)
+                    });
+                    let Ok(mut ws) = ws else { return };
+                    while let Ok(msg) = ws.read() {
+                        let Ok(text) = msg.into_text() else { continue };
+                        let subscribe = text.contains("irn_subscribe");
+                        let _ = tx.send(Seen::Frame(n, text.to_string()));
+                        if !subscribe {
+                            continue;
+                        }
+                        match drop_mode(n) {
+                            Some("close-frame") => {
+                                let _ = ws.close(None);
+                                while ws.read().is_ok() {}
+                                return;
+                            }
+                            // Drop the socket without a closing handshake.
+                            Some(_) => return,
+                            None => {}
+                        }
+                    }
+                });
+            }
+        });
+        (format!("ws://{addr}"), rx)
+    }
+
+    extern "C" fn capture_event(json: *const c_char, user_data: usize) {
+        let s = unsafe { CStr::from_ptr(json) }.to_str().unwrap().to_owned();
+        LibwalletFree(json as *mut c_char);
+        let tx = unsafe { &*(user_data as *const Sender<String>) };
+        let _ = tx.send(s);
+    }
+
+    /// The next `wc:connection` event's data.
+    fn next_connection_event(erx: &Receiver<String>) -> serde_json::Value {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while Instant::now() < deadline {
+            let ev = erx.recv_timeout(Duration::from_secs(15)).expect("a wc:connection event");
+            let v: serde_json::Value = serde_json::from_str(&ev).unwrap();
+            if v["event"] == "wc:connection" {
+                return v["data"].clone();
+            }
+        }
+        panic!("no wc:connection event");
+    }
+
+    /// The next connection's URI and its first subscribe frame.
+    fn next_connection(seen: &Receiver<Seen>, want: usize) -> (String, String) {
+        let uri = match seen.recv_timeout(Duration::from_secs(15)).expect("a connection") {
+            Seen::Connect(n, uri) => {
+                assert_eq!(n, want);
+                uri
+            }
+            other => panic!("expected connection {want}, got {other:?}"),
+        };
+        loop {
+            match seen.recv_timeout(Duration::from_secs(15)).expect("a subscribe frame") {
+                Seen::Frame(n, text) if n == want && text.contains("irn_subscribe") => return (uri, text),
+                Seen::Frame(..) => {}
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn relay_drop_reconnects_with_fresh_auth_and_resubscribes() {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "libwallet-wc-reconnect-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // A stored active session, as left by an earlier run.
+        let topic = "ab".repeat(32);
+        {
+            let env = libwallet::Env::init(dir.to_str().unwrap()).unwrap();
+            libwallet::models::wc_session::init(&env).unwrap();
+            let far = (chrono::Utc::now() + chrono::Duration::days(1)).to_rfc3339();
+            libwallet::models::wc_session::create_active(&env, &topic, "p", "", "", "", "", "", "{}", &far).unwrap();
+        }
+
+        let c_dir = CString::new(dir.to_str().unwrap()).unwrap();
+        let h = LibwalletInit(c_dir.as_ptr());
+        assert!(h > 0);
+        let (etx, erx) = channel::<String>();
+        let eud = Box::into_raw(Box::new(etx));
+        LibwalletSetEventCallback(h, Some(capture_event as EventCallback), eud as usize);
+
+        let (relay, seen) = test_relay();
+        let started = request(
+            h,
+            &format!(r#"{{"path":"WalletConnect:start","params":{{"RelayUrl":"{relay}","ProjectId":"proj1"}}}}"#),
+        );
+        assert_eq!(started["result"], "success", "{started}");
+        let client_id = started["data"]["clientId"].as_str().unwrap().to_owned();
+        assert_eq!(next_connection_event(&erx), serde_json::json!({ "state": "connected", "attempt": 0 }));
+
+        let mut subs = Vec::new();
+        for (conn, attempt) in [(1, None), (2, Some(1)), (3, Some(2))] {
+            if let Some(attempt) = attempt {
+                // The relay dropped the previous connection: backoff, then a new one.
+                let ev = next_connection_event(&erx);
+                assert_eq!(ev["state"], "reconnecting", "{ev}");
+                assert_eq!(ev["attempt"], attempt, "{ev}");
+                let full = 1000u64 << (attempt - 1);
+                let delay = ev["delayMs"].as_u64().unwrap();
+                assert!((full / 2..=full).contains(&delay), "attempt {attempt}: {delay} ms");
+            }
+            let (uri, sub) = next_connection(&seen, conn);
+            // The auth runs again: same client id, a new token.
+            assert!(uri.contains("projectId=proj1&auth="), "{uri}");
+            let claims = verify_relay_jwt(query_param(&uri, "auth").unwrap());
+            assert_eq!(claims["iss"], client_id.as_str());
+            let now = chrono::Utc::now().timestamp();
+            assert!(claims["exp"].as_i64().unwrap() > now && (claims["iat"].as_i64().unwrap() - now).abs() < 60);
+            subs.push(claims["sub"].as_str().unwrap().to_owned());
+            // The stored session is subscribed on every connection.
+            assert!(sub.contains(&topic), "connection {conn}: {sub}");
+            if let Some(attempt) = attempt {
+                // The connection stays up only briefly in this test, so the
+                // attempt count carries on rather than restarting.
+                assert_eq!(next_connection_event(&erx), serde_json::json!({ "state": "connected", "attempt": attempt }));
+            }
+        }
+        subs.dedup();
+        assert_eq!(subs.len(), 3, "a fresh sub per connection");
+
+        // Connection 3 is dropped too; stop while the reconnect waits.
+        let ev = next_connection_event(&erx);
+        assert_eq!(ev["state"], "reconnecting", "{ev}");
+        assert_eq!(ev["attempt"], 3, "{ev}");
+        let t = Instant::now();
+        let stopped = request(h, r#"{"path":"WalletConnect:stop"}"#);
+        assert_eq!(stopped["result"], "success", "{stopped}");
+        assert!(t.elapsed() < Duration::from_secs(1), "stop waited out the backoff: {:?}", t.elapsed());
+        assert_eq!(next_connection_event(&erx), serde_json::json!({ "state": "stopped", "attempt": 0 }));
+        // No further dial, even past the longest delay attempt 3 could draw.
+        std::thread::sleep(Duration::from_millis(4500));
+        while let Ok(s) = seen.try_recv() {
+            assert!(!matches!(s, Seen::Connect(..)), "dialled after stop: {s:?}");
+        }
+
+        LibwalletDestroy(h);
+        drop(unsafe { Box::from_raw(eud) });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

@@ -89,6 +89,31 @@ impl<T: wc::RelayTransport> WcManager<T> {
         Ok(n)
     }
 
+    /// Whether the relay connection is gone and a new one must be dialled.
+    pub fn transport_closed(&self) -> bool {
+        self.client.is_closed()
+    }
+
+    /// Carry on over a new relay connection after the previous one dropped:
+    /// swap in `transport`, then subscribe again to every live session topic
+    /// ([`Self::resubscribe_active`]) and to every pairing still waiting for
+    /// its proposal (a relay subscription does not outlive its connection).
+    /// Pending proposals and queued requests are kept: they are answered by
+    /// publishing, which works on the new connection. Returns how many topics
+    /// were subscribed.
+    pub fn reconnect(&mut self, env: &Env, transport: T) -> Result<usize> {
+        self.client = wc::RelayClient::new(transport);
+        let mut n = self.resubscribe_active(env)?;
+        let now = now_unix();
+        for s in wc_session::list_by_state(env, "pairing")? {
+            if !s.is_expired(now) {
+                self.client.subscribe(&s.topic)?;
+                n += 1;
+            }
+        }
+        Ok(n)
+    }
+
     /// `WalletConnect:pair`: parse the pairing URI, generate the wallet's
     /// proposal keypair, persist the pairing session, and subscribe to its
     /// topic. Returns the pairing topic.
