@@ -384,9 +384,13 @@ pub extern "C" fn LibwalletDestroy(h: usize) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
         let handle = REGISTRY.lock().unwrap().remove(&h);
         if let Some(handle) = handle {
+            // Drop the host's event sink FIRST: tearing down WalletConnect
+            // (which now reports `wc:connection stopped`) or Spot must not
+            // call back into a host that is destroying this handle and may
+            // already have freed its callback data.
+            handle.env.set_event_sink(None);
             handle.env.wc_stop(); // stop the relay reader before tearing down
             handle.env.spot_close(); // disconnect the Spot client if running
-            handle.env.set_event_sink(None);
             handle.shutdown_and_wait();
             // A LibwalletSetEventCallback racing this may have re-installed a
             // sink after the clear above; clear it again now that the flag is

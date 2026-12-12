@@ -1065,8 +1065,11 @@ fn walletconnect_ffi_pair_and_approve_over_loopback() {
 
     server.join().unwrap();
     let _ = dapp_priv;
-    drop(unsafe { Box::from_raw(ud as *mut Sender<String>) });
+    // Destroy before freeing the event sink's data: once the test relay
+    // closes, the reconnect loop may emit `wc:connection` events at any time
+    // until the handle is gone.
     LibwalletDestroy(h);
+    drop(unsafe { Box::from_raw(ud as *mut Sender<String>) });
 }
 
 /// Fire a request WITHOUT blocking for its response; returns the response
@@ -1463,7 +1466,9 @@ fn web3_wallet_switch_ethereum_chain() {
         if let Ok(ev) = erx.recv_timeout(Duration::from_millis(200)) {
             let j: serde_json::Value = serde_json::from_str(&ev).unwrap();
             if j["event"] == "request" {
-                assert_eq!(j["data"]["request"]["Value"]["targetNetwork"], "evm.137");
+                // The id moved to targetNetworkId; targetNetwork is the network object.
+                assert_eq!(j["data"]["request"]["Value"]["targetNetworkId"], "evm.137");
+                assert_eq!(j["data"]["request"]["Value"]["targetNetwork"]["ChainId"], "137");
                 req_id = j["data"]["request_id"].as_str().map(str::to_owned);
                 break;
             }
