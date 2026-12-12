@@ -44,6 +44,28 @@ pub fn decrypt_blob(blob: &str, password: &str) -> Result<String, JsValue> {
     walletcore::decrypt(blob, password).map_err(js_err)
 }
 
+/// A vault blob's format version (1 = PBKDF2, 2 = Argon2id); throws if the
+/// blob isn't a vault. Needs no password.
+#[wasm_bindgen]
+pub fn blob_version(blob: &str) -> Result<u8, JsValue> {
+    walletcore::vault_version(blob).map_err(js_err)
+}
+
+/// The format version `encrypt_blob` writes.
+#[wasm_bindgen]
+pub fn blob_current_version() -> u8 {
+    walletcore::VAULT_VERSION - b'0'
+}
+
+/// Re-seal an older vault blob with the current KDF, same plaintext and
+/// password: returns the new blob, or `undefined` if `blob` is already
+/// current. Throws on a wrong password. The caller keeps the old blob until
+/// the new one is stored and read back.
+#[wasm_bindgen]
+pub fn upgrade_blob(blob: &str, password: &str) -> Result<Option<String>, JsValue> {
+    walletcore::upgrade(blob, password).map_err(js_err)
+}
+
 /// EIP-191 personal_sign; returns the 0x-hex 65-byte signature. `passphrase`
 /// must be the same one the signing address was derived with.
 #[wasm_bindgen]

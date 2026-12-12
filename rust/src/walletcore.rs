@@ -36,10 +36,27 @@ pub const EVM_PATH: &str = "m/44'/60'/0'/0/0";
 pub const BTC_PATH: &str = "m/84'/0'/0'/0/0"; // native SegWit (bc1…)
 pub const SOL_PATH: &str = "m/44'/501'/0'/0'"; // Phantom-compatible
 
-/// Vault KDF cost. PBKDF2-HMAC-SHA256; OWASP-2023 floor is 210k.
+/// Vault format: every blob starts with `LW` and a version byte (ASCII
+/// `'1'`, `'2'`, …) that fixes the KDF and its parameters. Nothing in the blob
+/// chooses the cost, so a crafted blob can't ask for gigabytes of memory.
+const VAULT_PREFIX: &[u8; 2] = b"LW";
+/// Version 1 (`LW1`): PBKDF2-HMAC-SHA256, 210 000 iterations (the OWASP-2023
+/// floor). Still opened; [`upgrade`] re-seals it as the current version.
+const VAULT_V1_PBKDF2: u8 = b'1';
 const PBKDF2_ITERS: u32 = 210_000;
-/// Vault format magic, so a future scheme change is detectable.
-const VAULT_MAGIC: &[u8; 3] = b"LW1";
+/// Version 2 (`LW2`): Argon2id v1.3, 64 MiB, t = 3, p = 1 (the cost the
+/// backend uses for Password shares, `keystore::PasswordKdf::CURRENT`). The
+/// 3-byte header is the AEAD's associated data, so the version can't be
+/// swapped without the tag failing.
+const VAULT_V2_ARGON2ID: u8 = b'2';
+const ARGON2_M_KIB: u32 = 64 * 1024;
+const ARGON2_T: u32 = 3;
+/// Argon2 associated data: keeps this key apart from any other Argon2 use of
+/// the same password (e.g. a Password share's).
+const ARGON2_AD: &[u8] = b"libwallet web vault v2";
+/// The version [`encrypt`] writes.
+pub const VAULT_VERSION: u8 = VAULT_V2_ARGON2ID;
+const VAULT_HEADER: usize = 3 + 16 + 24 + 16; // prefix+version ‖ salt ‖ nonce ‖ tag
 /// Below this many sats a change output costs more than it's worth (dust).
 const DUST_SATS: u64 = 546;
 
@@ -162,34 +179,65 @@ pub fn derive_addresses(mnemonic: &str, passphrase: &str) -> R<Addresses> {
 // ── Vault (password-encrypted localStorage blob) ────────────────────────────
 
 /// Encrypt `plaintext` (typically the mnemonic) under `password`. Returns a
-/// base64 string: `MAGIC ‖ salt(16) ‖ nonce(24) ‖ tag(16) ‖ ciphertext`.
-/// PBKDF2-HMAC-SHA256 → 32-byte key → XChaCha20-Poly1305.
+/// base64 string: `"LW" ‖ version ‖ salt(16) ‖ nonce(24) ‖ tag(16) ‖
+/// ciphertext`, sealed with the current version ([`VAULT_VERSION`]:
+/// Argon2id 64 MiB, t = 3 → 32-byte key → XChaCha20-Poly1305).
 ///
 /// `password` is a NEW password, so it must pass
 /// [`crate::password_policy`]; [`decrypt`] applies no policy, so a vault
 /// encrypted under a password the policy now refuses still opens.
 pub fn encrypt(plaintext: &str, password: &str) -> R<String> {
     crate::password_policy::enforce(password, &[])?;
-    seal_vault(plaintext, password)
+    seal_vault(VAULT_VERSION, plaintext, password)
 }
 
-/// [`encrypt`] without the password policy (what every vault before the
-/// policy was made with; tests build such vaults with it).
-fn seal_vault(plaintext: &str, password: &str) -> R<String> {
+/// The 32-byte vault key for `version`.
+fn vault_key(version: u8, password: &str, salt: &[u8]) -> R<Zeroizing<[u8; 32]>> {
+    let mut key = Zeroizing::new([0u8; 32]);
+    match version {
+        VAULT_V1_PBKDF2 => pbkdf2::<Sha256>(password.as_bytes(), salt, PBKDF2_ITERS, &mut *key),
+        VAULT_V2_ARGON2ID => {
+            use purecrypto::kdf::argon2::{argon2, Argon2Params, Argon2Type};
+            let params = Argon2Params {
+                t_cost: ARGON2_T,
+                m_cost_kib: ARGON2_M_KIB,
+                parallelism: 1,
+                variant: Argon2Type::Argon2id,
+                version: 0x13,
+            };
+            argon2(&params, password.as_bytes(), salt, &[], ARGON2_AD, &mut *key)
+                .map_err(|e| format!("vault key derivation failed: {e:?}"))?;
+        }
+        _ => return Err("unrecognised vault format".into()),
+    }
+    Ok(key)
+}
+
+/// The AEAD associated data of a vault version: none for version 1 (as it
+/// was written), the 3-byte header from version 2 on.
+fn vault_aad(header: &[u8]) -> &[u8] {
+    if header[2] == VAULT_V1_PBKDF2 { &[] } else { header }
+}
+
+/// Seal `plaintext` as a vault of `version`, without the password policy.
+/// [`encrypt`] (after the policy) and [`upgrade`] (whose password already
+/// opened the vault) use it; tests also build pre-policy / version-1 vaults
+/// with it.
+fn seal_vault(version: u8, plaintext: &str, password: &str) -> R<String> {
     let mut salt = [0u8; 16];
     fill_random(&mut salt)?;
     let mut nonce = [0u8; 24];
     fill_random(&mut nonce)?;
 
-    let mut key = Zeroizing::new([0u8; 32]);
-    pbkdf2::<Sha256>(password.as_bytes(), &salt, PBKDF2_ITERS, &mut *key);
+    let key = vault_key(version, password, &salt)?;
+    let header = [VAULT_PREFIX[0], VAULT_PREFIX[1], version];
 
     let cipher = XChaCha20Poly1305::new(&key);
-    let mut buf = plaintext.as_bytes().to_vec();
-    let tag = cipher.encrypt(&nonce, &[], &mut buf);
+    let mut buf = Zeroizing::new(plaintext.as_bytes().to_vec());
+    let tag = cipher.encrypt(&nonce, vault_aad(&header), &mut buf);
 
-    let mut out = Vec::with_capacity(VAULT_MAGIC.len() + 16 + 24 + 16 + buf.len());
-    out.extend_from_slice(VAULT_MAGIC);
+    let mut out = Vec::with_capacity(VAULT_HEADER + buf.len());
+    out.extend_from_slice(&header);
     out.extend_from_slice(&salt);
     out.extend_from_slice(&nonce);
     out.extend_from_slice(&tag);
@@ -197,24 +245,38 @@ fn seal_vault(plaintext: &str, password: &str) -> R<String> {
     Ok(b64(&out))
 }
 
-/// Decrypt a vault produced by [`encrypt`]. Errors (without leaking which part
-/// failed) on a wrong password or tampering.
-pub fn decrypt(blob_b64: &str, password: &str) -> R<String> {
+/// The format version of a vault blob (`1` = PBKDF2, `2` = Argon2id), or an
+/// error if it isn't one. Needs no password.
+pub fn vault_version(blob_b64: &str) -> R<u8> {
+    vault_bytes(blob_b64).map(|data| data[2] - b'0')
+}
+
+/// The decoded blob, once its header names a known version.
+fn vault_bytes(blob_b64: &str) -> R<Vec<u8>> {
     let data = b64_dec(blob_b64)?;
-    let header = VAULT_MAGIC.len() + 16 + 24 + 16;
-    if data.len() < header || &data[..3] != VAULT_MAGIC {
+    if data.len() < VAULT_HEADER
+        || &data[..2] != VAULT_PREFIX
+        || !matches!(data[2], VAULT_V1_PBKDF2 | VAULT_V2_ARGON2ID)
+    {
         return Err("unrecognised vault format".into());
     }
+    Ok(data)
+}
+
+/// Decrypt a vault produced by [`encrypt`] (any version). Errors (without
+/// leaking which part failed) on a wrong password or tampering.
+pub fn decrypt(blob_b64: &str, password: &str) -> R<String> {
+    let data = vault_bytes(blob_b64)?;
+    let header = &data[..3];
     let salt = &data[3..19];
     let nonce: [u8; 24] = data[19..43].try_into().unwrap();
     let tag: [u8; 16] = data[43..59].try_into().unwrap();
     let mut buf = Zeroizing::new(data[59..].to_vec());
 
-    let mut key = Zeroizing::new([0u8; 32]);
-    pbkdf2::<Sha256>(password.as_bytes(), salt, PBKDF2_ITERS, &mut *key);
+    let key = vault_key(header[2], password, salt)?;
     let cipher = XChaCha20Poly1305::new(&key);
     cipher
-        .decrypt(&nonce, &[], &mut buf, &tag)
+        .decrypt(&nonce, vault_aad(header), &mut buf, &tag)
         .map_err(|_| "wrong password or corrupt vault".to_string())?;
     // The buffer moves into the String (no copy); if it isn't UTF-8 it's
     // wiped on the way out.
@@ -222,6 +284,22 @@ pub fn decrypt(blob_b64: &str, password: &str) -> R<String> {
         drop(Zeroizing::new(e.into_bytes()));
         "decrypted data is not valid UTF-8".to_string()
     })
+}
+
+/// Re-seal an older vault with the current KDF. Returns `None` when
+/// `blob_b64` is already [`VAULT_VERSION`], or the new blob, which holds the
+/// same plaintext under the same password. Errors like [`decrypt`] on a
+/// wrong password. The password policy is NOT applied: this password already
+/// opens the vault, and refusing it would leave the vault on the weaker KDF.
+///
+/// The caller must keep the old blob until it has stored the new one and
+/// decrypted it back (see `web/app.js`, `upgradeVault`).
+pub fn upgrade(blob_b64: &str, password: &str) -> R<Option<String>> {
+    if vault_version(blob_b64)? >= VAULT_VERSION - b'0' {
+        return Ok(None);
+    }
+    let plain = Zeroizing::new(decrypt(blob_b64, password)?);
+    seal_vault(VAULT_VERSION, &plain, password).map(Some)
 }
 
 // ── Signing ─────────────────────────────────────────────────────────────────
@@ -479,6 +557,71 @@ mod tests {
         assert_ne!(encrypt(M, pw).unwrap(), encrypt(M, pw).unwrap());
     }
 
+    /// A vault written by the PBKDF2-only code (web/pkg built 2026-12-05,
+    /// `encrypt_blob(M, "correct horse battery staple")`), byte for byte.
+    const LEGACY_V1_BLOB: &str = "TFcxZkMZzopLjpJ9zRIxet7o0jMPJi9thL1NW1mhqCzUcT1zA49QjlDN9qtfvGRiKEZgSI9S5vxhPGH2MExwAIbbyxqfEI/moHFJWqnz4ewNoslCKJlEHav2qcxDTa+/bwziExMBOfEp3LnV6V8AYGL6E9rSeJ2WuUH2fDyMhWJmndBqT6IlKfcscVZBWBxSE1hmZZLp2Pk=";
+
+    #[test]
+    fn legacy_pbkdf2_vault_still_opens_and_upgrades() {
+        let pw = "correct horse battery staple";
+        assert_eq!(vault_version(LEGACY_V1_BLOB).unwrap(), 1);
+        assert_eq!(decrypt(LEGACY_V1_BLOB, pw).unwrap(), M);
+        assert!(decrypt(LEGACY_V1_BLOB, "correct horse battery stapler").is_err());
+
+        // Upgrade: same plaintext, same password, now version 2.
+        assert!(upgrade(LEGACY_V1_BLOB, "wrong password").is_err());
+        let new = upgrade(LEGACY_V1_BLOB, pw).unwrap().expect("a v1 vault is upgraded");
+        assert_eq!(vault_version(&new).unwrap(), 2);
+        assert_eq!(&b64_dec(&new).unwrap()[..3], b"LW2");
+        assert_eq!(decrypt(&new, pw).unwrap(), M);
+        assert!(decrypt(&new, "wrong password").is_err());
+        // Already current: nothing to do.
+        assert_eq!(upgrade(&new, pw).unwrap(), None);
+        // The upgrade keeps a password the policy now refuses (it already
+        // opens the vault); encrypt() would refuse it.
+        let weak_old = seal_vault(VAULT_V1_PBKDF2, M, "12345678").unwrap();
+        let weak_new = upgrade(&weak_old, "12345678").unwrap().unwrap();
+        assert_eq!(decrypt(&weak_new, "12345678").unwrap(), M);
+    }
+
+    #[test]
+    fn new_vaults_are_argon2id_v2() {
+        let pw = "correct horse battery staple";
+        let blob = encrypt(M, pw).unwrap();
+        let raw = b64_dec(&blob).unwrap();
+        assert_eq!(&raw[..3], b"LW2", "the version byte");
+        assert_eq!(vault_version(&blob).unwrap(), 2);
+        assert_eq!(raw.len(), VAULT_HEADER + M.len());
+        assert_eq!(decrypt(&blob, pw).unwrap(), M);
+        assert!(decrypt(&blob, "Correct horse battery staple").is_err());
+
+        // The version byte is authenticated: relabelling a v2 blob as v1 (or
+        // anything else) doesn't open it.
+        for v in [b'1', b'3', b'0'] {
+            let mut forged = raw.clone();
+            forged[2] = v;
+            assert!(decrypt(&b64(&forged), pw).is_err(), "version {v}");
+        }
+        // Unknown / truncated blobs are refused before any KDF runs.
+        assert!(vault_version(&b64(b"LW9aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")).is_err());
+        assert!(vault_version(&b64(&raw[..VAULT_HEADER - 1])).is_err());
+        assert!(vault_version("not base64!").is_err());
+
+        // The key really is Argon2id 64 MiB / t=3 with the vault's AD: a
+        // blob sealed with that key by hand opens.
+        let (salt, nonce) = ([7u8; 16], [9u8; 24]);
+        let mut key = [0u8; 32];
+        {
+            use purecrypto::kdf::argon2::{argon2, Argon2Params, Argon2Type};
+            let p = Argon2Params { t_cost: 3, m_cost_kib: 65536, parallelism: 1, variant: Argon2Type::Argon2id, version: 0x13 };
+            argon2(&p, pw.as_bytes(), &salt, &[], b"libwallet web vault v2", &mut key).unwrap();
+        }
+        let mut buf = M.as_bytes().to_vec();
+        let tag = XChaCha20Poly1305::new(&key).encrypt(&nonce, b"LW2", &mut buf);
+        let hand = [&b"LW2"[..], &salt, &nonce, &tag, &buf].concat();
+        assert_eq!(decrypt(&b64(&hand), pw).unwrap(), M);
+    }
+
     #[test]
     fn vault_password_policy_applies_to_new_vaults_only() {
         for weak in ["pw", "password", "12345678", "qwertyui", "Password1!"] {
@@ -490,7 +633,7 @@ mod tests {
         }
         // A vault sealed before the policy under a now-refused password
         // still opens with it.
-        let old = seal_vault(M, "12345678").unwrap();
+        let old = seal_vault(VAULT_VERSION, M, "12345678").unwrap();
         assert_eq!(decrypt(&old, "12345678").unwrap(), M);
         assert!(decrypt(&old, "123456789").is_err());
     }
