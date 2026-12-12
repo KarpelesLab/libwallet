@@ -596,8 +596,19 @@ async function migrateScenario(page, check, origin) {
   await page.reload();
   await page.until(`return $('#screen-unlock.active')`, 'unlock screen');
   check(await page.ev(`return !$('#passphraseUnlockRow').classList.contains('hidden')`), 'phrase vault: passphrase field offered');
+  // Passphrase typed first, then the password with pauses: the preview must
+  // not try each prefix of the password (each would count as a wrong one).
+  await page.ev(`set($('#passphraseUnlock'), 'some passphrase'); return 1`);
+  for (let i = 1; i <= 4; i++) {
+    await page.ev(`const e = $('#pwUnlock'); e.value = ${JSON.stringify(LEGACY_PW)}.slice(0, ${i * 3}); e.dispatchEvent(new Event('input', { bubbles: true })); return 1`);
+    await sleep(700);
+  }
+  await page.ev(`set($('#passphraseUnlock'), ''); return 1`);
   const unlock = () => page.ev(`set($('#pwUnlock'), ${JSON.stringify(LEGACY_PW)}); $('#unlockForm').requestSubmit(); return 1`);
   await unlock();
+  const lockedOut = await page.ev(`return $('#unlockErr').textContent`);
+  check(!lockedOut, 'typing the password slowly after a passphrase does not count wrong passwords', lockedOut);
+  if (lockedOut) { await sleep(5000); await unlock(); }
   await page.until(`return $('#screen-dashboard.active') && $('#assetList [data-chain="evm"] .addr')`, 'dashboard', 60000);
   check(await page.ev(`return $('#assetList [data-chain="evm"] .addr').textContent`) === LEGACY_EVM, 'old vault opens to its wallet');
   const after = await page.ev(`const v = localStorage.getItem('libwallet.vault.v1'); return { magic: atob(v).slice(0, 3), v, backup: localStorage.getItem('libwallet.vault.v1.backup') }`);
