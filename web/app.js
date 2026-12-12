@@ -1951,7 +1951,10 @@ function wireStaticEvents() {
     () => peekVaultMnemonic($('#pwUnlock').value),
     'Enter your password to preview this passphrase.');
   $('#passphraseUnlock').oninput = unlockPeek;
-  $('#pwUnlock').oninput = () => { if ($('#passphraseUnlock').value) unlockPeek(); };
+  // On change (the password field left), not on input: every unwrap goes
+  // through the wrong-password backoff, and the prefixes of a password being
+  // typed are not guesses — a pause while typing must not count as one.
+  $('#pwUnlock').onchange = () => { if ($('#passphraseUnlock').value) unlockPeek(); };
   $('#forgetFromUnlock').onclick = () => confirmRemove();
 
   // --- MPC unlock (on-device committee wallet) ---
