@@ -27,10 +27,13 @@
 //     with `session.wcKey`; `session.privkey` holds non-secret facts about it.
 // ============================================================================
 
+import { upgradeVaultBlob } from './vault-upgrade.mjs';
+
 // ---- Configuration (easy to change) ---------------------------------------
 
 const STORAGE = {
-  vault:    'libwallet.vault.v1',   // encrypted mnemonic or key document (base64 from encrypt_blob)
+  vault:    'libwallet.vault.v1',   // encrypted mnemonic or key document (base64 from encrypt_blob; the blob carries its own format version)
+  vaultBackup: 'libwallet.vault.v1.backup', // the pre-upgrade blob after a KDF upgrade, until the next unlock (see upgradeVault)
   vaultKind: 'libwallet.vault.kind.v1', // non-secret: 'privkey' for a key vault, else a phrase
   settings: 'libwallet.settings.v1' // non-secret: { autoLockMinutes }
 };
@@ -314,6 +317,7 @@ async function finishSetup() {
     const blob = wasm.encrypt_blob(keyDoc ? JSON.stringify(keyDoc) : onboardDraft.mnemonic, pw);
     localStorage.setItem(STORAGE.vault, blob);
     localStorage.setItem(STORAGE.vaultKind, keyDoc ? 'privkey' : 'mnemonic');
+    localStorage.removeItem(STORAGE.vaultBackup); // a stale one would belong to another wallet
   } catch (err) {
     errEl.textContent = 'Could not encrypt the ' + (keyDoc ? 'key' : 'phrase') + ': ' + (err.message || err);
     return;
@@ -352,6 +356,7 @@ function tryUnlock(pw, passphrase) {
     errEl.textContent = err.message;
     return;
   }
+  upgradeVault(blob, pw, mnemonic);
   if (mnemonic.startsWith('{')) {
     let doc;
     try { doc = parseKeyVault(mnemonic); }
@@ -600,6 +605,24 @@ function vaultDecrypt(blob, pw) {
 }
 
 // ============================================================================
+// Vault KDF upgrade
+// ============================================================================
+//
+// Vaults written before Argon2id (format 1: PBKDF2-SHA256, 210k rounds) are
+// re-sealed as the current format on the first successful unlock, with the
+// same password. Anyone who copies the localStorage blob can guess offline,
+// where the backoff above doesn't reach: the KDF is the defence that counts.
+//
+// The vault must never be lost: see vault-upgrade.mjs for the order of the
+// writes (backup first, new blob verified after a read-back, rollback on any
+// mismatch). STORAGE.vaultBackup keeps the old blob until the next successful
+// unlock. Best effort: a failure leaves the vault on the old KDF and the
+// unlock goes on. Tested by web/tools/test-vault-migrate.mjs.
+function upgradeVault(blob, pw, plain) {
+  upgradeVaultBlob({ storage: localStorage, wasm, key: STORAGE.vault, backupKey: STORAGE.vaultBackup, blob, pw, plain });
+}
+
+// ============================================================================
 // Password policy (libwallet Password:check)
 // ============================================================================
 
@@ -622,6 +645,7 @@ function passwordReasons(verdict) {
 function removeWallet() {
   localStorage.removeItem(STORAGE.vault);
   localStorage.removeItem(STORAGE.vaultKind);
+  localStorage.removeItem(STORAGE.vaultBackup);
   session.mnemonic = null;
   session.passphrase = null;
   session.privkey = null;
@@ -828,7 +852,7 @@ async function importKeyWallet(doc) {
 //     RPC provider that someone is asking about that address, so the prefixes
 //     of a passphrase must never each become a query.
 //   - Nothing happens while the passphrase box is empty: with no passphrase
-//     there is nothing to disambiguate, and the vault's 210k-round KDF isn't
+//     there is nothing to disambiguate, and the vault's Argon2id KDF isn't
 //     worth spending on a preview nobody asked for.
 
 const PEEK_DEBOUNCE_MS = 450;
@@ -839,7 +863,7 @@ const peek = {
   seq: 0,              // stamps each attempt; a stale result is dropped
   views: new Map(),    // "chain:address" → Promise<view-account id>
   vaultPw: null,       // memoised vault unwrap: editing the passphrase must not
-  vaultMnemonic: null  // re-run PBKDF2 for a password that hasn't changed
+  vaultMnemonic: null  // re-run the vault KDF for a password that hasn't changed
 };
 
 // Unwrap the vault for `pw`, memoised. Returns null when the password is wrong
