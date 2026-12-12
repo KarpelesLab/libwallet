@@ -177,15 +177,38 @@ fn path_specs(params: &Value, default_curve: Option<Curve>) -> Result<Vec<import
     Ok(out)
 }
 
+/// A private-key import's key type (`seed` / `scalar`) and input format:
+/// `KeyType` is the key type; `Format` is too when it says `seed` or
+/// `scalar` (the older name), otherwise — next to a `KeyType`, as in an
+/// Ambiguous reply's candidate — the input format (`hex`, `base58`, …).
+fn import_key_type(params: &Value) -> Result<(&str, &str), ApiError> {
+    let format = opt(params, "Format").unwrap_or("");
+    let key_type = opt(params, "KeyType").unwrap_or("");
+    if !matches!(key_type, "" | "seed" | "scalar") {
+        return Err(bad(format!("unsupported KeyType {key_type:?} (seed or scalar)")));
+    }
+    match (format, key_type) {
+        ("" | "seed" | "scalar", "") => Ok((format, "")),
+        ("", _) => Ok((key_type, "")),
+        ("seed" | "scalar", _) if format == key_type => Ok((key_type, "")),
+        ("seed" | "scalar", _) => Err(bad(format!("Format {format:?} and KeyType {key_type:?} disagree"))),
+        (_, "") => Err(bad(format!("unsupported Format {format:?} (seed or scalar; KeyType is its alias)"))),
+        (_, _) => Ok((key_type, format)),
+    }
+}
+
 /// `KeyTool:import` {Session, Type?, Label?, …} — add keys to the session.
 /// `Type`:
-/// - `privateKey` (default) {Key, Curve?, Encoding?, Format? (`seed` /
-///   `scalar`, ed25519), Password? (keystore)}: any format
+/// - `privateKey` (default) {Key, Curve?, Encoding?, Format? | KeyType?
+///   (`seed` / `scalar`, ed25519), Password? (keystore)}: any format
 ///   `Wallet:inspectPrivateKey` reads. When several readings remain after
-///   Curve / Encoding / Format, nothing is imported and the reply is
+///   Curve / Encoding / KeyType, nothing is imported and the reply is
 ///   `{Keys: [], Ambiguous: true, Candidates: [{Curve, Format, Encoding,
-///   KeyType, Addresses}]}`; a keystore without its password gives `{Keys:
-///   [], NeedsPassword: true, ClaimedAddress}`.
+///   KeyType, Addresses}]}` (a candidate's `Format` is the INPUT format,
+///   `hex`, `base58`, …; with `KeyType` given, such a `Format` narrows to
+///   that input format, so a candidate's fields can be sent back as they
+///   are); a keystore without its password gives `{Keys: [],
+///   NeedsPassword: true, ClaimedAddress}`.
 /// - `mnemonic` {Mnemonic, Passphrase?, Path? | Paths?, Curve?, Index?}: one
 ///   key per path; with no path, the standard set (BIP-84/86/49/44 Bitcoin,
 ///   EVM, Tron, Solana) at address `Index` (default 0).
@@ -198,12 +221,9 @@ fn import_keys(params: &Value) -> ApiResult {
     let label = opt(params, "Label").unwrap_or("");
     let keys = match opt(params, "Type").unwrap_or("privateKey") {
         "privateKey" => {
-            let format = opt(params, "Format").unwrap_or("");
-            if !matches!(format, "" | "seed" | "scalar") {
-                return Err(bad(format!("unsupported Format {format:?} (seed or scalar)")));
-            }
+            let (kind, input_format) = import_key_type(params)?;
             let curve = curve_param(params)?.map(Curve::name).unwrap_or("");
-            match import::private_key(text(params, "Key")?, curve, opt(params, "Encoding").unwrap_or(""), format, opt(params, "Password"), label).map_err(bad)? {
+            match import::private_key(text(params, "Key")?, curve, opt(params, "Encoding").unwrap_or(""), kind, input_format, opt(params, "Password"), label).map_err(bad)? {
                 import::Outcome::Keys(k) => k,
                 import::Outcome::NeedsPassword { claimed_address } => {
                     return Ok(json!({ "Keys": [], "NeedsPassword": true, "ClaimedAddress": claimed_address }));

@@ -34,15 +34,17 @@ fn chain_of_wif(version: u8) -> &'static str {
     }
 }
 
-/// A raw private key in any format privkey.rs reads. `curve`, `encoding`
-/// and `kind` (`seed` / `scalar`, ed25519) narrow the readings when not
-/// empty; exactly one must be left.
-pub fn private_key(input: &str, curve: &str, encoding: &str, kind: &str, password: Option<&str>, label: &str) -> Result<Outcome, String> {
+/// A raw private key in any format privkey.rs reads. `curve`, `encoding`,
+/// `kind` (`seed` / `scalar`, ed25519) and `format` (the input format, as an
+/// [`Outcome::Ambiguous`] candidate's `Format` says) narrow the readings
+/// when not empty; exactly one must be left.
+pub fn private_key(input: &str, curve: &str, encoding: &str, kind: &str, format: &str, password: Option<&str>, label: &str) -> Result<Outcome, String> {
     let p = privkey::parse(input, password)?;
     if p.needs_password {
         return Ok(Outcome::NeedsPassword { claimed_address: p.claimed_address });
     }
-    let fits: Vec<&privkey::Candidate> = p.candidates.iter().filter(|c| privkey::matches(c, curve, encoding, kind)).collect();
+    let fits: Vec<&privkey::Candidate> =
+        p.candidates.iter().filter(|c| privkey::matches(c, curve, encoding, kind) && (format.is_empty() || c.format == format)).collect();
     let c = match fits.len() {
         0 => return Err(privkey::select(&p, curve, encoding, kind).err().unwrap_or_else(|| "no reading of this key fits the request".into())),
         1 => fits[0],

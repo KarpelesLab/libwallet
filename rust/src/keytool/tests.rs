@@ -164,6 +164,28 @@ fn ambiguous_and_keystore_imports() {
     let scalar = import(&s, json!({ "Key": KEY, "Curve": "ed25519", "Format": "scalar" }));
     assert_eq!(scalar["Keys"][0]["KeyType"], "scalar");
     assert_ne!(seed["Keys"][0]["PublicKey"], scalar["Keys"][0]["PublicKey"]);
+    // KeyType is Format's alias for seed / scalar ...
+    let by_type = import(&s, json!({ "Key": KEY, "Curve": "ed25519", "KeyType": "scalar" }));
+    assert_eq!(by_type["Keys"][0]["PublicKey"], scalar["Keys"][0]["PublicKey"]);
+    assert!(call("import", json!({ "Session": s, "Key": KEY, "Curve": "ed25519", "Format": "seed", "KeyType": "scalar" })).unwrap_err().contains("disagree"));
+    assert!(call("import", json!({ "Session": s, "Key": KEY, "Format": "hex" })).unwrap_err().contains("KeyType"));
+    assert!(call("import", json!({ "Session": s, "Key": KEY, "KeyType": "hex" })).unwrap_err().contains("unsupported KeyType"));
+    // ... so each Ambiguous candidate, sent back as it is (its Format is the
+    // input format), imports exactly that reading.
+    for c in r["Candidates"].as_array().unwrap() {
+        let mut p = json!({ "Key": KEY });
+        for f in ["Curve", "Format", "Encoding", "KeyType"] {
+            p[f] = c[f].clone();
+        }
+        assert_eq!(c["Format"], "hex");
+        let k = import(&s, p);
+        assert_eq!(k["Keys"].as_array().unwrap().len(), 1, "{c}");
+        assert_eq!((k["Keys"][0]["Curve"].clone(), k["Keys"][0]["KeyType"].clone()), (c["Curve"].clone(), c["KeyType"].clone()));
+        let (mine, theirs) = if c["Curve"] == "secp256k1" { ("evm", "EVM") } else { ("solana", "Solana") };
+        assert_eq!(k["Keys"][0]["Addresses"][mine], c["Addresses"][theirs], "{c}");
+    }
+    // An input format the key wasn't given in fits no reading.
+    assert!(call("import", json!({ "Session": s, "Key": KEY, "Curve": "ed25519", "Format": "base58", "KeyType": "seed" })).is_err());
     let secp = import(&s, json!({ "Key": KEY, "Curve": "secp256k1" }));
     assert_eq!(secp["Keys"][0]["Compressed"], Value::Null);
     // Unknown compression: the uncompressed P2PKH is listed too.
