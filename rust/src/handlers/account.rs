@@ -748,9 +748,144 @@ pub fn sign_and_send_transaction(env: &Env, params: &Value) -> ApiResult {
     // Every chain goes through the shared async impl (block_on here, awaited on
     // wasm) so the browser drives sends with no client-side RPC.
     match account.kind.as_str() {
-        "ethereum" | "solana" | "bitcoin" | "tron" => crate::rt::block_on(sign_and_send_impl(env, params)),
+        "ethereum" | "solana" | "bitcoin" | "tron" => {
+            let out = crate::rt::block_on(sign_and_send_impl(env, params))?;
+            // The transaction is on its way: failing to record it must not turn
+            // the reply into an error, or the caller would send it again.
+            let _ = record_send(env, &account, params, &out);
+            Ok(out)
+        }
         other => Err(ApiError::new(400, format!("signAndSend not supported for {other}"))),
     }
+}
+
+/// Store the `Transaction` row of a broadcast `Account:signAndSendTransaction`
+/// (native), in the shape `Transaction:signAndSend` stores: local history, and
+/// past sends for `Recipient:check`. Built from the request's `Transaction`
+/// and the reply's id and signed transaction (public, as broadcast); `Keys`
+/// and other unlock material are never read. Idempotent by hash: when a row
+/// for the same hash on the same network exists (an earlier send, or
+/// `Transaction:backfill`), nothing is stored.
+#[cfg(not(target_arch = "wasm32"))]
+fn record_send(env: &Env, account: &crate::models::account::Account, params: &Value, out: &Value) -> Result<(), ApiError> {
+    use num_bigint::BigInt;
+    let kind = account.kind.as_str();
+    let id_key = match kind {
+        "ethereum" => "hash",
+        "solana" => "signature",
+        _ => "txid",
+    };
+    let mut hash = out.get(id_key).and_then(Value::as_str).unwrap_or("").trim().to_owned();
+    if hash.is_empty() {
+        return Ok(());
+    }
+    if kind == "ethereum" {
+        hash = hash.to_ascii_lowercase();
+    }
+    let net = super::network_for_kind(env, params, if kind == "ethereum" { "evm" } else { kind }).ok();
+    let network = net.as_ref().map(|n| n.id.clone()).unwrap_or_default();
+    let known = env
+        .query(
+            r#"SELECT "Id" FROM "Transaction" WHERE "Hash" = ?1 AND "Network" = ?2 LIMIT 1"#,
+            vec![crate::SqlValue::Text(hash.clone()), crate::SqlValue::Text(network.clone())],
+        )
+        .map_err(ApiError::internal)?;
+    if !known.is_empty() {
+        return Ok(());
+    }
+
+    let tx = params.get("Transaction").cloned().unwrap_or(Value::Null);
+    let raw_str = out.get("raw").and_then(Value::as_str).unwrap_or("");
+    let raw = if kind == "solana" { bs58::decode(raw_str).into_vec().unwrap_or_default() } else { decode_hex(raw_str).unwrap_or_default() };
+    let decimals = net.as_ref().map(|n| n.native_decimals()).unwrap_or(match kind {
+        "ethereum" => 18,
+        "solana" => 9,
+        "tron" => 6,
+        _ => 8,
+    });
+    let amount = |v: u128, d: i64| Some(crate::Amount::new_raw(BigInt::from(v), d));
+    let mut row = crate::models::transaction::Transaction {
+        id: xuid::Xuid::new("tx").to_string(),
+        kind: tx.get("type").and_then(Value::as_str).filter(|t| !t.is_empty()).unwrap_or("transfer").to_owned(),
+        asset: tx.get("asset").and_then(Value::as_str).unwrap_or("").to_owned(),
+        from: account.address.clone(),
+        raw: base64::engine::general_purpose::STANDARD.encode(&raw),
+        url: net.as_ref().map(|n| n.transaction_url(&hash)).unwrap_or_default(),
+        hash,
+        network,
+        created: crate::now_rfc3339(),
+        ..Default::default()
+    };
+    match kind {
+        "ethereum" => {
+            let t = outscript::evmtx::EvmTx::from_bytes(&raw).map_err(|e| ApiError::internal(e.to_string()))?;
+            let eip1559 = t.tx_type == outscript::evmtx::EvmTxType::Eip1559;
+            let max_fee = t.gas_fee_cap.to_string();
+            let value = BigInt::parse_bytes(t.value.to_string().as_bytes(), 10).unwrap_or_default();
+            row.to = t.to.clone();
+            row.gas = t.gas;
+            row.nonce = t.nonce;
+            row.format = if eip1559 { "eip1559" } else { "legacy" }.to_owned();
+            if eip1559 {
+                row.max_fee_per_gas = max_fee.clone();
+                row.max_priority_fee_per_gas = t.gas_tip_cap.to_string();
+            } else {
+                row.gas_price = max_fee.clone();
+            }
+            row.fee = BigInt::parse_bytes(max_fee.as_bytes(), 10).map(|p| crate::Amount::new_raw(BigInt::from(t.gas) * p, 0));
+            row.amount = Some(crate::Amount::new_raw(value.clone(), decimals));
+            row.value = Some(crate::Amount::new_raw(value, 0));
+            row.data = format!("0x{}", t.data.iter().map(|b| format!("{b:02x}")).collect::<String>());
+        }
+        "solana" => match tx.get("to").and_then(Value::as_str) {
+            // A SOL transfer {to, value (lamports)}.
+            Some(to) if solana_serialized_input(&tx).ok().flatten().is_none() => {
+                row.to = to.to_owned();
+                row.amount = amount(tx.get("value").and_then(Value::as_str).and_then(|s| s.parse().ok()).unwrap_or(0), 9);
+            }
+            // A pre-built transaction: its recipient is not known here.
+            _ => row.kind = "other".into(),
+        },
+        "tron" => match tron_transfer(&tx) {
+            Ok(crate::tron::Transfer::Trx { to, amount: sun }) => {
+                row.to = to;
+                row.amount = amount(sun.into(), crate::tron::TRX_DECIMALS);
+            }
+            Ok(crate::tron::Transfer::Trc20 { contract, to, amount: units, .. }) => {
+                row.to = to;
+                if row.asset.is_empty() {
+                    if let Some(n) = &net {
+                        row.asset = format!("{}.{contract}", n.key_prefix());
+                    }
+                }
+                // In the token's decimals when it is registered; else unknown.
+                row.amount = crate::models::token::lookup_by_mint(env, &row.network, &contract)
+                    .ok()
+                    .flatten()
+                    .and_then(|t| amount(units, t.decimals));
+            }
+            // Raw data a dApp built: its recipient is not known here.
+            Err(_) => row.kind = "other".into(),
+        },
+        "bitcoin" => {
+            if let (Some(to), Some(sats)) = (tx.get("To").and_then(Value::as_str), tx.get("Amount").and_then(Value::as_u64)) {
+                row.to = to.to_owned();
+                row.amount = amount(sats.into(), decimals);
+            } else {
+                // Explicit outputs: the payee is the first one that is not
+                // this account's change (a planned change output has a `path`).
+                let outputs = tx.get("Outputs").and_then(Value::as_array).cloned().unwrap_or_default();
+                let payee = outputs.iter().find(|o| o.get("path").and_then(Value::as_str).is_none_or(str::is_empty)).or(outputs.first());
+                if let Some(o) = payee {
+                    row.to = o.get("address").and_then(Value::as_str).unwrap_or("").to_owned();
+                    row.amount = amount(o.get("amount").and_then(Value::as_u64).unwrap_or(0).into(), decimals);
+                }
+                row.fee = tx.get("Fee").and_then(Value::as_u64).and_then(|f| amount(f.into(), decimals));
+            }
+        }
+        _ => return Ok(()),
+    }
+    crate::models::transaction::persist(env, &row).map_err(ApiError::internal)
 }
 
 /// `Account:signAndSendTransaction` — sign the tx and broadcast it via the node
@@ -1997,6 +2132,63 @@ mod balance_tests {
             .unwrap_err();
             assert_eq!(err.code, 400, "chainId {cid}: {}", err.message);
         }
+    }
+
+    // A send through Account:signAndSendTransaction stores a Transaction row,
+    // as Transaction:signAndSend does, once per hash: it shows in the history
+    // and counts as a past send for Recipient:check.
+    #[test]
+    fn ethereum_sign_and_send_records_one_row_per_hash() {
+        let (env, _w, a, keys) = evm_env();
+        crate::models::transaction::init(&env).unwrap();
+        crate::models::contact::init(&env).unwrap();
+        let url = mock_rpc_dispatch(&[
+            ("eth_getTransactionCount", r#""0x7""#),
+            ("eth_estimateGas", r#""0x5208""#),
+            ("eth_getBlockByNumber", r#"{"baseFeePerGas":"0x7"}"#),
+            ("eth_maxPriorityFeePerGas", r#""0x3b9aca00""#),
+            ("eth_sendRawTransaction", r#""0xABC123""#),
+        ]);
+        let to = "0x000000000000000000000000000000000000dead";
+        let params = serde_json::json!({ "Id": a.id, "RPC": url, "Keys": keys, "Transaction": { "to": to, "value": "1000" } });
+        let out = sign_and_send_transaction(&env, &params).unwrap();
+        assert_eq!(out["hash"], "0xABC123", "the reply is unchanged");
+
+        let rows = crate::models::transaction::list(&env).unwrap();
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+        assert_eq!(row.hash, "0xabc123");
+        assert_eq!(row.from, a.address);
+        assert_eq!(row.to, to);
+        assert_eq!(row.kind, "transfer");
+        assert_eq!(row.nonce, 7);
+        assert_eq!(row.gas, 21000);
+        assert_eq!(row.format, "eip1559");
+        assert_eq!(row.max_fee_per_gas, (7 * 2 + 1_000_000_000u64).to_string());
+        assert_eq!(row.value.as_ref().map(|v| v.to_string()), Some(crate::Amount::new_raw(1000.into(), 0).to_string()));
+        assert_eq!(row.data, "0x");
+        // The network a send resolves to (here the current one, the
+        // ephemeral Ethereum mainnet when none is selected).
+        assert_eq!(row.network, super::super::network_for_kind(&env, &serde_json::json!({}), "evm").unwrap().id);
+        assert!(!row.created.is_empty());
+        // The signed transaction (as broadcast) is kept like any other row;
+        // nothing of the unlock keys is.
+        let stored = serde_json::to_string(row).unwrap();
+        for k in &keys {
+            assert!(!stored.contains(k["Key"].as_str().unwrap()));
+            assert!(!stored.contains(k["Id"].as_str().unwrap()));
+        }
+        let raw = base64::engine::general_purpose::STANDARD.decode(&row.raw).unwrap();
+        assert_eq!(format!("0x{}", raw.iter().map(|b| format!("{b:02x}")).collect::<String>()), out["raw"].as_str().unwrap());
+
+        // The same hash again (the mock node answers it to every send): no
+        // second row.
+        sign_and_send_transaction(&env, &params).unwrap();
+        assert_eq!(crate::models::transaction::list(&env).unwrap().len(), 1);
+
+        let check = crate::recipient::check(&env, &crate::recipient::CheckInput { chain: crate::recipient::Chain::Evm, address: to, account: Some(&a) }).unwrap();
+        assert_eq!(check["sentCount"], 1, "{check}");
+        assert_eq!(check["firstTime"], false, "{check}");
     }
 
     // Audit H1: offline signing has no Network to fall back on, so chainId is
