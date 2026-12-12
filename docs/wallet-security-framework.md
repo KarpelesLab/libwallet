@@ -61,7 +61,7 @@ Counts:
 
 | | A | B | C | D | N/A | Total |
 |---|---|---|---|---|---|---|
-| WSR / WSB checks | 10 | 16 | 4 | 4 | 0 | 34 |
+| WSR / WSB checks | 10 | 17 | 4 | 3 | 0 | 34 |
 | WSC controls | 15 | 18 | 8 | 6 | 3 | 50 |
 
 The WSB tests and the WSR checks carry the same IDs and test the same thing
@@ -108,7 +108,7 @@ time, so nothing is signed without the user unlocking a share.
 | PERM-002~Browser | Wallet unlock before requests | **B** | As above. Password vault entries (`Backend: password`) are unsealed with `Vault:unlock`. | Same, for browser hosts. |
 | PERM-003 | Mismatching EIP-712 chainId detection | **A** | `eth_signTypedData*` refuses a domain whose `chainId` differs from the active EVM chain, before any prompt (`web3.rs:673`). Test `sign_typed_data_rejects_a_foreign_domain_chain_id` (`web3.rs:1243`). `eth_sendTransaction` does the same for a tx `chainId` (`web3.rs:745`, test at `web3.rs:1192`). | Nothing. |
 | PERM-004 | Connected dApp management | **B** | `Web3/Connection` lists (`GET`, optional `Host`) and deletes (`DELETE`) connected sites (`web3.rs:17`); Dart `client.web3Connections`. After a delete, `eth_accounts` returns `[]` and signing is refused (test `revoke_permissions_disconnects_and_stops_leaking_address`, `web3.rs:1016`). WalletConnect: `WalletConnect:sessions` / `WalletConnect:disconnect`. No `accountsChanged` is pushed to the open page on delete ([G11](#g11-provider-events-chainchanged-and-disconnect)). | Build a "Connected sites" screen listing both and offering revoke. |
-| PERM-005 | Token approval management | **D** | No allowance listing. Revoke calldata can be built with `Swap:buildApprovalData {Spender, Amount:"0"}`. See [G8](#g8-token-allowance-listing-and-revoke). | Until G8: link to an external revoke tool (e.g. revoke.cash) from the account screen; the WSR accepts a link. |
+| PERM-005 | Token approval management | **B** | `Token:allowances {Account \| Address, Network \| ChainId, FromBlock?, MaxBlocks?, ChunkSize?, Spenders?, RPC?}` (`rust/src/handlers/allowance.rs`) lists the approvals still in force: ERC-20 allowances, ERC-721 / ERC-1155 `approvalForAll`, and Uniswap Permit2 sub-allowances of tokens that approve Permit2. Candidates come from the owner's `Approval` / `ApprovalForAll` / Permit2 logs (chunked `eth_getLogs`, the range halved when the node refuses it), then every pair is read live (`allowance`, `isApprovedForAll`, Permit2 `allowance`), so revoked and expired approvals are dropped. Each entry has token, symbol, decimals, spender, `spenderLabel` (contract registry), the raw and decimal-scaled allowance and `unlimited` (≥ 2^255). A per-account cursor in the config store makes later calls scan only new blocks; the first call covers the latest 2,000,000 blocks (older history: `FromBlock`, then `scan.nextFromBlock`). `Token:buildRevoke {Account, Token, Spender, Kind}` returns the unsigned `approve(spender, 0)`, `setApprovalForAll(operator, false)` or Permit2 `approve(token, spender, 0, 0)` as a `Transaction` for `Transaction:signAndSend` / `Account:signAndSendTransaction`. Dart `client.tokens.allowances()` / `buildRevoke()`. Tests in `rust/src/handlers/allowance/tests.rs`. Privacy: the log query names the address to the RPC node. | Build an "Approvals" screen from `Token:allowances`: flag `unlimited` entries and empty `spenderLabel`s, offer Revoke via `Token:buildRevoke` and the normal signing sheet. Say that the scan asks the RPC node about the address; use a node the user trusts. |
 | PERM-006 | eth_sign method disabled | **A** | `eth_sign`, `eth_signTransaction` and every other unimplemented `eth_sign*` method (any case) are refused with 4200 and never relayed (`web3.rs:198-220`). Test `passthrough_refuses_node_management_and_key_methods` (`web3.rs:1128`). WalletConnect sessions never advertise them, even if the host's `Methods` allow-list names them (`rust/src/walletconnect.rs:651`, test `build_namespaces_never_advertises_refused_methods`, `rust/tests/walletconnect.rs:313`). | Forward WC requests to `Web3:request`; don't answer `eth_sign` in your own handler. |
 | PERM-007~Mobile | Confirmation for requests from WalletConnect | **B** | Session proposals need `WalletConnect:approveSession`. Requests outside the approved chains, methods or accounts are answered with WC errors 5100/5101/5103 before reaching the app (`wcmanager.rs:120-131`; tests `request_violation_enforces_approved_namespaces`, `request_account_violation_enforces_approved_accounts` in `rust/tests/walletconnect.rs`, `requests_outside_approved_namespaces_are_auto_rejected` in `rust/tests/wcmanager_audit.rs`). The rest are events the app must answer. | Route every `wc_session_request` through `Web3:request` so the normal approval prompts fire; never answer a signing method without a prompt. Note [G13](#g13-walletconnect-request-routing): the documented routing is broken today. |
 | PERM-008~Browser | User consent for dApp access | **A** | `eth_accounts` returns only accounts connected to the exact origin, else `[]` (`web3.rs:96`); `personal_sign`, `eth_signTypedData*`, `eth_sendTransaction` refuse an origin with no connection or an unconnected `from` (`web3.rs:403`, `749`, `802`). `eth_requestAccounts` always raises a `connect` prompt. Test `eth_accounts_is_scoped_to_the_connected_origin` (`web3.rs:1106`). `eth_decrypt` / `eth_getEncryptionPublicKey` and the other wallet-only methods (`solana_*`, `mpurse_*`, `snap_*`, `metamask_*` not implemented) answer 4200 without contacting the RPC node, so the address is not leaked to it (`web3.rs:207`, test `wallet_only_methods_are_refused_without_contacting_the_node`, `web3.rs:1465`). | Nothing. |
@@ -214,6 +214,11 @@ libwallet request to use. "Dart" refers to `LibwalletClient`.
    `client.web3Connections.list()`), revoke with `DELETE Web3/Connection/<id>`;
    WalletConnect sessions from `WalletConnect:sessions`, revoke with
    `WalletConnect:disconnect {Topic}` (PERM-004, WSC 4.8).
+   **Token approvals screen** (PERM-005): `Token:allowances {Account,
+   Network}` (Dart `client.tokens.allowances(...)`), revoke with
+   `Token:buildRevoke {Account, Token, Spender, Kind}` and sign the returned
+   `transaction` through the usual confirm sheet. Tell the user the scan
+   reveals the address to the RPC node (`eth_getLogs` filtered on it).
 3. **WalletConnect proposals**: show the dApp's self-reported `name`/`url`
    as unverified. `WalletConnect:approveSession` offers only the methods
    `Web3:request` implements when you pass no `Methods`, and never
@@ -332,20 +337,6 @@ Files: new `rust/src/origin.rs` and `rust/src/origin_data/`, the
 `Web3:request` should refuse `http://` origins other than loopback unless
 the host opted in. WSC 6.1. Files: `rust/src/web3/provider.js`, `web3.rs`
 (`host_key` / `request` entry).
-
-### G8. Token allowance listing and revoke
-
-Add `Token:allowances {Account, Network}`:
-
-1. find spenders from `Approval` / `ApprovalForAll` logs where the account
-   is the owner (chunked `eth_getLogs`);
-2. read the live allowance with `allowance(owner, spender)`;
-3. label spenders from the contract registry.
-
-Also add `Token:buildRevoke {Token, Spender}`, returning `approve(spender, 0)`
-or `setApprovalForAll(operator, false)`. PERM-005.
-Files: new `rust/src/handlers/allowance.rs`, the route in
-`rust/src/handlers/mod.rs`, `dart/lib/src/api/token_api.dart`.
 
 ### G9. Password policy
 
