@@ -434,6 +434,15 @@ pub fn sign_bitcoin_tx(mnemonic: &str, passphrase: &str, tx_json: &str) -> R<Str
     if p.utxos.is_empty() {
         return Err("no UTXOs provided".into());
     }
+    // Both addresses must be Bitcoin mainnet ones, checked before any key is
+    // derived: `BtcTx::add_output` alone takes any network's address (a
+    // testnet `tb1…`, a Litecoin `ltc1…` with the same program) and would pay
+    // it. The change address is checked even when no change output is made.
+    for (what, address) in [("to", &p.to), ("changeAddress", &p.change)] {
+        if !crate::bitcoin::is_address_of(BTC_CHAIN_ID, address) {
+            return Err(format!("{what}: {address:?} is not a Bitcoin mainnet address"));
+        }
+    }
     let seed = Zeroizing::new(bip39::mnemonic_to_seed(mnemonic, passphrase));
     let key = secp_key(&seed[..], BTC_PATH)?;
 
@@ -463,10 +472,10 @@ pub fn sign_bitcoin_tx(mnemonic: &str, passphrase: &str, tx_json: &str) -> R<Str
             witnesses: Vec::new(),
         });
     }
-    tx.add_output(&p.to, p.amount).map_err(|e| e.to_string())?;
+    crate::bitcoin::add_chain_output(&mut tx, BTC_CHAIN_ID, &p.to, p.amount).map_err(|e| e.to_string())?;
     let change = total - spend;
     if change > crate::bitcoin::change_floor(BTC_CHAIN_ID) {
-        tx.add_output(&p.change, change).map_err(|e| e.to_string())?;
+        crate::bitcoin::add_chain_output(&mut tx, BTC_CHAIN_ID, &p.change, change).map_err(|e| e.to_string())?;
     }
 
     // One key signs every input; each carries the same reconstructed scriptPubKey.
@@ -724,5 +733,45 @@ mod tests {
         assert_eq!(dropped, "0200000000010111111111111111111111111111111111111111111111111111111111111111110100000000ffffffff019680010000000000160014751e76e8199196d454941c45d1b3a323f1433bd602483045022100a67096c66494115d48af077f874c233f9d599973dbb36204e48b36b50ce974700220533ab878dd419f8c9f53b85f8ffdecb1e1a4d4b7c665c051b0fc38a44db1b49301210330d54fd0dd420a6e5f8d3624f5f3482cae350f79d5f0753bf5beef9c2d91af3c00000000");
         // Two outputs: 98453 to the recipient, 547 (0x0223) of change.
         assert_eq!(kept, "0200000000010111111111111111111111111111111111111111111111111111111111111111110100000000ffffffff029580010000000000160014751e76e8199196d454941c45d1b3a323f1433bd62302000000000000160014c0cebcd6c3d3ca8c75dc5ec62ebe55330ef910e20247304402205bcf273510804fc5efab8afb4b7459b41cb55c458d10810543cbf05590b47f1f02207c2ddda461033711baffc8f0a7a28d63b56296587603ecd3ed5f8c86c8a43b2d01210330d54fd0dd420a6e5f8d3624f5f3482cae350f79d5f0753bf5beef9c2d91af3c00000000");
+    }
+
+    /// The recipient and the change address must be Bitcoin mainnet
+    /// addresses: another network's (testnet, Litecoin, Bitcoin Cash, the
+    /// same key's), a malformed one or an empty one is refused, whether or not
+    /// a change output would be made.
+    #[test]
+    fn bitcoin_tx_refuses_other_networks_addresses() {
+        let a = derive_addresses(M, "").unwrap();
+        let pk = hdderive::derive_pubkey_for_path(&bip39::mnemonic_to_seed(M, ""), "secp256k1", BTC_PATH).unwrap();
+        let pk: [u8; 33] = pk.as_slice().try_into().unwrap();
+        let on = |script: &str, net: &str| crate::bitcoin::address_for(&pk, script, net).unwrap();
+        let sign = |to: &str, change: &str, amount: u64| {
+            let tx = serde_json::json!({ "utxos": [{ "txid": "11".repeat(32), "vout": 1, "value": 100_000 }], "to": to, "amountSats": amount, "feeSats": 1000, "changeAddress": change });
+            sign_bitcoin_tx(M, "", &tx.to_string())
+        };
+        assert!(sign(&a.bitcoin, &a.bitcoin, 40_000).is_ok());
+        let bad = [
+            on("p2wpkh", "bitcoin-testnet"),
+            on("p2pkh", "bitcoin-testnet"),
+            on("p2wpkh", "litecoin"),
+            on("p2pkh", "litecoin"),
+            on("p2pkh", "dogecoin"),
+            on("p2pkh", "bitcoincash"),
+            "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t5".to_owned(), // bad checksum
+            "not an address".to_owned(),
+            String::new(),
+        ];
+        for addr in &bad {
+            let e = sign(addr, &a.bitcoin, 40_000).unwrap_err();
+            assert!(e.starts_with("to:"), "{addr}: {e}");
+            let e = sign(&a.bitcoin, addr, 40_000).unwrap_err();
+            assert!(e.starts_with("changeAddress:"), "{addr}: {e}");
+            // No change output (all but the fee is sent): still refused.
+            assert!(sign(&a.bitcoin, addr, 99_000).is_err(), "{addr}");
+        }
+        // Every mainnet script type is taken.
+        for script in ["p2pkh", "p2sh:p2wpkh", "p2wpkh", "p2tr"] {
+            assert!(sign(&on(script, "bitcoin"), &a.bitcoin, 40_000).is_ok(), "{script}");
+        }
     }
 }
