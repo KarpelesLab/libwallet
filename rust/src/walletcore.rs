@@ -57,8 +57,10 @@ const ARGON2_AD: &[u8] = b"libwallet web vault v2";
 /// The version [`encrypt`] writes.
 pub const VAULT_VERSION: u8 = VAULT_V2_ARGON2ID;
 const VAULT_HEADER: usize = 3 + 16 + 24 + 16; // prefix+version ‖ salt ‖ nonce ‖ tag
-/// Below this many sats a change output costs more than it's worth (dust).
-const DUST_SATS: u64 = 546;
+/// The chain [`sign_bitcoin_tx`] signs for: its key is BIP-84 coin type 0
+/// ([`BTC_PATH`]), so only Bitcoin. A change of at most that chain's
+/// [`crate::bitcoin::change_floor`] (546 satoshi) is left to the fee.
+const BTC_CHAIN_ID: &str = "bitcoin";
 
 type R<T> = Result<T, String>;
 
@@ -463,7 +465,7 @@ pub fn sign_bitcoin_tx(mnemonic: &str, passphrase: &str, tx_json: &str) -> R<Str
     }
     tx.add_output(&p.to, p.amount).map_err(|e| e.to_string())?;
     let change = total - spend;
-    if change > DUST_SATS {
+    if change > crate::bitcoin::change_floor(BTC_CHAIN_ID) {
         tx.add_output(&p.change, change).map_err(|e| e.to_string())?;
     }
 
