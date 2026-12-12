@@ -47,8 +47,11 @@ when it is a Bitcoin-family one (the browser falls back to Bitcoin).
 
 Without `Inputs`, outputs are selected largest first until the amount and the
 fee are covered. What is left comes back to the account's next unused change
-address (`m/1/<n>`). A change of 546 satoshi or less is not made an output:
-it is left to the fee.
+address (`m/1/<n>`). A change at or below the chain's floor is not made an
+output: it is left to the fee. The floor is 546 satoshi, Litecoin 5460,
+Dogecoin 0.01 DOGE (see the dust table in [keytool.md](keytool.md)), and
+every signer uses it: this plan, the air-gapped signer's request and the
+web wallet's Bitcoin signer.
 
 The reply (amounts in satoshi):
 

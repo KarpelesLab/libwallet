@@ -18,6 +18,14 @@
   5460 by script in the KeyTool) and 0.01 DOGE on Dogecoin, for the
   wallet's sends and the KeyTool alike. A Dogecoin or Litecoin send that
   used to make a small change output now pays it as fee.
+- **(change) Every Bitcoin-family signer uses the per-chain dust floor.**
+  The air-gapped signer's `Airgap:signRequest` with `{To, Amount}` left
+  change of up to 546 satoshi to the fee on every chain; it now uses the
+  chain's floor, so a Litecoin request leaves change up to 5460 litoshi
+  and a Dogecoin one up to 0.01 DOGE to the fee instead of asking the
+  device to sign an output the network would not relay. The web wallet's
+  Bitcoin signer takes the same floor (546 satoshi: it signs Bitcoin
+  only). Bitcoin transactions are unchanged.
 
 - **(new) WalletConnect reconnects to the relay by itself.** When the
   relay drops the connection, libwallet dials again with jittered
