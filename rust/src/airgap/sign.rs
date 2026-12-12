@@ -470,7 +470,9 @@ fn build_bitcoin(env: &Env, account: &Account, info: &AccountKeyInfo, tx: &Json,
     }
     // A change of at most the chain's floor (Bitcoin 546, Litecoin 5460,
     // Dogecoin 0.01 DOGE) is left to the fee: its nodes would not relay it.
-    if change > crate::bitcoin::change_floor(chain_id) {
+    // The summary says what the transaction does: that change is fee.
+    let (fee, change) = if change > crate::bitcoin::change_floor(chain_id) { (fee, change) } else { (fee + change, 0) };
+    if change > 0 {
         let idx = crate::bitcoin::next_change_index(&all);
         let (child, _) = crate::hdderive::derive_pub_tweak(&account_pub, &account_cc, &[1, idx]).map_err(|e| Error::Env(e.to_string()))?;
         let addr = crate::bitcoin::address_for(&child, script, tag)?;
