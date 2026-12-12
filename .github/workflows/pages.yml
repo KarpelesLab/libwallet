@@ -83,6 +83,36 @@ jobs:
       - name: Check the key tool's EVM hosts and CSP against the built chain registry
         run: node web/tools/check-keytool-hosts.mjs web/pkg
 
+      # The headless-Chrome smoke test (web/tools/e2e/README.md) needs Node 22+
+      # (global WebSocket) and Chrome; it serves web/ itself, offline.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Find the runner's Chrome
+        run: |
+          chrome="$(command -v google-chrome-stable || command -v google-chrome || true)"
+          if [ -z "$chrome" ]; then echo "::error::no Google Chrome on this runner"; exit 1; fi
+          "$chrome" --version
+          echo "CHROME=$chrome" >> "$GITHUB_ENV"
+
+      # Ubuntu 24.04 restricts the unprivileged user namespaces Chrome's
+      # sandbox uses (AppArmor), so CI runs it unsandboxed: the page is our own
+      # static site, served from 127.0.0.1, with every other request blocked.
+      - name: Browser smoke test (headless Chrome)
+        timeout-minutes: 15
+        env:
+          E2E_NO_SANDBOX: '1'
+        run: node web/tools/e2e/e2e.mjs --artifacts "$RUNNER_TEMP/e2e"
+
+      - name: Upload the smoke test's screenshots and logs
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: e2e-artifacts
+          path: ${{ runner.temp }}/e2e
+          if-no-files-found: ignore
+
       - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@v3
         with:
