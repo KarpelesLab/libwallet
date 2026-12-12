@@ -2,11 +2,14 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
 <meta name="color-scheme" content="dark" />
 <!-- CSP: no inline/foreign script (wasm needs only 'wasm-unsafe-eval');
-     connect-src stays open to https:/wss: because RPC, API and relay
-     endpoints come from the Network model / user settings at runtime;
+     connect-src lists only the hosts the wallet uses (all from the wasm):
+     chain RPC (rpc.modchain.net), the backend (www.atonline.com), Spot
+     relays (*.g-dns.net), the Ledger manager. web/tools/check-csp.mjs keeps
+     this list and the code in step: change them together. A host not listed
+     (e.g. a custom RPC) is blocked by design.
      'unsafe-inline' in style-src only covers the static style="" attributes.
      frame-ancestors can't be set from a meta tag: app.js refuses to run framed. -->
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' https: wss:; base-uri 'none'; form-action 'none'; object-src 'none'" />
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' https://rpc.modchain.net https://www.atonline.com wss://*.g-dns.net https://manager.api.live.ledger.com wss://scriptrunner.api.live.ledger.com; base-uri 'none'; form-action 'none'; object-src 'none'" />
 <meta name="description" content="A self-custodial cryptocurrency wallet that runs entirely in your browser. Keys are generated locally and never leave this device." />
 <title>libwallet — self-custodial browser wallet</title>
 <link rel="stylesheet" href="./styles.css" />

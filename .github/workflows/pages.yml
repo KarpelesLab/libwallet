@@ -74,6 +74,12 @@ jobs:
       - name: Test KeyTool transactions (Bitcoin, EVM, Solana; offline) in the built WASM
         run: node web/tools/test-keytool-tx.mjs web/pkg
 
+      - name: Test the vault KDF upgrade (PBKDF2 → Argon2id) in the built WASM
+        run: node web/tools/test-vault-migrate.mjs web/pkg
+
+      - name: Check the wallet CSP's connect-src against the hosts the code uses
+        run: node web/tools/check-csp.mjs web/pkg
+
       - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@v3
         with:

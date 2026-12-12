@@ -373,7 +373,7 @@ it yet. Against what does apply:
 |---|---|
 | Manual lock (PHYS-004) | Done: Lock button (`index.html:32`); `lock()` wipes the mnemonic, the key-wallet seal and the backend's wallet handles and unlock material (share password, passkey-2FA record with its password, passkey handle) in the MPC branch too (`dropBackendUnlockMaterial`), closes a revealed secret and clears a copied one. |
 | Auto-lock (PHYS-006~Browser) | Done: after 5 minutes without input (1 to 15 in Settings), and at once on returning to a tab hidden for longer; it runs `lock()` (`wireAutoLock`). Hardware sessions are left connected (no secret; a firmware update may be running). |
-| Password policy (PHYS-002~Browser) | Done: the vault password must pass `Password:check` (the reasons are shown, the meter is its `Strength`), and `encrypt_blob` enforces the same policy. Wrong passwords (unlock, passphrase preview, reveal re-check) back off after 3 tries, 1 s doubling to 5 min (`vaultDecrypt`), in memory only: a reload starts over, and anyone who copies the `localStorage` blob can guess offline (see Vault storage). The MPC unlock password is not checked locally. |
+| Password policy (PHYS-002~Browser) | Done: the vault password must pass `Password:check` (the reasons are shown, the meter is its `Strength`), and `encrypt_blob` enforces the same policy. Wrong passwords (unlock, passphrase preview, reveal re-check) back off after 3 tries, 1 s doubling to 5 min (`vaultDecrypt`), in memory only: a reload starts over, and anyone who copies the `localStorage` blob can guess offline, so the Argon2id KDF is the real defence (see Vault storage). The MPC unlock password is not checked locally. |
 | Seed access control (PHYS-005) | Done: the password is re-entered and the vault decrypted again (`app.js:1295-1321`). |
 | Seed access warning (PHYS-003) | Done (`app.js:1299`, `1352`, `1376`). |
 | Seed obfuscation (WSC 4.19) | Done: blurred at onboarding and in the settings reveal, shown while held or after "Show" (`secretBlur`). |
@@ -383,8 +383,8 @@ it yet. Against what does apply:
 | Explorer links (VERI-002) | Partial: tx hash link after broadcast only (`app.js:1260`). |
 | Full values (WSC 4.20) | Partial: the confirm screen shows the recipient in full; balances are cut to 8 decimals. |
 | Simulation (VERI-003) | Partial: EVM revert check and gas estimate for native sends (`app.js:1213`). |
-| Trackers (WSC 1.3) | Done: a single first-party script, strict CSP (`index.html:4-9`), JS frame-buster (`app.js:91`). `connect-src` allows any `https:`/`wss:`. |
-| Vault storage (WSC 7.1/7.3) | Partial: the mnemonic blob is in `localStorage`, under PBKDF2-SHA256 at 210 000 iterations (`rust/src/walletcore.rs:41`), not the Argon2id used by `Vault`. Shared GitHub Pages origin, per a code comment (`app.js:1827`). |
+| Trackers (WSC 1.3) | Done: first-party scripts only, strict CSP (`index.html`), JS frame-buster. `connect-src` lists only the hosts the wasm talks to: `rpc.modchain.net` (chain RPC), `www.atonline.com` (backend, Spot discovery), `wss://*.g-dns.net` (Spot relays), and the Ledger manager / script runner. `web/tools/check-csp.mjs` (Pages CI) fails when the list and the code drift apart. No custom-RPC feature exists in the page, so no wildcard; a host outside the list is blocked. |
+| Vault storage (WSC 7.1/7.3) | Partial: the blob is in `localStorage`, now Argon2id 64 MiB × 3 (`walletcore::encrypt`, format `LW2`, the cost `Vault` uses); old PBKDF2 (`LW1`) vaults are re-sealed at their next unlock, keeping the old blob until the new one is verified and the next unlock succeeds (`web/vault-upgrade.mjs`, see [secret-storage.md](secret-storage.md#the-web-wallets-vault)). Still a password-only blob an attacker can copy and guess offline, on a shared GitHub Pages origin. |
 | Passkeys (PHYS-002, WSC 3.2) | Done for the MPC wallets (WebAuthn PRF seal); the mnemonic vault is password-only. |
 
 ## Running the Coinspect testing tool
