@@ -268,6 +268,57 @@ fn evm_amount_exponent_is_applied() {
     LibwalletDestroy(h);
 }
 
+// G4 / VERI-001: the ERC-20 recipient only survives as calldata (where its
+// case is gone), so its EIP-55 checksum is checked before it is encoded. A bad
+// one is refused by validate, simulate and signAndSend, before any node call
+// that signs; a lowercase one goes through with a warning.
+#[test]
+fn erc20_recipient_checksum_is_checked() {
+    let h = new_env();
+    let (from, keys) = account(h, "secp256k1", "ethereum");
+    register_token(h);
+    let (rpc, log) = mock_node();
+    let good = "0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed";
+    let bad = "0x5AAeb6053F3E94C9b9A09f33669435E7Ef1BeAed";
+    let tx = |to: &str| {
+        json!({"type":"transfer","from":from,"to":to,"asset":format!("evm.1.{TOKEN}"),
+            "amount":{"v":"1500000","e":6},"RPC":rpc})
+    };
+    let codes = |r: &Value| -> Vec<String> {
+        r["data"]["warnings"].as_array().map(|w| w.iter().map(|x| x["code"].as_str().unwrap().to_owned()).collect()).unwrap_or_default()
+    };
+
+    let r = request(h, &json!({"path":"Transaction:validate","params":tx(bad)}));
+    assert_ne!(r["result"], "success", "{r}");
+    assert!(r.to_string().contains("bad EIP-55 checksum"), "{r}");
+    let r = request(h, &json!({"path":"Transaction:simulate","params":tx(bad)}));
+    assert_ne!(r["result"], "success", "{r}");
+    assert!(r.to_string().contains("bad EIP-55 checksum"), "{r}");
+    let mut p = tx(bad);
+    p["Keys"] = keys.clone();
+    let r = request(h, &json!({"path":"Transaction:signAndSend","params":p}));
+    assert_ne!(r["result"], "success", "{r}");
+    assert!(r.to_string().contains("bad EIP-55 checksum"), "{r}");
+    assert!(calls(&log, "eth_sendRawTransaction").is_empty());
+
+    // Checksummed: no warning. Lowercase: accepted, flagged.
+    let r = request(h, &json!({"path":"Transaction:validate","params":tx(good)}));
+    assert_eq!(r["result"], "success", "{r}");
+    assert!(!codes(&r).contains(&"recipient_no_checksum".to_string()), "{r}");
+    let lower = good.to_lowercase();
+    for path in ["Transaction:validate", "Transaction:simulate"] {
+        let r = request(h, &json!({"path":path,"params":tx(&lower)}));
+        assert_eq!(r["result"], "success", "{path}: {r}");
+        assert!(codes(&r).contains(&"recipient_no_checksum".to_string()), "{path}: {r}");
+    }
+    let mut p = tx(&lower);
+    p["Keys"] = keys;
+    let r = request(h, &json!({"path":"Transaction:signAndSend","params":p}));
+    assert_eq!(r["result"], "success", "{r}");
+    assert_eq!(r["data"]["data"], format!("0xa9059cbb{:0>64}{:0>64}", &lower[2..], "16e360"));
+    LibwalletDestroy(h);
+}
+
 // An SPL `to` is the recipient owner; a token account given there would get
 // an ATA nobody can spend from. Refused, in the build every path shares.
 #[test]

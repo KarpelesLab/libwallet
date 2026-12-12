@@ -56,8 +56,10 @@ pub async fn simulate_impl(env: &Env, params: &Value) -> ApiResult {
         "evm" => {
             let rpc = super::resolve_rpc_for_kind(env, &np, "evm")?;
             let net = super::network_for_kind(env, &np, "evm")?;
-            let tx = evm_asset_tx(env, &net, tx)?;
-            Ok(Box::pin(simulate_evm(&rpc, &tx, net.native_decimals())).await)
+            let call_tx = evm_asset_tx(env, &net, tx)?;
+            let mut out = Box::pin(simulate_evm(&rpc, &call_tx, net.native_decimals())).await;
+            add_no_checksum_warning(&mut out, tx);
+            Ok(out)
         }
         "solana" => Box::pin(simulate_solana(env, &np, tx)).await,
         "tron" => Box::pin(simulate_tron(env, &np, tx)).await,
@@ -1149,6 +1151,11 @@ pub(crate) fn evm_call(tx: &Value, decimals: i64) -> Result<EvmCall<'_>, ApiErro
         return Err(ApiError::new(400, "erc20_transfer requires encoded Data (0x transfer calldata)"));
     }
     let to = tx.get("to").and_then(Value::as_str).unwrap_or("").to_string();
+    // The EIP-55 rule every EVM signer applies, up front: a preview, a
+    // validation and every signing path refuse a bad checksum the same way.
+    if !to.is_empty() && to != "0x" {
+        crate::evm::check_address_str(&to).map_err(|e| ApiError::new(400, format!("to: {e}")))?;
+    }
     Ok(EvmCall { to, value, value_field, data })
 }
 
@@ -1181,12 +1188,11 @@ pub(crate) fn evm_asset_tx<'a>(
     if units.sign() != num_bigint::Sign::Plus || units.bits() > 256 {
         return Err(ApiError::new(400, "amount out of range"));
     }
+    // The recipient only survives as calldata bytes, where its case (the
+    // EIP-55 checksum) is gone: check it here, before it is encoded.
     let to = tx.get("to").and_then(Value::as_str).unwrap_or("");
-    let addr = to
-        .strip_prefix("0x")
-        .filter(|a| a.len() == 40 && a.bytes().all(|b| b.is_ascii_hexdigit()))
-        .ok_or_else(|| ApiError::new(400, "erc20 recipient must be a 0x-prefixed 20-byte address"))?;
-    let data = format!("0x{}{:0>64}{:0>64}", hex_lower(&ERC20_TRANSFER_SELECTOR), addr.to_lowercase(), units.to_str_radix(16));
+    let addr = crate::evm::check_address_str(to).map_err(|e| ApiError::new(400, format!("erc20 recipient: {e}")))?;
+    let data = format!("0x{}{:0>64}{:0>64}", hex_lower(&ERC20_TRANSFER_SELECTOR), hex_lower(&addr.bytes), units.to_str_radix(16));
     let mut out = tx.clone();
     out["type"] = json!("erc20_transfer");
     out["to"] = json!(token.address);
@@ -1195,6 +1201,17 @@ pub(crate) fn evm_asset_tx<'a>(
         m.remove("value");
     }
     Ok(std::borrow::Cow::Owned(out))
+}
+
+/// Add the `recipient_no_checksum` warning to a preview `out` when the `to` of
+/// the caller's `tx` (the recipient they typed: before an ERC-20 send is routed
+/// to the token contract) is written without an EIP-55 checksum.
+pub(crate) fn add_no_checksum_warning(out: &mut Value, tx: &Value) {
+    let Some(w) = tx.get("to").and_then(Value::as_str).and_then(|to| crate::evm::no_checksum_warning(to, "to")) else { return };
+    match out.get_mut("warnings").and_then(Value::as_array_mut) {
+        Some(list) => list.push(w),
+        None => out["warnings"] = json!([w]),
+    }
 }
 
 /// Strict hex decode (no prefix): hex digits only, which also keeps the
@@ -1532,7 +1549,8 @@ mod tests {
     #[test]
     fn simulate_evm_matches_selectors_on_bytes_and_warns_on_approvals() {
         let env = Env::init_memory().unwrap();
-        let to = "0x00000000000000000000000000000000000000bb";
+        // Digits only: no EIP-55 case to carry, so no recipient_no_checksum warning.
+        let to = "0x0000000000000000000000000000000000000099";
         let sim = |data: String| {
             let (rpc, _) = mock_rpc_log(r#""0x""#);
             simulate(&env, &json!({ "type": "evm", "to": to, "data": data, "RPC": rpc })).unwrap()
@@ -1656,7 +1674,7 @@ mod tests {
     #[test]
     fn simulate_evm_decodes_nft_calls_and_flags_large_approvals() {
         let env = Env::init_memory().unwrap();
-        let to = "0x00000000000000000000000000000000000000bb";
+        let to = "0x0000000000000000000000000000000000000099"; // digits only: no checksum warning
         let codes = |out: &Value| -> Vec<String> {
             out["warnings"].as_array().map(|w| w.iter().map(|x| x["code"].as_str().unwrap().to_owned()).collect()).unwrap_or_default()
         };
@@ -1735,6 +1753,31 @@ mod tests {
         let env = Env::init_memory().unwrap();
         let out = simulate(&env, &json!({ "type": "evm", "to": "0xbb", "data": "0x\u{e9}\u{e9}\u{e9}\u{e9}", "RPC": "http://127.0.0.1:1" })).unwrap();
         assert_eq!(out["willRevert"], true, "{out}");
+    }
+
+    // G4 / VERI-001: a bad EIP-55 checksum in `to` is what the signer refuses,
+    // so the preview reports it as failing, without calling the node; an
+    // address without a checksum previews with a warning.
+    #[test]
+    fn simulate_evm_checks_the_recipient_checksum() {
+        let env = Env::init_memory().unwrap();
+        let codes = |out: &Value| -> Vec<String> {
+            out["warnings"].as_array().map(|w| w.iter().map(|x| x["code"].as_str().unwrap().to_owned()).collect()).unwrap_or_default()
+        };
+        let (rpc, seen) = mock_rpc_log(r#""0x""#);
+        let out = simulate(&env, &json!({ "type": "evm", "to": "0x5AAeb6053F3E94C9b9A09f33669435E7Ef1BeAed", "value": "1", "RPC": rpc })).unwrap();
+        assert_eq!(out["willRevert"], true, "{out}");
+        assert!(out["revertReason"].as_str().unwrap().contains("bad EIP-55 checksum"), "{out}");
+        assert!(seen.lock().unwrap().is_empty());
+        assert!(evm_call(&json!({ "to": "0x5AAeb6053F3E94C9b9A09f33669435E7Ef1BeAed" }), 18).is_err());
+
+        let (rpc, _) = mock_rpc_log(r#""0x""#);
+        let out = simulate(&env, &json!({ "type": "evm", "to": "0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed", "value": "1", "RPC": rpc })).unwrap();
+        assert!(!codes(&out).contains(&"recipient_no_checksum".to_string()), "{out}");
+        let (rpc, _) = mock_rpc_log(r#""0x""#);
+        let out = simulate(&env, &json!({ "type": "evm", "to": "0x5aaeb6053f3e94c9b9a09f33669435e7ef1beaed", "value": "1", "RPC": rpc })).unwrap();
+        assert_eq!(out["willRevert"], false, "{out}");
+        assert!(codes(&out).contains(&"recipient_no_checksum".to_string()), "{out}");
     }
 
     #[test]

@@ -146,7 +146,19 @@ pub fn validate(env: &Env, params: &Value) -> ApiResult {
     if solana {
         return validate_solana(env, &np, tx, typ);
     }
-    Ok(serde_json::json!({ "valid": true, "type": typ }))
+    let mut out = serde_json::json!({ "valid": true, "type": typ });
+    // EVM recipients: a bad EIP-55 checksum is refused (as every EVM signer
+    // would), one written without a checksum comes back with a warning.
+    if matches!(typ, "transfer" | "evm" | "erc20_transfer") && super::simulate::tx_chain(env, &np, tx)? == "evm" {
+        // (Only the checksum: a malformed `to` stays the signer's to refuse,
+        // as validation is structural.)
+        let to = s("to");
+        if to.strip_prefix("0x").is_some_and(|d| d.len() == 40 && d.bytes().all(|b| b.is_ascii_hexdigit())) {
+            crate::evm::check_address_str(to).map_err(|e| ApiError::new(400, format!("to: {e}")))?;
+        }
+        super::simulate::add_no_checksum_warning(&mut out, tx);
+    }
+    Ok(out)
 }
 
 /// Build the unsigned Solana transfer for `Transaction:validate`.
