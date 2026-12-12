@@ -676,6 +676,54 @@ async function solkeyScenario(page, check, origin) {
   const keypair = b58(Buffer.concat([Buffer.from(seedHex, 'hex'), edPub(Buffer.from(seedHex, 'hex'))]));
   const rv = await page.ev(`return $('#revealSecret').textContent`);
   check(rv.includes(keypair) && /Solana keypair, base58/.test(rv), 'reveal gives the base58 keypair Phantom imports');
+  await page.ev(`$('#modalBox [data-close]').click(); return 1`);
+
+  // Receive: the address and its QR code.
+  await page.ev(`$('#assetList [data-receive="solana"]').click(); return 1`);
+  await page.until(`return $('#modalScrim.open') && $('#modalBox').textContent.includes('${want}')`, 'receive sheet');
+  await sleep(300);
+  check(await page.ev(`const c = $('#rcCanvas'); return !!c && c.width > 0`), 'receive sheet draws a QR code');
+  await page.ev(`$('#modalBox [data-close]').click(); return 1`);
+
+  // Remove: names what is needed to restore, clears the vault.
+  await page.ev(`$('#removeWallet').click(); return 1`);
+  await page.until(`return $('#confirmRemoveGo')`, 'remove confirmation');
+  const removeText = await page.ev(`return $('#modalBox').textContent`);
+  check(/your private key/.test(removeText), 'remove confirmation names the private key (not a phrase)', removeText.replace(/\s+/g, ' ').trim());
+  await page.ev(`$('#confirmRemoveGo').click(); return 1`);
+  await page.until(`return $('#screen-onboarding.active')`, 'onboarding after remove');
+  check(await page.ev(`return ['libwallet.vault.v1', 'libwallet.vault.kind.v1', 'libwallet.vault.v1.backup'].every(k => localStorage.getItem(k) == null)`), 'remove clears the vault');
+}
+
+// ── Scenario: every other screen opens cleanly ──────────────────────────────
+
+async function tourScenario(page, check, origin) {
+  await page.goto(origin + '/');
+  await page.until(`return $('#screen-onboarding.active')`, 'onboarding screen');
+  await page.ev(`$('[data-go="hardware"]').click(); return 1`);
+  await page.until(`return shown($('[data-step="hardware"]'))`, 'hardware step');
+  for (const hw of ['ledger', 'keystone', 'catcard']) {
+    await page.ev(`$('[data-step="hardware"] [data-hw="${hw}"]').click(); return 1`);
+    await page.until(`return $('#screen-dashboard.active') && $('.tabpane.on[data-pane="ledger"]')`, `${hw} area`);
+    await sleep(400);
+    check(await page.ev(`return shown($('#lgBackToSetup')) && !shown($('.tabs button[data-tab="send"]'))`), `${hw}: console mode, way back shown`);
+    await page.ev(`$('#lgBackToSetup').click(); return 1`);
+    await page.until(`return $('#screen-onboarding.active')`, 'back to setup');
+  }
+  await page.ev(`$('[data-back="choose"]') ? $$('[data-back]').find(shown)?.click() : 0; return 1`);
+  await page.until(`return shown($('#openBackendConsole'))`, 'choose step');
+  await page.ev(`$('#openBackendConsole').click(); return 1`);
+  await page.until(`return $('#screen-dashboard.active') && $('.tabpane.on[data-pane="backend"]')`, 'backend console');
+  await sleep(500);
+  check(await page.ev(`return shown($('#bkBackToSetup'))`), 'backend console opens');
+  await page.ev(`$('#bkBackToSetup').click(); return 1`);
+  await page.until(`return $('#screen-onboarding.active')`, 'back to setup');
+
+  // Framed: refuses to run.
+  await page.goto(origin + '/tools/e2e/README.md');
+  await page.ev(`const f = document.createElement('iframe'); f.src = '/'; f.id = 'framed'; document.body.append(f); return 1`);
+  const framed = await page.until(`const d = $('#framed').contentDocument; return d && d.readyState === 'complete' && d.body && d.body.textContent.trim()`, 'framed wallet');
+  check(/cannot run inside a frame/.test(framed) && await page.ev(`return !$('#framed').contentDocument.querySelector('#screen-onboarding')`), 'framed: refuses to run', framed.slice(0, 120));
 }
 
 // ── Scenario: KeyTool, offline signing ──────────────────────────────────────
@@ -792,6 +840,7 @@ try {
   await runScenario(cdp, origin, 'migrate', (p, c) => migrateScenario(p, c, origin), balances);
   await runScenario(cdp, origin, 'create', (p, c) => createScenario(p, c, origin), balances);
   await runScenario(cdp, origin, 'solkey', (p, c) => solkeyScenario(p, c, origin), balances);
+  await runScenario(cdp, origin, 'tour', (p, c) => tourScenario(p, c, origin), balances);
   await runScenario(cdp, origin, 'keytool', (p, c) => keytoolScenario(p, c, origin));
 
   const failed = results.filter(r => r.error || r.checks.some(c => !c.ok));
