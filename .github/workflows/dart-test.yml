@@ -76,10 +76,13 @@ jobs:
         run: flutter test --concurrency=1 test/ffi_integration_test.dart
 
   # iOS simulator integration tests (FFI via Rust static archive).
-  # The Xcode build for the test host takes 25-40 minutes on CI.
+  # A passing run takes 25-29 minutes on the hosted runner (Rust archives
+  # ~12-17 min, simulator boot up to ~5 min, xcodebuild test 6-10 min), so a
+  # 30-minute limit cancelled slow-but-healthy runs mid-xcodebuild. 45 minutes
+  # leaves ~50% headroom while still bounding a hung simulator.
   test-ios:
     runs-on: macos-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v6
 
@@ -106,11 +109,17 @@ jobs:
         # SDK for all arches, and CocoaPods rejects an xcframework whose
         # simulator slice doesn't cover x86_64. prepare_command lipo's the two
         # sim slices into liblibwallet-iossimulator.a before xcodebuild.
+        #
+        # One cargo invocation for all three targets: each target's build ends
+        # in a long single-crate tail (tsslib, then libwallet itself) that
+        # leaves most cores idle, so building the targets in one job queue
+        # overlaps those tails instead of running them back to back.
         run: |
           cd rust
-          cargo build --release --target aarch64-apple-ios
-          cargo build --release --target aarch64-apple-ios-sim
-          cargo build --release --target x86_64-apple-ios
+          cargo build --release \
+            --target aarch64-apple-ios \
+            --target aarch64-apple-ios-sim \
+            --target x86_64-apple-ios
           cp target/aarch64-apple-ios/release/liblibwallet.a ../dart/ios/liblibwallet-ios-arm64.a
           cp target/aarch64-apple-ios-sim/release/liblibwallet.a ../dart/ios/liblibwallet-iossimulator-arm64.a
           cp target/x86_64-apple-ios/release/liblibwallet.a ../dart/ios/liblibwallet-iossimulator-x64.a
@@ -301,12 +310,57 @@ jobs:
           java-version: 17
 
       - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2.23.0
+        id: flutter
         with:
           channel: stable
+
+      # Gradle pulls its plugin classpath (flutter-plugin-loader, AGP, Kotlin)
+      # from Maven Central / the Gradle plugin portal on every cold run, and
+      # Maven Central answers hosted runners with "429 Too Many Requests" often
+      # enough to fail the job. A warm ~/.gradle avoids those downloads. The key
+      # carries the Flutter version because flutter_tools' Gradle plugin pins
+      # its own dependency versions; restore-keys still reuses an older cache.
+      - name: Cache Gradle
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-flutter-${{ steps.flutter.outputs.VERSION }}-${{ hashFiles('dart/test_app/android/**/*.gradle*', 'dart/test_app/android/**/gradle-wrapper.properties', 'dart/test_app/android/gradle.properties') }}
+          restore-keys: |
+            gradle-${{ runner.os }}-flutter-${{ steps.flutter.outputs.VERSION }}-
+            gradle-${{ runner.os }}-
 
       - name: Install Flutter dependencies
         working-directory: dart/test_app
         run: flutter pub get
+
+      # Build the test APK before the emulator starts, so every Gradle download
+      # happens here, where a network failure can be retried without re-running
+      # any test. Only a download failure is retried; any other build
+      # error fails at once. The emulator step's own build is then an
+      # incremental rebuild of this one, with every dependency already local.
+      - name: Pre-build test APK (resolves Gradle dependencies, retried)
+        working-directory: dart/test_app
+        run: |
+          set -o pipefail
+          for attempt in 1 2 3; do
+            LOG="$RUNNER_TEMP/gradle-prebuild-$attempt.log"
+            if flutter build apk --debug --target-platform android-x64 \
+                 --dart-define=LIBWALLET_REQUIRE_SECURE_VAULT=true \
+                 --target=integration_test/libwallet_test.dart 2>&1 | tee "$LOG"; then
+              exit 0
+            fi
+            if ! grep -qE 'Gradle threw an error while downloading artifacts from the network|Could not (GET|HEAD|download) |Received status code (429|5[0-9][0-9])|(Connect|Socket|Read)TimeoutException|UnknownHostException' "$LOG"; then
+              echo "::error::Android pre-build failed (not a network error); not retrying"
+              exit 1
+            fi
+            [ "$attempt" = 3 ] && break
+            echo "::warning::Gradle network error on attempt $attempt; retrying in $((attempt * 60))s"
+            sleep $((attempt * 60))
+          done
+          echo "::error::Gradle dependency download still failing after 3 attempts"
+          exit 1
 
       - name: Enable KVM
         run: |
