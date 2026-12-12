@@ -495,32 +495,80 @@ format is not read).
 
 `Tx` is the engine's spec (`txbuild/evm.rs`), camelCase: `{key, from?,
 chainId, type?, nonce, gas, gasPrice | maxFeePerGas + maxPriorityFeePerGas,
-to, value?, data? | call?, accessList?}`; `call` builds calldata from an ABI
-signature, or an ERC-20 transfer / approve. Legacy (EIP-155), EIP-2930 and
-EIP-1559. `Tx.key` is a key id or one of its addresses; with a session, `from`
-is set to the key's address. `Signatures` (function signatures) helps the
-preview decode calldata; `Balance` (wei) enables its balance check.
+to, value?, data? | call?, accessList?, maxFeePerBlobGas?,
+blobVersionedHashes?, authorizationList?}`; `call` builds calldata from an
+ABI signature, or an ERC-20 transfer / approve. Legacy (EIP-155), EIP-2930,
+EIP-1559, EIP-4844 (blobs) and EIP-7702 (set code); `type` is inferred from
+the fields when left out. `Tx.key` is a key id or one of its addresses; with
+a session, `from` is set to the key's address. `Signatures` (function
+signatures) helps the preview decode calldata; `Balance` (wei) enables its
+balance check.
+
+**EIP-7702** (`type: "eip7702"`): each `authorizationList` entry is
+`{chainId, address, nonce, yParity, r, s}` (signed elsewhere, used as is
+once its signature checks out: y-parity 0/1, low s) or `{chainId, address,
+nonce?, key}`, signed by the held `key` in `evmSign`. An authorization
+**hands the account to the code at `address`**, which can then move
+everything it holds, on `chainId`'s chain, or on **every chain** for
+`chainId` 0. So `evmSign` signs such an entry only when the request sets
+`ConfirmDelegation: true`, and for `chainId` 0 also `ConfirmAnyChain:
+true`; delegating to the zero address revokes a delegation and needs no
+`ConfirmDelegation`. `chainId` has no default; one other than the
+transaction's (or 0) is refused, as the network would skip it. With a
+session each entry's `key` is bound like `Tx.key` and its `authority` set to
+the key's address (an `authority` given must match). The sender's own
+authorization carries the transaction's nonce + 1 (the sender's nonce is
+counted first): left out it is set so, and another is refused. `evmPrepare`
+and `evmAttachSignature` take signed entries only. The preview lists
+`authorizations` (`chainId`, `address` (the delegate), `nonce`,
+`authority`, `signed`, `revocation`) and warns `delegation`,
+`delegationAnyChain`, `revokeDelegation`, `authorizationWrongChain`,
+`authorizationNonce`, `badAuthorization` or `unsignedAuthorization`.
+
+**EIP-4844** (`type: "eip4844"`): there is no KZG library (nor its trusted
+setup) here, so blobs cannot be committed to: `blobVersionedHashes`
+(`0x01…`, 32 bytes each) and `maxFeePerBlobGas` come from the caller, with
+`to` (no contract creation). That is the canonical, signed transaction
+(`Signed.raw`, `hash`); nodes take it in its network form, with the blobs,
+commitments and proofs: a `BlobSidecar` `{blobs, commitments, proofs,
+version?}` (`0x` hex, go-ethereum's JSON; 128 proofs per blob is the
+EIP-7594 cell-proof wrapper, one per blob the EIP-4844 one) given to
+`evmSign` / `evmAttachSignature` is checked against the hashes (the proofs
+are the node's to verify) and gives `Signed.networkRaw`, which `Broadcast`
+and `evmBroadcast` need. The preview adds `maxFeePerBlobGas`,
+`blobVersionedHashes`, `blobGas`, `maxBlobFeeCost` (included in
+`maxTotalCost`) and warns `noBlobSidecar` for the canonical form.
 
 - `KeyTool:evmSign` {Session, Tx, Fill?, Broadcast?, Rpc?, Balance?,
-  Signatures?}: build and sign. `Fill` (online) first completes the spec from
-  the node; `Broadcast` (online) sends it after checking the node's chain id.
-  `{Signed: {type, chainId, from, raw, hash, unsigned, signingHash}, Preview,
-  Tx, Filled?, Balance?, Rpc?, Hash?}`. With a **watch-only** key as `Tx.key`
-  (an EVM address, a public key or an xpub's child) the transaction is built
-  (and filled) but not signed: `{WatchOnly: true, From, Unsigned: {type,
-  chainId, unsigned, signingHash}, Preview, Tx, Filled?, Balance?, Rpc?}` —
-  its owner signs `signingHash` (or the unsigned bytes) elsewhere, and
-  `evmAttachSignature` with the returned `Tx` finishes it. `Broadcast` is
-  refused.
+  Signatures?, ConfirmDelegation?, ConfirmAnyChain?, BlobSidecar?}: build
+  and sign. `Fill` (online) first completes the spec from the node;
+  `Broadcast` (online) sends it after checking the node's chain id.
+  `{Signed: {type, chainId, from, raw, hash, unsigned, signingHash,
+  networkRaw?}, Preview, Tx, Filled?, Balance?, Rpc?, Hash?}`. With a
+  **watch-only** key as `Tx.key` (an EVM address, a public key or an xpub's
+  child) the transaction is built (and filled) but not signed: `{WatchOnly:
+  true, From, Unsigned: {type, chainId, unsigned, signingHash}, Preview, Tx,
+  Filled?, Balance?, Rpc?}` — its owner signs `signingHash` (or the unsigned
+  bytes) elsewhere, and `evmAttachSignature` with the returned `Tx` finishes
+  it. `Broadcast` is refused. Authorizations of held keys in its
+  `authorizationList` are signed first (same confirmations) and the returned
+  `Tx` carries them signed.
+- `KeyTool:evmSignAuthorization` {Session, Key, Authorization: {chainId,
+  address, nonce}, ConfirmDelegation?, ConfirmAnyChain?}: sign one EIP-7702
+  authorization with a held key, for a transaction another account sends
+  (sponsored delegation). Same confirmations as above; `nonce` is required
+  (the account's current nonce, + 1 if it also sends the transaction).
+  `{Authorization (an authorizationList entry), Authority, SigningHash,
+  Revocation, Warnings}`.
 - `KeyTool:evmPrepare` {Tx, Session?, Fill?, Rpc?}: for an external signer,
   `{Unsigned: {type, chainId, unsigned, signingHash}, Preview, Tx, …}`.
   `Tx.key` may be left out (then `Fill` needs `Tx.from`).
 - `KeyTool:evmAttachSignature` {Tx, Signature | (R, S, YParity | V), From?,
-  Session?}: put an external 65-byte `r ‖ s ‖ v` (or 64-byte `r ‖ s`) hex
-  signature, or its `R`, `S` (hex) and `YParity` (0 / 1) or `V` (27 / 28,
-  EIP-155), on the transaction; it must recover to `From` / `Tx.from` / the
-  key (with a session, a watch-only one too) when one is given. `{Signed,
-  Preview}`.
+  Session?, BlobSidecar?}: put an external 65-byte `r ‖ s ‖ v` (or 64-byte
+  `r ‖ s`) hex signature, or its `R`, `S` (hex) and `YParity` (0 / 1) or `V`
+  (27 / 28, EIP-155), on the transaction; it must recover to `From` /
+  `Tx.from` / the key (with a session, a watch-only one too) when one is
+  given. `{Signed, Preview}`.
 - `KeyTool:evmPreview` {Raw | Tx, Session?, Balance?, Signatures?}: explain
   a raw transaction (signed or unsigned) or a spec: fees, decoded calldata,
   warnings (`unlimitedApproval`, `contractCreation`, `insufficientBalance`,
@@ -528,9 +576,14 @@ preview decode calldata; `Balance` (wei) enables its balance check.
 - `KeyTool:evmFill` {Tx, Session?, Rpc?} — **online**: check the node's chain
   id, then fill the nonce (pending), fees (EIP-1559 where the chain has a base
   fee), gas (estimate + 20%) and ERC-20 decimals, never overriding what `Tx`
-  sets. `{Tx, From, Balance, Filled, Rpc, Preview}`.
+  sets; for EIP-4844 `maxFeePerBlobGas` (twice `eth_blobBaseFee`), for
+  EIP-7702 the nonce of each authorization to sign here (the sender's: its
+  nonce + 1; another key's: its pending nonce). A call into an account whose
+  delegation is still to be signed cannot be estimated: set `gas`. `{Tx,
+  From, Balance, Filled, Rpc, Preview}`.
 - `KeyTool:evmBroadcast` {Raw, ChainId?, Rpc?} — **online**: checks the
-  node's chain id, sends, and refuses a node answering another hash. `{Hash,
+  node's chain id, sends, and refuses a node answering another hash (a blob
+  transaction: its network form, and the hash of its canonical one). `{Hash,
   ChainId, Rpc}`.
 - `KeyTool:evmBalance` {ChainId, Address | (Session, Key), Rpc?} —
   **online**: `{Address, ChainId, Balance (wei), Formatted, Symbol?, Rpc}`.
