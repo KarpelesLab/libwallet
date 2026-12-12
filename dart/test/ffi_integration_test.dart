@@ -910,11 +910,13 @@ void main() {
     });
 
     test('pair rejects a malformed URI', () async {
-      // Start with a throwaway projectId — start() itself succeeds even
-      // if the relay never accepts us, because the dial happens in a
-      // background goroutine.
+      // A closed local port, so the test never dials the public relay:
+      // start() fails, and pair() must still reject the URI.
       try {
-        await client.walletConnect.start(projectId: 'test-project');
+        await client.walletConnect.start(
+          projectId: 'test-project',
+          relayUrl: 'ws://127.0.0.1:1',
+        );
       } on LibwalletException {
         // already started in another test — ignore
       }

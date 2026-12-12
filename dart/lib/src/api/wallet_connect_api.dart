@@ -34,21 +34,40 @@ class WalletConnectApi {
 
   WalletConnectApi(this._conn);
 
-  /// Open the relay WebSocket at [relayUrl]. [projectId] is the
-  /// WalletConnect Cloud project id for your wallet.
+  /// Open the relay WebSocket and authenticate to it.
   ///
-  /// The Rust core currently dials plain `ws://` relays only: no TLS and
-  /// no project-id authentication, so the public
-  /// `wss://relay.walletconnect.com` cannot be reached yet. A second
-  /// call after a successful start returns an error.
-  Future<void> start({
+  /// [projectId] is your wallet's WalletConnect Cloud project id. It is
+  /// sent to the relay with an `auth` token signed by the wallet's relay
+  /// client key (an Ed25519 key libwallet generates once and keeps in its
+  /// config store), as the relay protocol requires.
+  ///
+  /// [relayUrl] defaults to the public relay,
+  /// `wss://relay.walletconnect.org`. `wss://` relays are reached over TLS
+  /// with the certificate and host name verified against libwallet's
+  /// built-in root store (verification cannot be turned off). `ws://` is
+  /// accepted for local and test relays. An empty [projectId] together
+  /// with an explicit [relayUrl] dials that URL without authentication.
+  ///
+  /// The relay sees the same client id on every connection, whatever the
+  /// project id or dApp: it addresses the wallet's offline mailbox, and it
+  /// lets the relay operator link this wallet's sessions together. Pass
+  /// [rotateClientId] to replace the key first; messages the relay held
+  /// for the old id are then lost.
+  ///
+  /// Returns the relay client id (a `did:key`), or null when the connection
+  /// is unauthenticated. A second call after a successful start returns an
+  /// error. Native only: the web build has no WalletConnect relay.
+  Future<String?> start({
     required String projectId,
     String? relayUrl,
+    bool rotateClientId = false,
   }) async {
-    await _conn.request('WalletConnect:start', 'POST', {
-      'ProjectID': projectId,
+    final data = await _conn.request('WalletConnect:start', 'POST', {
+      'ProjectId': projectId,
       if (relayUrl != null) 'RelayUrl': relayUrl,
+      if (rotateClientId) 'RotateClientId': true,
     });
+    return data is Map ? data['clientId'] as String? : null;
   }
 
   /// Close the relay connection. In-flight proposals/requests are dropped.
