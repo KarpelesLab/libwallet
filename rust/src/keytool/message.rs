@@ -90,6 +90,9 @@ fn address_of(key: &HeldKey, net: &BtcNetwork, kind: ScriptKind) -> Result<Strin
 /// uncompressed key for an uncompressed WIF — for `bitcoin`, P2WPKH for
 /// `bip322`). Returns `{Scheme, Signature, Address, …}`.
 pub fn sign(key: &HeldKey, scheme: Scheme, message: &[u8], chain: Option<&str>, kind: Option<ScriptKind>) -> Result<Value, String> {
+    if key.is_watch() {
+        return Err(key.watch_error());
+    }
     let want_curve = if scheme == Scheme::Solana { Curve::Ed25519 } else { Curve::Secp256k1 };
     if key.curve() != want_curve {
         return Err(format!("{} signs with a {} key; {} is {}", scheme.name(), want_curve.name(), key.id(), key.curve().name()));

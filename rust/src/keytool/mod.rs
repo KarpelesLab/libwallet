@@ -14,6 +14,13 @@
 //! key, or the process ending drops the secrets, and every secret buffer
 //! wipes itself on drop.
 //!
+//! A key may also be **watch-only** ([`HeldKey::is_watch`]): a public key, a
+//! child of an extended public key, or a bare address, held without any
+//! secret — someone else's coins, to plan for and track. It lists its
+//! addresses and is found by the lookups like any key, but it can't sign or
+//! export: the signing methods and the `KeySource` loan refuse it, and the
+//! Bitcoin builder leaves its inputs for their owner to sign (PSBT).
+//!
 //! Secrets never leave this module except through `KeyTool:export`, on an
 //! explicit request. [`HeldKey`]'s `Debug` prints its id, curve and label
 //! only, and no error message here carries key material.
@@ -111,12 +118,14 @@ impl Curve {
 /// How a key came into the session (public metadata only).
 #[derive(Debug, Clone, Default)]
 pub struct Source {
-    /// `privateKey`, `mnemonic`, `xprv` or `generated`.
+    /// `privateKey`, `mnemonic`, `xprv`, `generated` or `watch`.
     pub kind: &'static str,
     /// What the input was: privkey.rs's format (`hex`, `wif`, `keystore`,
     /// `json-array`, `base64`, `base58`, `solana-keypair`), `bip39`, the
     /// extended key's prefix (`xprv`, `tprv`, `yprv`, `zprv`, `uprv`,
-    /// `vprv`), or `random`.
+    /// `vprv`), or `random`; for a watch-only key `address`, `pubkey`,
+    /// `xonly`, or the extended public key's prefix (`xpub`, `tpub`, `ypub`,
+    /// `zpub`, `upub`, `vpub`).
     pub format: String,
     /// How its bytes were encoded (privkey.rs's encoding), when it applies.
     pub encoding: String,
@@ -127,6 +136,20 @@ pub struct Source {
     pub hint: Option<String>,
     /// A WIF's version byte.
     pub wif_version: Option<u8>,
+    /// The key's BIP-32 origin, when derived: the fingerprint of the key the
+    /// path starts from, and that path. For a mnemonic that is the master
+    /// key; for an extended key, the key origin given with it
+    /// (`[fingerprint/path]xpub…`), else the extended key itself. Written
+    /// into exported PSBTs so the key's own wallet recognises its inputs.
+    pub origin: Option<Origin>,
+}
+
+/// A BIP-32 key origin (see [`Source::origin`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Origin {
+    pub fingerprint: [u8; 4],
+    /// `m/84'/0'/0'/0/5` style, hardened steps with `'`.
+    pub path: String,
 }
 
 /// The secret of a held key. Every variant wipes itself on drop.
@@ -138,12 +161,15 @@ pub(crate) enum Secret {
     /// A raw Ed25519 scalar, as the big-endian bytes it was imported as
     /// (reduced mod L when used), as libwallet's TSS wallets hold it.
     Ed25519Scalar(Zeroizing<[u8; 32]>),
+    /// No secret: a watch-only key.
+    Watch,
 }
 
 impl Secret {
     fn wipe(&mut self) {
         match self {
             Secret::Secp(b) | Secret::Ed25519Seed(b) | Secret::Ed25519Scalar(b) => b.zeroize(),
+            Secret::Watch => {}
         }
     }
 
@@ -151,6 +177,7 @@ impl Secret {
     pub(crate) fn bytes_for_test(&self) -> [u8; 32] {
         match self {
             Secret::Secp(b) | Secret::Ed25519Seed(b) | Secret::Ed25519Scalar(b) => **b,
+            Secret::Watch => [0; 32],
         }
     }
 }
@@ -160,6 +187,22 @@ impl Secret {
 pub enum PublicKey {
     Secp { compressed: [u8; 33], uncompressed: [u8; 65] },
     Ed25519([u8; 32]),
+    /// A watch-only address whose public key isn't known (a Bitcoin-family,
+    /// EVM or Tron address).
+    Address(WatchAddress),
+}
+
+/// A watch-only address (see [`PublicKey::Address`]).
+#[derive(Debug, Clone)]
+pub struct WatchAddress {
+    /// `bitcoin`, `bitcoin-testnet`, …, `evm` or `tron`.
+    pub chain: &'static str,
+    /// How it is locked, when the address says (a P2SH address is taken for
+    /// P2SH-P2WPKH, the single-key script KeyTool knows; it may be another).
+    pub kind: ScriptKind,
+    pub address: String,
+    /// The scriptPubKey (Bitcoin-family only).
+    pub script: Option<Vec<u8>>,
 }
 
 /// A recoverable ECDSA signature: `r`, `s` (low-S) and the recovery id (0..=3).
@@ -203,6 +246,9 @@ pub struct HeldKey {
     /// say (hex, base64, keystore…).
     compressed: Option<bool>,
     public: PublicKey,
+    /// A watch-only BIP-340 x-only key: only its taproot (BIP-86) addresses
+    /// are its own (the even-Y key stands for it).
+    xonly: bool,
 }
 
 impl std::fmt::Debug for HeldKey {
@@ -239,9 +285,42 @@ impl HeldKey {
                 }
                 PublicKey::Ed25519(purecrypto::ec::edwards25519::hazmat::EdwardsPoint::mul_base(&s).compress())
             }
+            Secret::Watch => return Err("a watch-only key is made with HeldKey::watch".into()),
         };
         let compressed = if matches!(secret, Secret::Secp(_)) { compressed } else { None };
-        Ok(HeldKey { id: String::new(), label: clean_label(&label), source, secret, compressed, public })
+        Ok(HeldKey { id: String::new(), label: clean_label(&label), source, secret, compressed, public, xonly: false })
+    }
+
+    /// A watch-only key: no secret. `compressed` as for [`HeldKey::new`]
+    /// (secp256k1 only); `xonly` for a BIP-340 x-only key (`public` is then
+    /// its even-Y compressed form, and only taproot addresses are listed).
+    pub(crate) fn watch(public: PublicKey, compressed: Option<bool>, xonly: bool, source: Source, label: String) -> HeldKey {
+        let compressed = if matches!(public, PublicKey::Secp { .. }) && !xonly { compressed } else { None };
+        HeldKey { id: String::new(), label: clean_label(&label), source, secret: Secret::Watch, compressed, public, xonly }
+    }
+
+    /// Held without a secret: it can't sign or be exported.
+    pub fn is_watch(&self) -> bool {
+        matches!(self.secret, Secret::Watch)
+    }
+    /// A watch-only BIP-340 x-only key (taproot addresses only).
+    pub fn is_xonly(&self) -> bool {
+        self.xonly
+    }
+    /// The watch-only address, when that is all this key is.
+    pub fn watch_address(&self) -> Option<&WatchAddress> {
+        match &self.public {
+            PublicKey::Address(a) => Some(a),
+            _ => None,
+        }
+    }
+    /// What two keys are the same key by: the curve and public key, or a
+    /// watch-only address.
+    pub(crate) fn identity(&self) -> String {
+        match &self.public {
+            PublicKey::Address(a) => format!("address:{}:{}", a.chain, if a.kind.case_insensitive(&a.address) { a.address.to_ascii_lowercase() } else { a.address.clone() }),
+            _ => format!("{}:{}", self.curve().name(), self.public_hex()),
+        }
     }
 
     pub fn id(&self) -> &str {
@@ -255,14 +334,16 @@ impl HeldKey {
     }
     pub fn curve(&self) -> Curve {
         match self.public {
-            PublicKey::Secp { .. } => Curve::Secp256k1,
+            PublicKey::Secp { .. } | PublicKey::Address(_) => Curve::Secp256k1,
             PublicKey::Ed25519(_) => Curve::Ed25519,
         }
     }
-    /// `scalar` or `seed` (ed25519); `scalar` for secp256k1.
+    /// `scalar` or `seed` (ed25519); `scalar` for secp256k1; `watch` for a
+    /// watch-only key.
     pub fn key_type(&self) -> &'static str {
         match self.secret {
             Secret::Ed25519Seed(_) => "seed",
+            Secret::Watch => "watch",
             _ => "scalar",
         }
     }
@@ -302,12 +383,20 @@ impl HeldKey {
             _ => None,
         }
     }
-    /// The public key as hex: compressed secp256k1, or ed25519.
+    /// The public key as hex: compressed secp256k1 (x-only for an x-only
+    /// watch key), or ed25519; empty for a watch-only address.
     pub fn public_hex(&self) -> String {
         match &self.public {
+            PublicKey::Secp { compressed, .. } if self.xonly => hex(&compressed[1..]),
             PublicKey::Secp { compressed, .. } => hex(compressed),
             PublicKey::Ed25519(p) => hex(p),
+            PublicKey::Address(_) => String::new(),
         }
+    }
+
+    /// The error for signing or exporting a watch-only key.
+    pub(crate) fn watch_error(&self) -> String {
+        format!("key {} is watch-only: it holds no secret, so it can't sign or be exported (its owner signs; use a PSBT)", self.id)
     }
 
     /// Run `f` with the secp256k1 signing key (built for the call, wiped
@@ -318,6 +407,7 @@ impl HeldKey {
                 let k = SecpPrivateKey::from_bytes(d).map_err(|_| "held key is invalid".to_string())?;
                 Ok(f(&k))
             }
+            Secret::Watch => Err(self.watch_error()),
             _ => Err(format!("key {} is an ed25519 key, not secp256k1", self.id)),
         }
     }
@@ -356,6 +446,7 @@ impl HeldKey {
             Secret::Ed25519Seed(seed) => Ok(purecrypto::ec::ed25519::Ed25519PrivateKey::from_bytes(**seed).sign(msg).to_bytes()),
             Secret::Ed25519Scalar(b) => Ok(sign_ed25519_scalar(b, &self.ed25519_public().expect("ed25519"), msg)),
             Secret::Secp(_) => Err(format!("key {} is a secp256k1 key, not ed25519", self.id)),
+            Secret::Watch => Err(self.watch_error()),
         }
     }
 
@@ -403,6 +494,7 @@ impl crate::txbuild::KeySource for Session {
     fn with_secp256k1(&self, key: &str, f: &mut dyn FnMut(&[u8; 32]) -> Result<(), String>) -> Result<(), String> {
         match self.key(key).map(HeldKey::secret) {
             Some(Secret::Secp(d)) => f(d),
+            Some(Secret::Watch) => Err(self.key(key).expect("held").watch_error()),
             Some(_) => Err(format!("key {key:?} is not a secp256k1 key")),
             None => Err(format!("no key {key:?} in this KeyTool session")),
         }
@@ -412,9 +504,16 @@ impl crate::txbuild::KeySource for Session {
         match self.key(key).map(HeldKey::secret) {
             Some(Secret::Ed25519Seed(s)) => f(Ed25519Secret::Seed(s)),
             Some(Secret::Ed25519Scalar(s)) => f(Ed25519Secret::Scalar(s)),
+            Some(Secret::Watch) => Err(self.key(key).expect("held").watch_error()),
             Some(_) => Err(format!("key {key:?} is not an ed25519 key")),
             None => Err(format!("no key {key:?} in this KeyTool session")),
         }
+    }
+    fn secp256k1_public(&self, key: &str) -> Option<[u8; 33]> {
+        self.key(key)?.secp_public()
+    }
+    fn is_watch_only(&self, key: &str) -> bool {
+        self.key(key).is_some_and(HeldKey::is_watch)
     }
 }
 
@@ -496,8 +595,19 @@ impl Session {
     /// Add a key. Returns its id and whether the session already held it (the
     /// same curve and public key): then the existing key is kept, `key`
     /// dropped, and the id is the existing one's.
+    /// A watch-only key the session already holds is upgraded in place by
+    /// its private key (the id stays; the source becomes the private key's).
     pub(crate) fn add(&mut self, mut key: HeldKey) -> Result<(String, bool), String> {
-        if let Some(existing) = self.keys.iter_mut().find(|k| k.curve() == key.curve() && k.public_hex() == key.public_hex()) {
+        let identity = key.identity();
+        if let Some(existing) = self.keys.iter_mut().find(|k| k.identity() == identity) {
+            if existing.is_watch() && !key.is_watch() {
+                std::mem::swap(&mut existing.secret, &mut key.secret);
+                std::mem::swap(&mut existing.source, &mut key.source);
+                existing.compressed = existing.compressed.or(key.compressed);
+                let id = existing.id.clone();
+                self.reindex();
+                return Ok((id, true));
+            }
             // An uncompressed WIF teaches us about the key's legacy address.
             if existing.compressed.is_none() && key.compressed.is_some() {
                 existing.compressed = key.compressed;
@@ -557,6 +667,13 @@ impl Session {
             }
             let norm = if e.kind.case_insensitive(&e.address) { e.address.to_ascii_lowercase() } else { e.address.clone() };
             self.by_address.entry(norm).or_insert_with(|| AddressRef { key: key.id.clone(), chain: e.chain, kind: e.kind });
+        }
+        if key.is_xonly() {
+            // only the x-only key itself: the even-Y key may not be it
+            if let Some(x) = key.xonly_public() {
+                self.by_pubkey.entry(x.to_vec()).or_insert_with(|| key.id.clone());
+            }
+            return;
         }
         // The uncompressed P2PKH script is indexed even when not listed (a
         // hex key's compression is unknown): coins there are still this key's.

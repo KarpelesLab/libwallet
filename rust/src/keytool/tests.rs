@@ -629,3 +629,157 @@ fn signing_hooks_verify() {
     assert!(outscript::crypto::secp256k1::bip340_verify(&k.taproot_output_key().unwrap(), &msg, &tap));
     assert!(k.sign_ed25519(b"x").is_err());
 }
+
+// ── watch-only keys ────────────────────────────────────────────────────────
+
+/// The account-level extended public key of "abandon … about" at `path`.
+fn account_xpub(path: &str, version: u32) -> String {
+    use outscript::bip32::{DerivationPath, ExtendedPrivKey};
+    let seed = crate::recovery::mnemonic_seed(ABANDON, "").unwrap();
+    let master = ExtendedPrivKey::from_seed(&seed[..]).unwrap();
+    master.derive_path(DerivationPath::parse(path).unwrap()).unwrap().neuter().encode(version)
+}
+
+/// BIP-84 / 49 / 44 / 86: the public children of each account xpub are the
+/// keys the private derivation gives (same public keys, same addresses), and
+/// carry their BIP-32 origin.
+#[test]
+fn xpub_children_match_private_derivation() {
+    use outscript::bip32::{XPUB, YPUB, ZPUB};
+    let zpub = account_xpub("m/84'/0'/0'", ZPUB);
+    assert_eq!(zpub, "zpub6rFR7y4Q2AijBEqTUquhVz398htDFrtymD9xYYfG1m4wAcvPhXNfE3EfH1r1ADqtfSdVCToUG868RvUUkgDKf31mGDtKsAYz2oz2AGutZYs");
+    let cases = [
+        ("84", ZPUB, "p2wpkh", "bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu"),
+        ("49", YPUB, "p2sh:p2wpkh", "37VucYSaXLCAsxYyAPfbSi9eh4iEcbShgf"),
+        ("44", XPUB, "p2pkh", "1LqBGSKuX5yYUonjxT5qGfpUsXKYYWeabA"),
+        ("86", XPUB, "p2tr", "bc1p5cyxnuxmeuwuvkwfem96lqzszd02n6xdcjrs20cac6yqjjwudpxqkedrcr"),
+    ];
+    let held = open();
+    let watched = open();
+    for (purpose, version, kind, first) in cases {
+        let account = format!("m/{purpose}'/0'/0'");
+        let xpub = account_xpub(&account, version);
+        let paths: Vec<String> = (0..3).map(|i| format!("{account}/0/{i}")).collect();
+        let private = import(&held, json!({ "Type": "mnemonic", "Mnemonic": ABANDON, "Paths": paths }));
+        let public = import(&watched, json!({ "Type": "watch", "Key": format!("[73c5da0a/{purpose}h/0h/0h]{xpub}"), "Range": { "Count": 3 } }));
+        let (pk, wk) = (private["Keys"].as_array().unwrap(), public["Keys"].as_array().unwrap());
+        assert_eq!(wk.len(), 3);
+        for i in 0..3 {
+            assert_eq!(wk[i]["PublicKey"], pk[i]["PublicKey"], "{account}/0/{i}");
+            assert_eq!(wk[i]["Watch"], true);
+            assert_eq!(wk[i]["KeyType"], "watch");
+            assert_eq!(wk[i]["Source"]["Type"], "watch");
+            assert_eq!(wk[i]["Source"]["Path"], format!("m/0/{i}"));
+            assert_eq!(wk[i]["Source"]["Bip32"], json!({ "Fingerprint": "73c5da0a", "Path": format!("{account}/0/{i}") }));
+            // the mnemonic's key has the same origin, from its master key
+            assert_eq!(pk[i]["Source"]["Bip32"], wk[i]["Source"]["Bip32"]);
+            let id = wk[i]["Id"].as_str().unwrap();
+            let (wa, pa) = (addresses_of(&watched, id), addresses_of(&held, pk[i]["Id"].as_str().unwrap()));
+            assert_eq!(wa, pa);
+        }
+        assert_eq!(find(&addresses_of(&watched, wk[0]["Id"].as_str().unwrap()), "bitcoin", kind), Some(first));
+    }
+    // without an origin, the records name the xpub itself
+    let s = open();
+    let r = import(&s, json!({ "Type": "watch", "Key": zpub, "Paths": ["1/7"] }));
+    let k = &r["Keys"][0];
+    assert_eq!(k["Source"]["Format"], "zpub");
+    assert_eq!(k["Source"]["Hint"], "bitcoin:p2wpkh");
+    let own_fp = with_session(&s, |sess| hex(&sess.keys().next().unwrap().source().origin.as_ref().unwrap().fingerprint)).unwrap();
+    assert_eq!(k["Source"]["Bip32"]["Path"], "m/1/7");
+    assert_ne!(own_fp, "73c5da0a");
+    // hardened steps, private keys, bad origins are refused
+    assert!(call("import", json!({ "Session": s, "Type": "watch", "Key": zpub, "Path": "0'/1" })).unwrap_err().contains("hardened"));
+    let zprv = "zprvAdG4iTXWBoARxkkzNpNh8r6Qag3irQB8PzEMkAFeTRXxHpbF9z4QgEvBRmfvqWvGp42t42nvgGpNgYSJA9iefm1yYNZKEm7z6qUWCroSQnE";
+    assert!(call("import", json!({ "Session": s, "Type": "watch", "Key": zprv })).unwrap_err().contains("PRIVATE"));
+    assert!(call("import", json!({ "Session": s, "Type": "watch", "Key": format!("[73c5da0a/84h]{zpub}") })).unwrap_err().contains("depth"));
+    assert!(call("import", json!({ "Session": s, "Type": "watch", "Key": zpub, "Origin": "73c5da0a/84'/0'/0'", "Range": { "Branch": "1", "Start": 5, "Count": 2 } }))
+        .is_ok_and(|r| r["Keys"][1]["Source"]["Bip32"]["Path"] == "m/84'/0'/0'/1/6"));
+    assert!(call("import", json!({ "Session": s, "Type": "watch", "Key": zpub, "Range": { "Count": 101 } })).is_err());
+    for x in [held, watched, s] {
+        ok("close", json!({ "Session": x }));
+    }
+}
+
+/// Public keys and addresses of every kind; a watch-only key is found by the
+/// lookups but can't sign or export, and its private key upgrades it.
+#[test]
+fn watch_only_keys_cant_sign_or_export() {
+    let s = open();
+    // KEY's public key, compressed and uncompressed
+    let compressed = "02d0de0aaeaefad02b8bdc8a01a1b8b11c696bd3d66a2c5f10780d95b7df42645c";
+    let r = import(&s, json!({ "Type": "watch", "Key": compressed, "Label": "theirs" }));
+    let k = &r["Keys"][0];
+    let id = k["Id"].as_str().unwrap().to_string();
+    assert_eq!((k["Watch"].clone(), k["Label"].clone(), k["Source"]["Format"].clone()), (json!(true), json!("theirs"), json!("pubkey")));
+    assert_eq!(k["Addresses"]["bitcoin:p2pkh"], "1LoVGDgRs9hTfTNJNuXKSpywcbdvwRXpmK");
+    assert_eq!(ok("lookup", json!({ "Session": s, "Address": "1LoVGDgRs9hTfTNJNuXKSpywcbdvwRXpmK" }))["Key"], id);
+    assert_eq!(ok("lookup", json!({ "Session": s, "PublicKey": compressed }))["Key"], id);
+
+    // no secret: export, message signing, the KeySource loan all refuse
+    for format in ["hex", "wif", "keystore"] {
+        let e = call("export", json!({ "Session": s, "Key": id, "Format": format, "Password": "x" })).unwrap_err();
+        assert!(e.contains("watch-only"), "{e}");
+    }
+    let e = call("signMessage", json!({ "Session": s, "Key": id, "Scheme": "bitcoin", "Message": "hi" })).unwrap_err();
+    assert!(e.contains("watch-only"), "{e}");
+    with_session(&s, |sess| {
+        let e = sess.with_secp256k1(&id, &mut |_| Ok(())).unwrap_err();
+        assert!(e.contains("watch-only"), "{e}");
+        assert!(sess.is_watch_only(&id));
+        assert_eq!(sess.secp256k1_public(&id).map(|p| hex(&p)), Some(compressed.to_string()));
+        let k = sess.key(&id).unwrap();
+        assert!(k.sign_ecdsa(&[1; 32]).unwrap_err().contains("watch-only"));
+        assert!(k.sign_taproot(&[1; 32], None).is_err());
+        assert!(!format!("{k:?}").is_empty());
+    })
+    .unwrap();
+
+    // the same key again, uncompressed: the same entry
+    let unc = with_session(&s, |sess| hex(&sess.key(&id).unwrap().secp_public_uncompressed().unwrap())).unwrap();
+    assert_eq!(import(&s, json!({ "Type": "watch", "PublicKey": unc }))["Existing"], json!([id]));
+
+    // its private key upgrades it in place: same id, now it signs
+    let up = import(&s, json!({ "Key": WIF_C }));
+    assert_eq!(up["Existing"], json!([id]));
+    assert_eq!(up["Keys"][0]["Watch"], false);
+    assert_eq!(up["Keys"][0]["Label"], "theirs");
+    assert_eq!(ok("export", json!({ "Session": s, "Key": id, "Format": "hex" }))["Key"], KEY);
+    // and a watch import of a held key changes nothing
+    assert_eq!(import(&s, json!({ "Type": "watch", "Key": compressed }))["Existing"], json!([id]));
+    assert_eq!(ok("list", json!({ "Session": s }))["Keys"][0]["Watch"], false);
+
+    // x-only: taproot addresses only, found by the x-only key
+    let xonly = "cc8a4bc64d897bddc5fbc2f670f7a8ba0b386779106cf1223c6fc5d7cd6fc115";
+    assert!(call("import", json!({ "Session": s, "Type": "watch", "Key": xonly })).unwrap_err().contains("Curve"));
+    let x = import(&s, json!({ "Type": "watch", "Key": xonly, "Curve": "secp256k1" }));
+    let xk = &x["Keys"][0];
+    assert_eq!((xk["XOnly"].clone(), xk["PublicKey"].clone()), (json!(true), json!(xonly)));
+    let xa = addresses_of(&s, xk["Id"].as_str().unwrap());
+    assert!(xa.iter().all(|a| a["Kind"] == "p2tr"), "{xa:?}");
+    assert_eq!(find(&xa, "bitcoin", "p2tr"), Some("bc1p5cyxnuxmeuwuvkwfem96lqzszd02n6xdcjrs20cac6yqjjwudpxqkedrcr"));
+    assert_eq!(ok("lookup", json!({ "Session": s, "PublicKey": xonly, "Curve": "secp256k1" }))["Key"], xk["Id"]);
+
+    // addresses: Bitcoin-family, EVM, Tron; Solana is its ed25519 key
+    let a = import(&s, json!({ "Type": "watch", "Key": "BC1QW508D6QEJXTDG4Y5R3ZARVARY0C5XW7KV8F3T4" }))["Keys"][0].clone();
+    assert_eq!((a["PublicKey"].clone(), a["Addresses"]["bitcoin:p2wpkh"].clone()), (Value::Null, json!("bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4")));
+    let aid = a["Id"].as_str().unwrap();
+    assert_eq!(ok("lookup", json!({ "Session": s, "Address": "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4" }))["Key"], aid);
+    assert_eq!(ok("lookup", json!({ "Session": s, "Script": "0014751e76e8199196d454941c45d1b3a323f1433bd6" }))["Key"], aid);
+    assert!(call("export", json!({ "Session": s, "Key": aid, "Format": "hex" })).unwrap_err().contains("watch-only"));
+    let tb = import(&s, json!({ "Type": "watch", "Address": "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx" }))["Keys"][0].clone();
+    assert_eq!(tb["Addresses"]["bitcoin-testnet:p2wpkh"], "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx");
+    let evm = import(&s, json!({ "Type": "watch", "Key": "0x9858effd232b4033e47d90003d41ec34ecaeda94" }))["Keys"][0].clone();
+    assert_eq!(evm["Addresses"]["evm"], "0x9858EfFD232B4033E47d90003D41EC34EcaEda94");
+    assert!(call("import", json!({ "Session": s, "Type": "watch", "Key": "0x9858EFFD232B4033E47d90003D41EC34EcaEda94" })).unwrap_err().contains("checksum"));
+    let tron = import(&s, json!({ "Type": "watch", "Key": "TUEZSdKsoDHQMeZwihtdoBiN46zxhGWYdH" }))["Keys"][0].clone();
+    assert_eq!(tron["Addresses"]["tron"], "TUEZSdKsoDHQMeZwihtdoBiN46zxhGWYdH");
+    let sol = import(&s, json!({ "Type": "watch", "Key": "HAgk14JpMQLgt6rVgv7cBQFJWFto5Dqxi472uT3DKpqk" }))["Keys"][0].clone();
+    assert_eq!((sol["Curve"].clone(), sol["Addresses"]["solana"].clone()), (json!("ed25519"), json!("HAgk14JpMQLgt6rVgv7cBQFJWFto5Dqxi472uT3DKpqk")));
+    let sid = sol["Id"].as_str().unwrap().to_string();
+    assert!(call("signMessage", json!({ "Session": s, "Key": sid, "Scheme": "solana", "Message": "hi" })).unwrap_err().contains("watch-only"));
+    with_session(&s, |sess| assert!(sess.with_ed25519(&sid, &mut |_| Ok(())).unwrap_err().contains("watch-only"))).unwrap();
+    assert!(call("import", json!({ "Session": s, "Type": "watch", "Key": "not-an-address" })).is_err());
+    assert!(call("import", json!({ "Session": s, "Type": "watch", "Key": "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4", "Chain": "litecoin" })).is_err());
+    ok("close", json!({ "Session": s }));
+}

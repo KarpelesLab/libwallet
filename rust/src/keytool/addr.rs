@@ -10,6 +10,9 @@
 //! also lists the legacy P2PKH of its uncompressed public key.
 //!
 //! ed25519: the Solana address.
+//!
+//! Watch-only keys list the same, except that a BIP-340 x-only key lists its
+//! taproot addresses only, and a watch-only address lists just itself.
 
 use outscript::crypto::secp256k1::SecpPublicKey;
 
@@ -161,6 +164,18 @@ fn btc_address(public: &[u8; 33], kind: ScriptKind, tag: &str) -> Option<String>
 /// Bitcoin-family network; or Solana.
 pub fn addresses(key: &HeldKey) -> Vec<AddressEntry> {
     let mut out = Vec::new();
+    if let Some(a) = key.watch_address() {
+        out.push(AddressEntry { chain: a.chain, kind: a.kind, address: a.address.clone(), script: a.script.clone() });
+        return out;
+    }
+    if key.is_xonly() {
+        let Some(public) = key.secp_public() else { return out };
+        for net in BTC_NETWORKS.iter().filter(|n| n.kinds.contains(&ScriptKind::P2tr)) {
+            let (Some(address), Some(script)) = (btc_address(&public, ScriptKind::P2tr, net.tag), script_for(key, ScriptKind::P2tr)) else { continue };
+            out.push(AddressEntry { chain: net.chain, kind: ScriptKind::P2tr, address, script: Some(script) });
+        }
+        return out;
+    }
     match key.curve() {
         Curve::Ed25519 => {
             if let Some(p) = key.ed25519_public() {

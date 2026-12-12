@@ -37,6 +37,16 @@ pub(crate) trait KeySource {
     fn with_secp256k1(&self, key: &str, f: &mut dyn FnMut(&[u8; 32]) -> Result<(), String>) -> Result<(), String>;
     /// Run `f` with the Ed25519 secret of `key`.
     fn with_ed25519(&self, key: &str, f: &mut dyn FnMut(Ed25519Secret<'_>) -> Result<(), String>) -> Result<(), String>;
+    /// The compressed secp256k1 public key of `key` when known without its
+    /// secret (a watch-only key has none). `None`: ask the secret.
+    fn secp256k1_public(&self, _key: &str) -> Option<[u8; 33]> {
+        None
+    }
+    /// `key` is watch-only: its public key is known, but someone else signs
+    /// for it (the builders leave its inputs unsigned).
+    fn is_watch_only(&self, _key: &str) -> bool {
+        false
+    }
 }
 
 /// A minimal in-memory [`KeySource`]: handle → secret. Secrets are zeroized
@@ -46,6 +56,8 @@ pub(crate) struct MapKeys {
     secp: HashMap<String, Zeroizing<[u8; 32]>>,
     ed_seed: HashMap<String, Zeroizing<[u8; 32]>>,
     ed_scalar: HashMap<String, Zeroizing<[u8; 32]>>,
+    /// Watch-only secp256k1 keys: handle → compressed public key.
+    watch: HashMap<String, [u8; 33]>,
 }
 
 #[allow(dead_code)] // used by the chain builders' tests as they land
@@ -62,12 +74,25 @@ impl MapKeys {
     pub(crate) fn add_ed25519_scalar(&mut self, handle: &str, scalar: [u8; 32]) {
         self.ed_scalar.insert(handle.to_owned(), Zeroizing::new(scalar));
     }
+    /// A watch-only secp256k1 key: its public key, no secret.
+    pub(crate) fn add_watch_secp256k1(&mut self, handle: &str, pubkey: [u8; 33]) {
+        self.watch.insert(handle.to_owned(), pubkey);
+    }
 }
 
 impl KeySource for MapKeys {
     fn with_secp256k1(&self, key: &str, f: &mut dyn FnMut(&[u8; 32]) -> Result<(), String>) -> Result<(), String> {
+        if self.watch.contains_key(key) {
+            return Err(format!("key {key:?} is watch-only"));
+        }
         let s = self.secp.get(key).ok_or_else(|| format!("no secp256k1 key {key:?}"))?;
         f(s)
+    }
+    fn secp256k1_public(&self, key: &str) -> Option<[u8; 33]> {
+        self.watch.get(key).copied()
+    }
+    fn is_watch_only(&self, key: &str) -> bool {
+        self.watch.contains_key(key)
     }
     fn with_ed25519(&self, key: &str, f: &mut dyn FnMut(Ed25519Secret<'_>) -> Result<(), String>) -> Result<(), String> {
         if let Some(s) = self.ed_seed.get(key) {

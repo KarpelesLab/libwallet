@@ -45,6 +45,9 @@ pub const KEYSTORE_LOG_N: u8 = 18;
 
 /// Export `key` as asked. Returns `{Format, Key, …}`.
 pub fn export(key: &HeldKey, req: &ExportRequest) -> Result<Value, String> {
+    if key.is_watch() {
+        return Err(key.watch_error());
+    }
     match (req.format, key.secret()) {
         ("hex", Secret::Secp(b) | Secret::Ed25519Seed(b) | Secret::Ed25519Scalar(b)) => {
             Ok(json!({ "Format": "hex", "Curve": key.curve().name(), "KeyType": key.key_type(), "Key": hex(&b[..]) }))

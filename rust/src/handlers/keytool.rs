@@ -122,21 +122,27 @@ fn key_json(k: &HeldKey) -> Value {
     let src = k.source();
     let mut summary = Map::new();
     for e in addr::addresses(k) {
-        if matches!(e.chain, "bitcoin" | "evm" | "tron" | "solana") {
+        if k.watch_address().is_some() && e.kind.is_bitcoin() {
+            summary.insert(format!("{}:{}", e.chain, e.kind.name()), e.address.into());
+        } else if matches!(e.chain, "bitcoin" | "evm" | "tron" | "solana") {
             let name = if e.kind.is_bitcoin() { format!("bitcoin:{}", e.kind.name()) } else { e.chain.to_string() };
             summary.insert(name, e.address.into());
         }
     }
+    let public = k.public_hex();
     json!({
         "Id": k.id(),
         "Label": k.label(),
         "Curve": k.curve().name(),
         "KeyType": k.key_type(),
-        "PublicKey": k.public_hex(),
+        "Watch": k.is_watch(),
+        "PublicKey": if public.is_empty() { Value::Null } else { public.into() },
+        "XOnly": k.is_xonly(),
         "Compressed": k.compressed(),
         "Source": {
             "Type": src.kind, "Format": src.format, "Encoding": src.encoding,
             "Path": src.path, "Hint": src.hint, "WifVersion": src.wif_version,
+            "Bip32": src.origin.as_ref().map(|o| json!({ "Fingerprint": keytool::hex(&o.fingerprint), "Path": o.path })),
         },
         "Addresses": summary,
     })
@@ -220,7 +226,20 @@ fn import_key_type(params: &Value) -> Result<(&str, &str), ApiError> {
 ///   key per path; with no path, the standard set (BIP-84/86/49/44 Bitcoin,
 ///   EVM, Tron, Solana) at address `Index` (default 0).
 /// - `xprv` {Key, Path? | Paths?}: an xprv / tprv / yprv / zprv / uprv /
-///   vprv, one key per path below it (default: the key itself).
+///   vprv (a key origin `[fingerprint/path]` may precede it), one key per
+///   path below it (default: the key itself).
+/// - `watch` {Key | Address | PublicKey, Chain?, Curve?, Origin?, Path? |
+///   Paths? | Range?}: watch-only keys, held with no secret (`Watch: true`):
+///   an address (Bitcoin-family, EVM, Tron, Solana; `Chain` picks the
+///   network when several read it), a public key (hex: 33-byte compressed,
+///   65-byte uncompressed, 32-byte x-only with `Curve` secp256k1 or ed25519
+///   with `Curve` ed25519; or base58 ed25519), or an xpub / tpub / ypub /
+///   zpub / upub / vpub with the public children at `Paths` (non-hardened)
+///   or `Range` {Branch? ("0"), Start? (0), Count}: `m/Branch/Start` …
+///   (default: the key itself). An extended key's origin
+///   (`[fingerprint/path]xpub…`, or `Origin`) goes into exported PSBTs'
+///   BIP-32 records so its wallet recognises its inputs; without it they
+///   name the xpub itself. `Key` is told apart by its form.
 ///
 /// Returns `{Keys: [key], Added: [ids], Existing: [ids]}`: a key the session
 /// already held keeps its id and is listed under `Existing`.
@@ -257,22 +276,86 @@ fn import_keys(params: &Value) -> ApiResult {
             }
             import::mnemonic(text(params, "Mnemonic")?, opt(params, "Passphrase").unwrap_or(""), &specs).map_err(bad)?
         }
-        "xprv" => {
-            let mut paths: Vec<String> = opt(params, "Path").map(|p| vec![p.to_string()]).unwrap_or_default();
-            if let Some(list) = params.get("Paths").and_then(Value::as_array) {
-                for p in list {
-                    paths.push(p.as_str().ok_or_else(|| bad("Paths must be strings"))?.to_string());
-                }
-            }
-            import::xprv(text(params, "Key")?, &paths, label).map_err(bad)?
-        }
-        other => return Err(bad(format!("unknown import Type {other:?} (privateKey, mnemonic, xprv)"))),
+        "xprv" => import::xprv(text(params, "Key")?, &string_paths(params)?, label).map_err(bad)?,
+        "watch" => watch_keys(params, label)?,
+        other => return Err(bad(format!("unknown import Type {other:?} (privateKey, mnemonic, xprv, watch)"))),
     };
     session_mut(params, |s| add_all(s, keys))
 }
 
+/// `Path` and `Paths` as plain strings.
+fn string_paths(params: &Value) -> Result<Vec<String>, ApiError> {
+    let mut paths: Vec<String> = opt(params, "Path").map(|p| vec![p.to_string()]).unwrap_or_default();
+    match params.get("Paths") {
+        None | Some(Value::Null) => {}
+        Some(Value::Array(list)) => {
+            for p in list {
+                paths.push(p.as_str().ok_or_else(|| bad("Paths must be strings"))?.to_string());
+            }
+        }
+        Some(_) => return Err(bad("Paths must be a list")),
+    }
+    Ok(paths)
+}
+
+/// `Range` {Branch? ("0"), Start? (0), Count}: `m/Branch/Start` … as paths.
+fn range_paths(range: &Value) -> Result<Vec<String>, ApiError> {
+    let num = |name: &str, default: u64| -> Result<u64, ApiError> {
+        match range.get(name) {
+            None | Some(Value::Null) => Ok(default),
+            Some(v) => v.as_u64().ok_or_else(|| bad(format!("Range.{name} must be a non-negative integer"))),
+        }
+    };
+    let branch = match range.get("Branch") {
+        None | Some(Value::Null) => "0".to_string(),
+        Some(Value::String(b)) => b.trim().trim_start_matches("m/").trim_start_matches('m').trim_matches('/').to_string(),
+        Some(Value::Number(n)) => n.to_string(),
+        Some(_) => return Err(bad("Range.Branch is a path like \"0\" (receive) or \"1\" (change)")),
+    };
+    let (start, count) = (num("Start", 0)?, num("Count", 0)?);
+    if count == 0 || count > import::MAX_PATHS as u64 {
+        return Err(bad(format!("Range.Count: 1 to {}", import::MAX_PATHS)));
+    }
+    if start + count > 0x8000_0000 {
+        return Err(bad("Range: indexes must stay below 2^31"));
+    }
+    Ok((start..start + count).map(|i| if branch.is_empty() { format!("m/{i}") } else { format!("m/{branch}/{i}") }).collect())
+}
+
+/// `KeyTool:import` `Type: "watch"`: see [`import_keys`].
+fn watch_keys(params: &Value, label: &str) -> Result<Vec<HeldKey>, ApiError> {
+    let curve = curve_param(params)?;
+    let chain = opt(params, "Chain");
+    if let Some(a) = opt(params, "Address") {
+        return Ok(vec![import::watch_address(a, chain, label).map_err(bad)?]);
+    }
+    if let Some(p) = opt(params, "PublicKey") {
+        return Ok(vec![import::watch_pubkey(p, curve, label).map_err(bad)?]);
+    }
+    let key = opt(params, "Key").or_else(|| opt(params, "Xpub")).ok_or_else(|| bad("Key required (an address, a public key or an xpub)"))?;
+    if import::is_extended_key(key) {
+        let mut paths = string_paths(params)?;
+        if let Some(r) = params.get("Range").filter(|r| !r.is_null()) {
+            paths.extend(range_paths(r)?);
+        }
+        if paths.len() > import::MAX_PATHS {
+            return Err(bad(format!("ask for at most {} derivation paths", import::MAX_PATHS)));
+        }
+        return import::watch_xpub(key, opt(params, "Origin"), &paths, label).map_err(bad);
+    }
+    let hexlike = key.strip_prefix("0x").unwrap_or(key);
+    let is_pubkey_hex = matches!(hexlike.len(), 64 | 66 | 130) && hexlike.bytes().all(|b| b.is_ascii_hexdigit());
+    if is_pubkey_hex {
+        return Ok(vec![import::watch_pubkey(key, curve, label).map_err(bad)?]);
+    }
+    if curve == Some(Curve::Ed25519) && chain.is_none() {
+        return Ok(vec![import::watch_pubkey(key, curve, label).map_err(bad)?]);
+    }
+    Ok(vec![import::watch_address(key, chain, label).map_err(bad)?])
+}
+
 fn add_all(s: &mut Session, keys: Vec<HeldKey>) -> ApiResult {
-    let new = keys.iter().filter(|k| !s.keys().any(|h| h.curve() == k.curve() && h.public_hex() == k.public_hex())).count();
+    let new = keys.iter().filter(|k| !s.keys().any(|h| h.identity() == k.identity())).count();
     if s.len() + new > keytool::MAX_KEYS {
         return Err(bad(format!("a KeyTool session holds at most {} keys", keytool::MAX_KEYS)));
     }
@@ -298,9 +381,11 @@ fn generate(params: &Value) -> ApiResult {
     })
 }
 
-/// `KeyTool:list` {Session} — `{Keys: [{Id, Label, Curve, KeyType, PublicKey,
-/// Compressed, Source: {Type, Format, Encoding, Path, Hint, WifVersion},
-/// Addresses: {evm, tron, bitcoin:p2wpkh, bitcoin:p2tr, …} | {solana}}]}`.
+/// `KeyTool:list` {Session} — `{Keys: [{Id, Label, Curve, KeyType (`watch`
+/// for a watch-only key), Watch, PublicKey (null for a watch-only address),
+/// XOnly, Compressed, Source: {Type, Format, Encoding, Path, Hint,
+/// WifVersion, Bip32: {Fingerprint, Path}?}, Addresses: {evm, tron,
+/// bitcoin:p2wpkh, bitcoin:p2tr, …} | {solana}}]}`.
 fn list(params: &Value) -> ApiResult {
     session(params, |s| Ok(json!({ "Keys": s.keys().map(key_json).collect::<Vec<_>>() })))
 }
