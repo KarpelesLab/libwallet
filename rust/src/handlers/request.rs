@@ -48,6 +48,9 @@ pub fn run_approved(env: &Env, req: Request) -> Result<Request, ApiError> {
 }
 
 fn run_with_timeout(env: &Env, mut req: Request, timeout: Duration) -> Result<Request, ApiError> {
+    // What would be refused at signing is refused now, before the user is
+    // asked to approve it.
+    check_before_prompt(&mut req)?;
     // A page must not bury the user under prompts: past a few unanswered
     // ones, further requests from the same origin are refused outright.
     if !req.host.is_empty() {
@@ -139,6 +142,37 @@ fn run_with_timeout(env: &Env, mut req: Request, timeout: Duration) -> Result<Re
             }
         }
     }
+}
+
+/// Validation of a request before it is queued for approval. An EVM
+/// `transaction_sign` whose `to` has a bad EIP-55 checksum is refused (the
+/// signer would refuse it after the user approved); one written without a
+/// checksum gets a `recipient_no_checksum` entry in the request's
+/// `value.warnings`, for the prompt to show.
+fn check_before_prompt(req: &mut Request) -> Result<(), ApiError> {
+    if req.kind != "transaction_sign" {
+        return Ok(());
+    }
+    let field = |k: &str| req.value.as_ref().and_then(|v| v.get(k)).and_then(Value::as_str);
+    let evm = field("chain") == Some("evm") || field("method") == Some("eth_sendTransaction");
+    if !evm {
+        return Ok(());
+    }
+    let Some(to) = req.transaction.as_ref().and_then(|t| t.get("to")).and_then(Value::as_str) else { return Ok(()) };
+    if to.is_empty() || to == "0x" {
+        return Ok(());
+    }
+    crate::evm::check_address_str(to).map_err(|e| ApiError::new(-32602, format!("eth_sendTransaction: to: {e}")))?;
+    let warning = crate::evm::no_checksum_warning(to, "to");
+    if let (Some(w), Some(obj)) = (warning, req.value.get_or_insert_with(|| json!({})).as_object_mut()) {
+        match obj.get_mut("warnings").and_then(Value::as_array_mut) {
+            Some(list) => list.push(w),
+            None => {
+                obj.insert("warnings".into(), json!([w]));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// `Request:test` — a self-contained approval round-trip (Go requestTestReq).
@@ -865,6 +899,41 @@ mod tests {
             reject(&env, &json!({ "Id": id })).unwrap();
         }
         again.join().unwrap().unwrap();
+    }
+
+    /// G4 / VERI-001: an EVM transaction whose `to` has a bad EIP-55 checksum
+    /// is refused before any prompt is queued; one without a checksum is
+    /// queued with a `recipient_no_checksum` warning for the prompt.
+    #[test]
+    fn bad_checksum_is_refused_before_the_prompt() {
+        let env = env();
+        let tx_req = |id: &str, to: &str| Request {
+            id: id.into(),
+            kind: "transaction_sign".into(),
+            host: "https://dapp.example".into(),
+            transaction: Some(json!({ "type": "evm", "to": to, "value": "1" })),
+            value: Some(json!({ "method": "eth_sendTransaction", "chain": "evm" })),
+            ..Default::default()
+        };
+        let err = run_with_timeout(&env, tx_req("req-bad", "0x5AAeb6053F3E94C9b9A09f33669435E7Ef1BeAed"), Duration::from_millis(50)).unwrap_err();
+        assert_eq!(err.code, -32602, "{}", err.message);
+        assert!(err.message.contains("bad EIP-55 checksum"), "{}", err.message);
+        assert!(request::fetch(&env, "req-bad").unwrap().is_none(), "no prompt may be queued");
+        assert!(request::list(&env).unwrap().is_empty());
+
+        // Checksummed: queued as is (then times out here).
+        run_with_timeout(&env, tx_req("req-good", "0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed"), Duration::from_millis(20)).unwrap_err();
+        let row = request::fetch(&env, "req-good").unwrap().expect("queued");
+        assert!(row.value.unwrap().get("warnings").is_none());
+        // Lowercase: queued, with the warning.
+        run_with_timeout(&env, tx_req("req-low", "0x5aaeb6053f3e94c9b9a09f33669435e7ef1beaed"), Duration::from_millis(20)).unwrap_err();
+        let row = request::fetch(&env, "req-low").unwrap().expect("queued");
+        assert_eq!(row.value.unwrap()["warnings"][0]["code"], crate::evm::NO_CHECKSUM_WARNING);
+        // Contract creation (no `to`) is not this check's business.
+        let mut create = tx_req("req-create", "");
+        create.transaction = Some(json!({ "type": "evm", "data": "0x60" }));
+        run_with_timeout(&env, create, Duration::from_millis(20)).unwrap_err();
+        assert!(request::fetch(&env, "req-create").unwrap().is_some());
     }
 
     /// An unanswered request times out, and cannot be approved afterwards.
