@@ -194,9 +194,17 @@ pub(crate) struct FilledSpec {
 /// has a base fee, unless the spec says legacy/eip2930), and the gas limit
 /// (estimate + margin). Also reads the balance, for the preview.
 pub(crate) async fn fill(keys: &dyn KeySource, spec: &EvmTxSpec, rpc: &str) -> Result<FilledSpec, String> {
+    let from = super::key_address(keys, &spec.key)?;
+    fill_from(&from, spec, rpc).await
+}
+
+/// [`fill`] for the sender `from` (the key's EIP-55 address), without a
+/// [`KeySource`]: for callers that must not hold their key store across the
+/// network calls (the KeyTool session lock).
+pub(crate) async fn fill_from(from: &str, spec: &EvmTxSpec, rpc: &str) -> Result<FilledSpec, String> {
     let mut spec = spec.clone();
     let mut filled = Vec::new();
-    let from = super::key_address(keys, &spec.key)?;
+    let from = from.to_owned();
     if let Some(f) = &spec.from {
         if !f.eq_ignore_ascii_case(&from) {
             return Err(format!("key {:?} is {from}, not the expected sender {f}", spec.key));
@@ -284,7 +292,7 @@ pub(crate) async fn broadcast(rpc: &str, raw_hex: &str) -> Result<String, String
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::txbuild::MapKeys;
     use std::collections::HashMap;
@@ -294,7 +302,7 @@ mod tests {
 
     /// A JSON-RPC mock answering by method, for as many connections as come.
     /// Records the methods called.
-    fn mock(routes: Vec<(&'static str, Value)>) -> (String, Arc<Mutex<Vec<Value>>>) {
+    pub(crate) fn mock(routes: Vec<(&'static str, Value)>) -> (String, Arc<Mutex<Vec<Value>>>) {
         let routes: HashMap<&str, Value> = routes.into_iter().collect();
         let seen = Arc::new(Mutex::new(Vec::new()));
         let seen2 = seen.clone();

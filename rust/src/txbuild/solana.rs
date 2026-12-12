@@ -88,7 +88,7 @@ pub(crate) mod preview;
 pub(crate) mod sign;
 pub(crate) mod spec;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 pub(crate) use message::{Message, Transaction};
 pub(crate) use spec::MessageSpec;

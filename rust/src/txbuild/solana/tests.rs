@@ -22,7 +22,7 @@ use serde_json::json;
 use super::*;
 use crate::txbuild::MapKeys;
 
-const TRANSFER_TX: &str = concat!(
+pub(crate) const TRANSFER_TX: &str = concat!(
     "01b47ab7b605aa8073bd3352fc3201d264b1a0d2452627cf0728232e0b6236002150fbc16c93f3a3323f6b8d3c069a91",
     "551b96ab22efc35bfa263002630f4c4708010001038a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf37488",
     "01b40f6f5c33333333333333333333333333333333333333333333333333333333333333330000000000000000000000",
@@ -39,7 +39,7 @@ const NONCE_TX: &str = concat!(
     "00",
 );
 
-const FEE_PAYER_TX: &str = concat!(
+pub(crate) const FEE_PAYER_TX: &str = concat!(
     "02ba9848e877b02d22951924830f321dc2f934848f8fcbe044ab31ccf7d034ddc7d43b350931521b02d96837ab4bcd36",
     "d530438c1e51826e569c170e766a01500d2d9bfd129128a38af5ac7ef547eb5c23b23cbdf348a214e9ecbd408d3926af",
     "79e6c381b6fca6b6b74297aa21ee980fa2e187c7cf384bd9acce62a539fb007a08020001048139770ea87d175f56a354",
@@ -453,7 +453,7 @@ fn nonce_and_mint_account_parsing() {
 }
 
 /// A mock JSON-RPC node answering by method, for as many requests as come.
-fn mock_rpc(answer: fn(&str, &serde_json::Value) -> serde_json::Value) -> String {
+pub(crate) fn mock_rpc(answer: fn(&str, &serde_json::Value) -> serde_json::Value) -> String {
     use std::io::{BufRead, BufReader, Read, Write};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
@@ -490,7 +490,7 @@ fn b64(b: &[u8]) -> String {
     base64::engine::general_purpose::STANDARD.encode(b)
 }
 
-fn node(method: &str, params: &serde_json::Value) -> serde_json::Value {
+pub(crate) fn node(method: &str, params: &serde_json::Value) -> serde_json::Value {
     let account = |owner: &str, data: &[u8]| json!({ "value": { "owner": owner, "lamports": 1, "data": [b64(data), "base64"] } });
     match method {
         "getLatestBlockhash" => json!({ "value": { "blockhash": k(7), "lastValidBlockHeight": 100 } }),
