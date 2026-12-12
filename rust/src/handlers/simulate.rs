@@ -1203,6 +1203,34 @@ pub(crate) fn evm_asset_tx<'a>(
     Ok(std::borrow::Cow::Owned(out))
 }
 
+/// `Address:validate {Address, Chain?}` — check an EVM address with the rule
+/// every EVM signer applies ([`crate::evm::check_address`]), for a send form to
+/// refuse a bad checksum before anything is built. `Chain` defaults to `evm`
+/// (the only one supported). Returns `{valid, checksummed, warning}`:
+/// `checksummed` is the EIP-55 spelling (null when invalid), `warning` the
+/// `recipient_no_checksum` warning for an all-lowercase / all-uppercase
+/// address (else null), and `error` the reason when `valid` is false.
+pub(crate) fn address_validate(params: &Value) -> Result<Value, ApiError> {
+    let addr = params
+        .get("Address")
+        .or_else(|| params.get("address"))
+        .and_then(Value::as_str)
+        .ok_or_else(|| ApiError::new(400, "Address is required"))?
+        .trim();
+    match params.get("Chain").and_then(Value::as_str).unwrap_or("evm") {
+        "evm" | "ethereum" => {}
+        other => return Err(ApiError::new(400, format!("Address:validate does not support chain {other:?}"))),
+    }
+    Ok(match crate::evm::check_address_str(addr) {
+        Ok(c) => json!({
+            "valid": true,
+            "checksummed": c.checksummed,
+            "warning": crate::evm::no_checksum_warning(addr, "to"),
+        }),
+        Err(e) => json!({ "valid": false, "checksummed": null, "warning": null, "error": e }),
+    })
+}
+
 /// Add the `recipient_no_checksum` warning to a preview `out` when the `to` of
 /// the caller's `tx` (the recipient they typed: before an ERC-20 send is routed
 /// to the token contract) is written without an EIP-55 checksum.
@@ -1778,6 +1806,24 @@ mod tests {
         let out = simulate(&env, &json!({ "type": "evm", "to": "0x5aaeb6053f3e94c9b9a09f33669435e7ef1beaed", "value": "1", "RPC": rpc })).unwrap();
         assert_eq!(out["willRevert"], false, "{out}");
         assert!(codes(&out).contains(&"recipient_no_checksum".to_string()), "{out}");
+    }
+
+    #[test]
+    fn address_validate_applies_the_signers_rule() {
+        let v = |a: &str| address_validate(&json!({ "Address": a })).unwrap();
+        let good = "0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed";
+        assert_eq!(v(good), json!({ "valid": true, "checksummed": good, "warning": null }));
+        let low = v(&good.to_lowercase());
+        assert_eq!(low["valid"], true);
+        assert_eq!(low["checksummed"], good);
+        assert_eq!(low["warning"]["code"], "recipient_no_checksum");
+        let bad = v("0x5AAeb6053F3E94C9b9A09f33669435E7Ef1BeAed");
+        assert_eq!(bad["valid"], false);
+        assert!(bad["error"].as_str().unwrap().contains("bad EIP-55 checksum"), "{bad}");
+        assert_eq!(v("0x1234")["valid"], false);
+        assert_eq!(v(&format!("  {good} "))["valid"], true, "surrounding spaces are not the address");
+        assert!(address_validate(&json!({})).is_err());
+        assert!(address_validate(&json!({ "Address": good, "Chain": "solana" })).is_err());
     }
 
     #[test]

@@ -439,6 +439,7 @@ pub fn route(handle: &Handle, path: &str, verb: &str, params: &Value) -> ApiResu
         "Airgap:qr" => airgap::qr(&handle.env, params),
         "Airgap:scanFrame" => airgap::scan_frame(&handle.env, params),
         "Account:setCurrent" => account::set_current(&handle.env, params),
+        "Address:validate" => simulate::address_validate(params),
         #[cfg(not(target_arch = "wasm32"))]
         "Network:testRPC" => network::test_rpc(&handle.env, params),
         #[cfg(not(target_arch = "wasm32"))]
