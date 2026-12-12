@@ -420,7 +420,11 @@ pub fn list_utxos(rpc: &str, xpub: &str) -> Result<Vec<DiscoveredUtxo>> {
 /// the `"<txid>:<vout>"` refs spent — what a pinned max send passes back.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn max_sendable_sats(rpc: &str, xpub: &str, fee_rate: u64) -> Result<(u64, u64, u64, Vec<String>)> {
-    let utxos = list_utxos(rpc, xpub)?;
+    max_sendable_of(list_utxos(rpc, xpub)?, fee_rate)
+}
+
+/// [`max_sendable_sats`] of the coins `utxos`.
+pub fn max_sendable_of(utxos: Vec<DiscoveredUtxo>, fee_rate: u64) -> Result<(u64, u64, u64, Vec<String>)> {
     let total = utxos
         .iter()
         .try_fold(0u64, |acc, u| acc.checked_add(u.amount_sats))
@@ -709,6 +713,245 @@ pub(crate) fn account_keys(acct: &crate::models::account::Account) -> Result<([u
     Ok((public, chain_code))
 }
 
+// ---------------------------------------------------------------------------
+// Single-key accounts
+// ---------------------------------------------------------------------------
+//
+// The Bitcoin account of a wallet imported from one private key (see
+// `Account::is_single_key`) is that key and nothing below it: its coins sit
+// at the key's own addresses — P2WPKH, P2SH-P2WPKH and P2PKH where the chain
+// has them — and its change goes back to the key's primary address. There is
+// no chain code, so no HD derivation: every input is signed by the key itself.
+
+/// The `path` a single-key account's coins and change carry: the key itself.
+pub const SINGLE_KEY_PATH: &str = "m";
+
+/// The chains a single-key address may have been rendered for, to recognise
+/// which script kind an account's display address is.
+const SINGLE_KEY_CHAINS: [&str; 6] = ["bitcoin", "litecoin", "monacoin", "bitcoin-cash", "dogecoin", crate::zcash::CHAIN_ID];
+
+/// The canonical name of a script kind (`p2sh-p2wpkh` and Electrum's
+/// `p2wpkh-p2sh` are `p2sh:p2wpkh`).
+pub(crate) fn canonical_script(kind: &str) -> &str {
+    match kind {
+        "p2sh-p2wpkh" | "p2wpkh-p2sh" => "p2sh:p2wpkh",
+        other => other,
+    }
+}
+
+/// The script kinds a single key's coins are looked for under on `chain_id`
+/// (its address catalog: P2WPKH, P2SH-P2WPKH, P2PKH for Bitcoin).
+pub fn single_key_kinds(chain_id: &str) -> Result<&'static [(&'static str, &'static str)]> {
+    format_catalog(chain_id).ok_or_else(|| Error::Env(format!("unsupported bitcoin-family chainId: {chain_id}")))
+}
+
+/// The address network tag of `chain_id` (as [`hd_address_kind`] names it).
+fn address_network(chain_id: &str) -> Result<&'static str> {
+    hd_address_kind(chain_id).map(|(_, network)| network)
+}
+
+/// The kind a single key's primary address takes on `chain_id`: `primary`
+/// when the chain has it, else the chain's own kind (P2PKH on Dogecoin).
+pub fn single_key_kind_on(chain_id: &str, primary: &str) -> Result<&'static str> {
+    let primary = canonical_script(primary);
+    let kinds = single_key_kinds(chain_id)?;
+    match kinds.iter().find(|(k, _)| *k == primary) {
+        Some((k, _)) => Ok(*k),
+        None => hd_address_kind(chain_id).map(|(k, _)| k),
+    }
+}
+
+/// The address of the single key `pubkey` for its `primary` kind on `chain_id`.
+pub fn single_key_address(pubkey: &[u8; 33], chain_id: &str, primary: &str) -> Result<String> {
+    address_for(pubkey, single_key_kind_on(chain_id, primary)?, address_network(chain_id)?)
+}
+
+/// Which kind `address` is of the single key `pubkey` (on any chain the
+/// wallet knows), or `None` when it is no address of that key.
+pub fn single_key_kind_of(pubkey: &[u8; 33], address: &str) -> Option<&'static str> {
+    for chain in SINGLE_KEY_CHAINS {
+        let (Ok(kinds), Ok(network)) = (single_key_kinds(chain), address_network(chain)) else { continue };
+        for (kind, _) in kinds {
+            if address_for(pubkey, kind, network).is_ok_and(|a| a == address) {
+                return Some(*kind);
+            }
+        }
+    }
+    None
+}
+
+/// The key of a single-key account, refusing any other account.
+pub(crate) fn single_key_pubkey(acct: &crate::models::account::Account) -> Result<[u8; 33]> {
+    use base64::Engine;
+    if !acct.is_single_key() {
+        return Err(Error::Env("not a single-key account".into()));
+    }
+    base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(&acct.pubkey)
+        .map_err(|e| Error::Env(format!("bad account pubkey: {e}")))?
+        .try_into()
+        .map_err(|_| Error::Env("account pubkey not 33 bytes".into()))
+}
+
+/// The primary kind of a single-key account: the kind of the address it
+/// displays (P2WPKH unless it was set up otherwise).
+pub fn single_key_primary(acct: &crate::models::account::Account) -> Result<&'static str> {
+    let pubkey = single_key_pubkey(acct)?;
+    Ok(single_key_kind_of(&pubkey, &acct.address).unwrap_or("p2wpkh"))
+}
+
+/// Every address of a single-key account on `chain_id` as `(kind, address)`,
+/// its primary one first: what its coins are looked for at.
+pub fn single_key_addresses(acct: &crate::models::account::Account, chain_id: &str) -> Result<Vec<(&'static str, String)>> {
+    let pubkey = single_key_pubkey(acct)?;
+    let primary = single_key_kind_on(chain_id, single_key_primary(acct)?)?;
+    let network = address_network(chain_id)?;
+    let mut out = vec![(primary, address_for(&pubkey, primary, network)?)];
+    for (kind, _) in single_key_kinds(chain_id)? {
+        if *kind != primary {
+            out.push((*kind, address_for(&pubkey, kind, network)?));
+        }
+    }
+    Ok(out)
+}
+
+/// The receive-address formats of a single-key account on `chain_id`: the
+/// key's own addresses (path `m`), its primary one the default.
+pub fn single_key_address_formats(acct: &crate::models::account::Account, chain_id: &str) -> Result<Vec<AddressFormat>> {
+    let pubkey = single_key_pubkey(acct)?;
+    let primary = single_key_kind_on(chain_id, single_key_primary(acct)?)?;
+    let network = address_network(chain_id)?;
+    Ok(single_key_kinds(chain_id)?
+        .iter()
+        .filter_map(|(kind, name)| {
+            let address = address_for(&pubkey, kind, network).ok()?;
+            Some(AddressFormat {
+                kind: (*kind).to_owned(),
+                name: (*name).to_owned(),
+                address,
+                path: SINGLE_KEY_PATH.to_owned(),
+                is_default: *kind == primary,
+            })
+        })
+        .collect())
+}
+
+/// The coins of one single-key address from its `modchain_assets` reply:
+/// each locked with `kind`, at the key itself.
+fn single_key_utxos_of(raw: &serde_json::Value, kind: &str, out: &mut Vec<DiscoveredUtxo>) -> Result<()> {
+    for mut u in parse_native_utxos(raw)? {
+        if out.iter().any(|o| o.txo == u.txo) {
+            continue;
+        }
+        u.script = kind.to_owned();
+        u.path = SINGLE_KEY_PATH.to_owned();
+        out.push(u);
+    }
+    Ok(())
+}
+
+/// The account's spendable coins on `chain_id`, from the node `rpc`: below
+/// its xpub ([`list_utxos`]), or at a single-key account's own addresses.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn list_account_utxos(rpc: &str, acct: &crate::models::account::Account, chain_id: &str) -> Result<Vec<DiscoveredUtxo>> {
+    if !acct.is_single_key() {
+        return list_utxos(rpc, &acct.xpub()?);
+    }
+    let mut out = Vec::new();
+    for (kind, address) in single_key_addresses(acct, chain_id)? {
+        let raw = crate::rpc::call(rpc, "modchain_assets", serde_json::json!([address]))?;
+        single_key_utxos_of(&raw, kind, &mut out)?;
+    }
+    Ok(out)
+}
+
+/// [`list_account_utxos`] over `rpc::call_async` (native and browser).
+pub async fn list_account_utxos_async(url: &str, acct: &crate::models::account::Account, chain_id: &str) -> Result<Vec<DiscoveredUtxo>> {
+    if !acct.is_single_key() {
+        let raw = crate::rpc::call_async(url, "modchain_assets", serde_json::json!([acct.xpub()?])).await?;
+        return parse_native_utxos(&raw);
+    }
+    let mut out = Vec::new();
+    for (kind, address) in single_key_addresses(acct, chain_id)? {
+        let raw = crate::rpc::call_async(url, "modchain_assets", serde_json::json!([address])).await?;
+        single_key_utxos_of(&raw, kind, &mut out)?;
+    }
+    Ok(out)
+}
+
+/// A single-key account's NATIVE balance on `chain_id` (satoshi): the sum
+/// over its addresses.
+pub async fn single_key_balance_async(url: &str, acct: &crate::models::account::Account, chain_id: &str) -> Result<u64> {
+    let mut total: u64 = 0;
+    for (_, address) in single_key_addresses(acct, chain_id)? {
+        let raw = crate::rpc::call_async(url, "modchain_assets", serde_json::json!([address])).await?;
+        total = total.checked_add(parse_native_balance(&raw)?).ok_or_else(|| Error::Env("btc balance overflow".into()))?;
+    }
+    Ok(total)
+}
+
+/// One coin of a single-key account as a host writes it (see
+/// [`utxo_from_json`]): its `path` is absent, empty or `m` (an HD path is
+/// refused: this account has none), its `script` one of the key's kinds on
+/// `chain_id`, `primary` when absent.
+pub fn single_key_utxo_from_json(u: &serde_json::Value, chain_id: &str, primary: &str) -> Result<DiscoveredUtxo> {
+    use serde_json::Value;
+    let bad = |m: String| Error::Env(m);
+    let txo = u.get("txo").and_then(Value::as_str).ok_or_else(|| bad("UTXO txo (\"<txid>:<vout>\") required".into()))?;
+    parse_txo_ref(txo)?;
+    let amount_sats = match u.get("amount_sats").or_else(|| u.get("amount")) {
+        Some(Value::String(s)) if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) => s.parse().ok(),
+        Some(v) => v.as_u64(),
+        None => None,
+    }
+    .ok_or_else(|| bad(format!("{txo}: amount_sats required")))?;
+    match u.get("path").and_then(Value::as_str) {
+        None | Some("") | Some(SINGLE_KEY_PATH) => {}
+        Some(p) => return Err(bad(format!("{txo}: path {p:?} — this account is a single key, its coins are at \"m\""))),
+    }
+    let script = canonical_script(u.get("script").and_then(Value::as_str).filter(|k| !k.is_empty()).unwrap_or(primary));
+    let script = single_key_kinds(chain_id)?
+        .iter()
+        .map(|(k, _)| *k)
+        .find(|k| *k == script)
+        .ok_or_else(|| bad(format!("{txo}: script kind {script:?} is not one of this key's on {chain_id}")))?;
+    Ok(DiscoveredUtxo {
+        txo: txo.to_owned(),
+        amount_sats,
+        height: u.get("height").and_then(Value::as_i64).unwrap_or(0),
+        path: SINGLE_KEY_PATH.to_owned(),
+        script: script.to_owned(),
+    })
+}
+
+/// [`describe_utxos`] for a single-key account: every coin at the key itself
+/// (`path` `m`, an HD path refused), locked with one of the key's kinds on
+/// `chain_id` (the primary one when it says none), with its address.
+fn describe_single_key_utxos(acct: &crate::models::account::Account, chain_id: &str, all: &[DiscoveredUtxo]) -> Result<Vec<PlannedInput>> {
+    let pubkey = single_key_pubkey(acct)?;
+    let primary = single_key_kind_on(chain_id, single_key_primary(acct)?)?;
+    let network = address_network(chain_id)?;
+    let kinds = single_key_kinds(chain_id)?;
+    all.iter()
+        .map(|u| {
+            if !(u.path.is_empty() || u.path == SINGLE_KEY_PATH) {
+                return Err(Error::Env(format!("{}: path {:?} — this account is a single key, its coins are at \"m\"", u.txo, u.path)));
+            }
+            let script = if u.script.is_empty() { primary } else { canonical_script(&u.script) };
+            let kind = kinds
+                .iter()
+                .map(|(k, _)| *k)
+                .find(|k| *k == script)
+                .ok_or_else(|| Error::Env(format!("{}: script kind {script:?} is not one of this key's on {chain_id}", u.txo)))?;
+            let mut utxo = u.clone();
+            utxo.script = kind.to_owned();
+            utxo.path = SINGLE_KEY_PATH.to_owned();
+            let address = address_for(&pubkey, kind, network)?;
+            Ok(PlannedInput { utxo, address })
+        })
+        .collect()
+}
+
 /// The script kinds an input of this wallet can be locked with.
 fn known_script(kind: &str) -> bool {
     matches!(kind, "p2pkh" | "p2wpkh" | "p2sh:p2wpkh" | "p2sh-p2wpkh" | "p2tr")
@@ -723,6 +966,9 @@ pub fn describe_utxos(
     own_script: Option<&str>,
     all: &[DiscoveredUtxo],
 ) -> Result<Vec<PlannedInput>> {
+    if acct.is_single_key() {
+        return describe_single_key_utxos(acct, chain_id, all);
+    }
     let (default_script, network) = hd_address_kind(chain_id)?;
     let own_script = own_script.filter(|s| !s.is_empty()).unwrap_or(default_script);
     let (account_pub, account_cc) = account_keys(acct)?;
@@ -797,7 +1043,13 @@ pub fn plan_transfer_with(
         return Err(Error::Env("no spendable UTXOs".into()));
     }
     let (default_script, network) = hd_address_kind(chain_id)?;
-    let own_script = own_script.filter(|s| !s.is_empty()).unwrap_or(default_script);
+    // A single-key account's change goes back to the key's primary address.
+    let single = acct.is_single_key();
+    let own_script = if single {
+        single_key_kind_on(chain_id, single_key_primary(acct)?)?
+    } else {
+        own_script.filter(|s| !s.is_empty()).unwrap_or(default_script)
+    };
     let known = describe_utxos(acct, chain_id, Some(own_script), all)?;
 
     // The coins this transfer may (or, pinned, must) spend.
@@ -873,9 +1125,14 @@ pub fn plan_transfer_with(
                 Some(amount) if options.change_to_sender => {
                     // Back to the first input's own address.
                     let first = selected.first().and_then(|u| pool.iter().find(|i| i.utxo.txo == u.txo));
-                    let first = first.filter(|i| !i.address.is_empty() && i.utxo.script == own_script);
+                    let first = first.filter(|i| !i.address.is_empty() && (single || i.utxo.script == own_script));
                     let first = first.ok_or_else(|| Error::Env("the first input has no address the change can return to".into()))?;
                     outputs.push(PlannedOutput { address: first.address.clone(), amount, path: Some(first.utxo.path.clone()) });
+                }
+                Some(amount) if single => {
+                    // Back to the key itself: it has no change addresses.
+                    let address = address_for(&single_key_pubkey(acct)?, own_script, network)?;
+                    outputs.push(PlannedOutput { address, amount, path: Some(SINGLE_KEY_PATH.to_owned()) });
                 }
                 Some(amount) => {
                     let index = next_change_index(all);
@@ -976,12 +1233,25 @@ pub fn parse_planned(
         .filter(|s| !s.is_empty())
         .ok_or_else(|| bad("Transaction.ChainId required".into()))?;
     let (default_script, network) = hd_address_kind(chain_id)?;
+    // A single-key account: no HD keys, its coins and change at the key itself.
+    let single = if acct.is_single_key() {
+        let primary = single_key_kind_on(chain_id, single_key_primary(acct)?)?;
+        Some((primary, single_key_addresses(acct, chain_id)?))
+    } else {
+        None
+    };
     let own_script = own_script.filter(|s| !s.is_empty()).unwrap_or(default_script);
-    let (account_pub, account_cc) = account_keys(acct)?;
+    let hd_keys = match single {
+        Some(_) => None,
+        None => Some(account_keys(acct)?),
+    };
 
     let mut inputs: Vec<DiscoveredUtxo> = Vec::new();
     for u in tx.get("UTXOs").and_then(Value::as_array).ok_or_else(|| bad("Transaction.UTXOs required".into()))? {
-        let utxo = utxo_from_json(u, own_script)?;
+        let utxo = match &single {
+            Some((primary, _)) => single_key_utxo_from_json(u, chain_id, primary)?,
+            None => utxo_from_json(u, own_script)?,
+        };
         if inputs.iter().any(|i| i.txo == utxo.txo) {
             return Err(bad(format!("{} is spent twice", utxo.txo)));
         }
@@ -997,9 +1267,15 @@ pub fn parse_planned(
         let address = o.get("address").and_then(Value::as_str).ok_or_else(|| bad("output address required".into()))?;
         let amount = o.get("amount").and_then(Value::as_u64).ok_or_else(|| bad(format!("output {address}: amount (satoshi) required")))?;
         add_chain_output(&mut scratch, chain_id, address, amount)?;
-        if let Some(path) = o.get("path").and_then(Value::as_str).filter(|p| !p.is_empty()) {
+        let path = o.get("path").and_then(Value::as_str).filter(|p| !p.is_empty());
+        if let (Some(path), Some((_, own))) = (path, &single) {
+            // Change of a single-key account: the key's own address.
+            if path != SINGLE_KEY_PATH || !own.iter().any(|(_, a)| a == address) {
+                return Err(bad(format!("output {address} is not this account's address at {path}")));
+            }
+        } else if let (Some(path), Some((account_pub, account_cc))) = (path, &hd_keys) {
             let (chain, index) = parse_hd_path(path).map_err(|e| bad(format!("output {address}: {e}")))?;
-            let (child, _) = crate::hdderive::derive_pub_tweak(&account_pub, &account_cc, &[chain, index])
+            let (child, _) = crate::hdderive::derive_pub_tweak(account_pub, account_cc, &[chain, index])
                 .map_err(|e| Error::Env(e.to_string()))?;
             if address_for(&child, own_script, network)? != address {
                 return Err(bad(format!("output {address} is not this account's address at {path}")));
@@ -1729,6 +2005,9 @@ struct InputPlan {
 /// Derive each of `selected`'s keys (`m/<chain>/<index>` below the account)
 /// and its combined tweak; an input without a script kind is `default_script`.
 fn input_plans(acct: &crate::models::account::Account, selected: &[DiscoveredUtxo], default_script: &str) -> Result<Vec<InputPlan>> {
+    if acct.is_single_key() {
+        return single_key_input_plans(acct, selected, default_script);
+    }
     let (account_pub, account_cc) = account_keys(acct)?;
     let account_il = {
         let s = acct.il.as_str().unwrap_or("0");
@@ -1751,6 +2030,30 @@ fn input_plans(acct: &crate::models::account::Account, selected: &[DiscoveredUtx
             .to_vec();
             let tweak = combine_tweak(&account_il, &child_tweak);
             Ok(InputPlan { txid, vout, amount: u.amount_sats, scheme, child_pub, tweak, prev_script })
+        })
+        .collect()
+}
+
+/// [`input_plans`] for a single-key account: every input is the key itself
+/// (path `m`, no child tweak), locked with its own script kind (`p2wpkh`,
+/// `p2sh:p2wpkh`, `p2pkh`; `default_script` when it names none).
+fn single_key_input_plans(acct: &crate::models::account::Account, selected: &[DiscoveredUtxo], default_script: &str) -> Result<Vec<InputPlan>> {
+    let pubkey = single_key_pubkey(acct)?;
+    let tweak = il_to_tweak(&acct.il)?;
+    let key = SecpPublicKey::from_sec1(&pubkey).map_err(|e| Error::Env(format!("{e:?}")))?;
+    selected
+        .iter()
+        .map(|u| {
+            if !(u.path.is_empty() || u.path == SINGLE_KEY_PATH) {
+                return Err(Error::Env(format!("{}: path {:?} — this account is a single key, its coins are at \"m\"", u.txo, u.path)));
+            }
+            let (txid, vout) = parse_txo_ref(&u.txo)?;
+            let scheme = canonical_script(if u.script.is_empty() { default_script } else { u.script.as_str() }).to_owned();
+            if !matches!(scheme.as_str(), "p2wpkh" | "p2sh:p2wpkh" | "p2pkh") {
+                return Err(Error::Env(format!("{}: a single key spends p2wpkh, p2sh:p2wpkh or p2pkh, not {scheme}", u.txo)));
+            }
+            let prev_script = outscript::script::Script::new(key.clone()).out(&scheme).map_err(oserr)?.bytes().to_vec();
+            Ok(InputPlan { txid, vout, amount: u.amount_sats, scheme, child_pub: pubkey, tweak, prev_script })
         })
         .collect()
 }
@@ -2672,4 +2975,262 @@ mod tests {
         }
     }
 
+
+    // --- Single-key accounts -------------------------------------------------
+
+    /// The private key of Bitcoin's WIF test vector, whose P2PKH address is
+    /// 1LoVGDgRs9hTfTNJNuXKSpywcbdvwRXpmK.
+    const SK_KEY: &str = "0c28fca386c7a227600b2fe50b7cae11ec86d3bf1fbe471be89827e19d72aa1d";
+    const SK_P2PKH: &str = "1LoVGDgRs9hTfTNJNuXKSpywcbdvwRXpmK";
+
+    fn unhex32(h: &str) -> [u8; 32] {
+        unhex(h).unwrap().try_into().unwrap()
+    }
+
+    /// A wallet imported from `SK_KEY`, its Bitcoin account and its unlock.
+    fn single_key_account() -> (Env, wallet::Wallet, account::Account, Vec<(String, String)>) {
+        let env = Env::init_memory().unwrap();
+        wallet::init(&env).unwrap();
+        account::init(&env).unwrap();
+        let w = wallet::import_private_key(&env, "k", "secp256k1", &unhex32(SK_KEY), &pw("passwordone")).unwrap();
+        let a = account::create(&env, &w.id, "", "bitcoin", 0).unwrap();
+        let unlock = vec![(w.keys[0].id.clone(), "passwordone".to_string())];
+        (env, w, a, unlock)
+    }
+
+    fn key_of(a: &account::Account) -> [u8; 33] {
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(&a.pubkey).unwrap().try_into().unwrap()
+    }
+
+    fn script_of(pubkey: &[u8; 33], kind: &str) -> Vec<u8> {
+        outscript::script::Script::new(SecpPublicKey::from_sec1(pubkey).unwrap()).out(kind).unwrap().bytes().to_vec()
+    }
+
+    /// A node answering `modchain_assets` for each address with its own
+    /// coins (an address it doesn't know has none), any number of times.
+    fn mock_node_by_address(routes: Vec<(String, String)>) -> String {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for conn in listener.incoming() {
+                let Ok(mut s) = conn else { break };
+                let mut buf = [0u8; 8192];
+                let n = s.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let result = routes
+                    .iter()
+                    .find(|(address, _)| req.contains(&format!("\"{address}\"")))
+                    .map_or(r#"{"assets":[]}"#.to_string(), |(_, r)| r.clone());
+                let body = format!(r#"{{"jsonrpc":"2.0","id":1,"result":{result}}}"#);
+                let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                let _ = s.write_all(resp.as_bytes());
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    fn assets(txos: &[(&str, &str)]) -> String {
+        let txo: Vec<serde_json::Value> = txos.iter().map(|(txo, amt)| serde_json::json!({ "txo": txo, "amt": amt, "height": 7 })).collect();
+        serde_json::json!({ "assets": [{ "asset": "NATIVE", "balance": "0", "txo": txo }] }).to_string()
+    }
+
+    #[test]
+    fn an_imported_key_has_a_single_key_bitcoin_account_at_its_own_addresses() {
+        let (env, w, a, _) = single_key_account();
+        assert!(a.is_single_key());
+        assert!(a.chaincode.is_empty() && a.path.is_empty() && a.il.is_null());
+        // No HD below it: the xpub (and so every HD path) is refused.
+        assert!(a.xpub().is_err());
+        assert!(account_keys(&a).is_err());
+
+        // The address shown is the key's P2WPKH one, as inspectPrivateKey says.
+        let info = crate::privkey::inspect(SK_KEY, "secp256k1", "", "", None, false).unwrap();
+        assert_eq!(a.address, info["Addresses"]["BitcoinP2WPKH"].as_str().unwrap());
+        assert_eq!(single_key_primary(&a).unwrap(), "p2wpkh");
+        let addrs = single_key_addresses(&a, "bitcoin").unwrap();
+        assert_eq!(
+            addrs,
+            vec![
+                ("p2wpkh", a.address.clone()),
+                ("p2sh:p2wpkh", info["Addresses"]["BitcoinP2SHP2WPKH"].as_str().unwrap().to_owned()),
+                ("p2pkh", SK_P2PKH.to_owned()),
+            ]
+        );
+        // Dogecoin has P2PKH only.
+        assert_eq!(single_key_addresses(&a, "dogecoin").unwrap().len(), 1);
+        let formats = single_key_address_formats(&a, "bitcoin").unwrap();
+        assert_eq!(formats.iter().filter(|f| f.is_default).map(|f| f.address.clone()).collect::<Vec<_>>(), vec![a.address.clone()]);
+        assert!(formats.iter().all(|f| f.path == "m"));
+
+        // An Electrum `p2pkh:` WIF's account shows (and takes change at) P2PKH.
+        let w2 = wallet::import_private_key(&env, "k2", "secp256k1", &unhex32(SK_KEY), &pw("passwordone")).unwrap();
+        let legacy = account::create_with_unlock_script(&env, &w2.id, "", "bitcoin", 0, &[], Some("p2pkh")).unwrap();
+        assert!(legacy.is_single_key());
+        assert_eq!(legacy.address, SK_P2PKH);
+        assert_eq!(single_key_primary(&legacy).unwrap(), "p2pkh");
+        assert_eq!(single_key_addresses(&legacy, "bitcoin").unwrap()[0], ("p2pkh", SK_P2PKH.to_owned()));
+        let w3 = wallet::import_private_key(&env, "k3", "secp256k1", &unhex32(SK_KEY), &pw("passwordone")).unwrap();
+        let wrapped = account::create_with_unlock_script(&env, &w3.id, "", "bitcoin", 0, &[], Some("p2wpkh-p2sh")).unwrap();
+        assert_eq!(wrapped.address, info["Addresses"]["BitcoinP2SHP2WPKH"].as_str().unwrap());
+        assert!(account::create_with_unlock_script(&env, &w3.id, "", "bitcoin", 0, &[], Some("p2tr")).is_err());
+
+        // Other accounts are untouched: a further Bitcoin account of the same
+        // wallet is HD, as is every account of an MPC wallet, and a script is
+        // refused for them.
+        let hd = account::create(&env, &w.id, "", "bitcoin", 1).unwrap();
+        assert!(!hd.is_single_key() && hd.xpub().is_ok());
+        assert!(account::create_with_unlock_script(&env, &w.id, "", "bitcoin", 1, &[], Some("p2pkh")).is_err());
+        let (env2, mpc, _) = plan_account();
+        assert!(!mpc.is_single_key() && mpc.xpub().is_ok());
+        let mpc_wallet = wallet::fetch(&env2, &mpc.wallet).unwrap().unwrap();
+        assert!(account::create_with_unlock_script(&env2, &mpc_wallet.id, "", "bitcoin", 0, &[], Some("p2pkh")).is_err());
+    }
+
+    #[test]
+    fn a_single_key_account_lists_its_coins_at_its_own_p2wpkh_and_p2pkh_addresses() {
+        let (_env, _w, a, _) = single_key_account();
+        let addrs = single_key_addresses(&a, "bitcoin").unwrap();
+        let (segwit, legacy) = (&addrs[0].1, &addrs[2].1);
+        let node = mock_node_by_address(vec![
+            (segwit.clone(), assets(&[(&format!("{}:0", "aa".repeat(32)), "0.0005")])),
+            (legacy.clone(), assets(&[(&format!("{}:3", "bb".repeat(32)), "0.0007")])),
+        ]);
+        let coins = list_account_utxos(&node, &a, "bitcoin").unwrap();
+        let summary: Vec<(String, u64, String, String)> = coins.iter().map(|u| (u.txo.clone(), u.amount_sats, u.script.clone(), u.path.clone())).collect();
+        assert_eq!(
+            summary,
+            vec![
+                (format!("{}:0", "aa".repeat(32)), 50_000, "p2wpkh".into(), "m".into()),
+                (format!("{}:3", "bb".repeat(32)), 70_000, "p2pkh".into(), "m".into()),
+            ]
+        );
+        // Each is described with the address it is locked to.
+        let described = describe_utxos(&a, "bitcoin", None, &coins).unwrap();
+        assert_eq!(described.iter().map(|i| i.address.clone()).collect::<Vec<_>>(), vec![segwit.clone(), legacy.clone()]);
+
+        // Offline, as a host supplies them: a path other than the key's own,
+        // or a script kind the key has no address of, is refused.
+        let u = single_key_utxo_from_json(&serde_json::json!({ "txo": format!("{}:1", "cc".repeat(32)), "amount_sats": 1000 }), "bitcoin", "p2wpkh").unwrap();
+        assert_eq!((u.path.as_str(), u.script.as_str()), ("m", "p2wpkh"));
+        let u = single_key_utxo_from_json(&serde_json::json!({ "txo": format!("{}:1", "cc".repeat(32)), "amount_sats": 1000, "script": "p2pkh", "path": "m" }), "bitcoin", "p2wpkh").unwrap();
+        assert_eq!(u.script, "p2pkh");
+        assert!(single_key_utxo_from_json(&serde_json::json!({ "txo": format!("{}:1", "cc".repeat(32)), "amount_sats": 1000, "path": "m/0/1" }), "bitcoin", "p2wpkh").is_err());
+        assert!(single_key_utxo_from_json(&serde_json::json!({ "txo": format!("{}:1", "cc".repeat(32)), "amount_sats": 1000, "script": "p2wpkh" }), "dogecoin", "p2pkh").is_err());
+        let mut hd_coin = coins[0].clone();
+        hd_coin.path = "m/0/1".into();
+        assert!(describe_utxos(&a, "bitcoin", None, &[hd_coin]).is_err());
+    }
+
+    #[test]
+    fn a_single_key_account_spends_p2pkh_and_p2wpkh_coins_of_its_key_with_change_back_to_it() {
+        use outscript::btctxparse::extract_btc_input_sig;
+        let (env, _w, a, unlock) = single_key_account();
+        let key = key_of(&a);
+        let (p2pkh, p2wpkh) = (script_of(&key, "p2pkh"), script_of(&key, "p2wpkh"));
+        // A P2PKH coin, whose previous transaction proves its amount, and a P2WPKH one.
+        let (prev_raw, prev_id) = prev_tx(&[(1_000, vec![0x51]), (70_000, p2pkh.clone())]);
+        let prev = PrevTxs::from([(txid_hex(&prev_id), prev_raw)]);
+        let legacy_txo = format!("{}:1", txid_hex(&prev_id));
+        let segwit_txo = format!("{}:0", "22".repeat(32));
+        let all = vec![
+            DiscoveredUtxo { txo: legacy_txo.clone(), amount_sats: 70_000, height: 3, path: "m".into(), script: "p2pkh".into() },
+            DiscoveredUtxo { txo: segwit_txo.clone(), amount_sats: 50_000, height: 4, path: "m".into(), script: "p2wpkh".into() },
+        ];
+        let to = address_for(&any_pubkey(), "p2wpkh", "bitcoin").unwrap();
+        let plan = plan_transfer(&a, "bitcoin", None, &Spend::Outputs(vec![(to.clone(), 100_000)]), 2, &all, &CoinControl::default()).unwrap();
+
+        // Both coins, the change back to the key's own (primary) address.
+        assert_eq!(plan.inputs.iter().map(|i| i.utxo.txo.clone()).collect::<Vec<_>>(), vec![legacy_txo.clone(), segwit_txo.clone()]);
+        let fee = (11 + 2 * 31 + 148 + 68) * 2;
+        assert_eq!(plan.fee, fee);
+        assert_eq!(plan.outputs.len(), 2);
+        assert_eq!((plan.outputs[1].address.as_str(), plan.outputs[1].path.as_deref()), (a.address.as_str(), Some("m")));
+        assert_eq!(plan.change(), 120_000 - 100_000 - fee);
+
+        // The prepared JSON reads back, and is checked like any other.
+        let json = plan.to_json();
+        let (chain, inputs, outputs, memo) = parse_planned(&a, &json, None).unwrap();
+        assert_eq!(chain, "bitcoin");
+        assert_eq!(inputs.iter().map(|u| u.script.as_str()).collect::<Vec<_>>(), vec!["p2pkh", "p2wpkh"]);
+        let mut edited = json.clone();
+        edited["Outputs"][1]["path"] = serde_json::json!("m/1/0");
+        assert!(parse_planned(&a, &edited, None).is_err());
+        let mut edited = json.clone();
+        edited["Outputs"][1]["address"] = serde_json::json!(address_for(&any_pubkey(), "p2pkh", "bitcoin").unwrap());
+        assert!(parse_planned(&a, &edited, None).unwrap_err().to_string().contains("not this account's address"));
+
+        // The P2PKH input's amount must be proven by its previous transaction.
+        let err = sign_planned(&env, &a.id, &unlock, &chain, &inputs, &outputs, memo.as_deref()).unwrap_err().to_string();
+        assert!(err.contains("previous transaction"), "{err}");
+        let mut short = inputs.clone();
+        short[0].amount_sats = 60_000;
+        let err = sign_planned_with(&env, &a.id, &unlock, &chain, &short, &[(to.clone(), 50_000)], None, &prev).unwrap_err().to_string();
+        assert!(err.contains("refusing to sign"), "{err}");
+        let raw = sign_planned_with(&env, &a.id, &unlock, &chain, &inputs, &outputs, memo.as_deref(), &prev).unwrap();
+
+        // Every signature verifies, independently, under the key itself, for
+        // the output it spends.
+        let tx = BtcTx::from_bytes(&raw).unwrap();
+        assert_eq!(tx.inputs.len(), 2);
+        let pk = SecpPublicKey::from_sec1(&key).unwrap();
+        for (n, (script, amount, scheme)) in [(p2pkh.clone(), 70_000u64, "p2pkh"), (p2wpkh.clone(), 50_000, "p2wpkh")].into_iter().enumerate() {
+            let input = &tx.inputs[n];
+            let sigs = extract_btc_input_sig(&input.script, &input.witnesses).unwrap();
+            assert_eq!(sigs.len(), 1, "input {n}");
+            assert_eq!(sigs[0].scheme, scheme);
+            assert_eq!(sigs[0].pubkey, key.to_vec(), "signed by the key itself");
+            let digest = tx.input_sighash(n, &sigs[0], &script, outscript::BtcAmount(amount)).unwrap();
+            let (r, s): ([u8; 32], [u8; 32]) = (sigs[0].r[..].try_into().unwrap(), sigs[0].s[..].try_into().unwrap());
+            assert!(pk.verify(&digest, &r, &s), "input {n} signature");
+        }
+        // Paid to the recipient, the change to the key's P2WPKH script.
+        assert_eq!(tx.outputs.len(), 2);
+        assert_eq!(u64::from(tx.outputs[0].amount), 100_000);
+        assert_eq!(tx.outputs[1].script, p2wpkh);
+        assert_eq!(u64::from(tx.outputs[1].amount), 120_000 - 100_000 - fee);
+
+        // A P2SH-P2WPKH coin of the key is spent alongside them too.
+        let wrapped_txo = format!("{}:2", "33".repeat(32));
+        let mut more = all.clone();
+        more.push(DiscoveredUtxo { txo: wrapped_txo.clone(), amount_sats: 30_000, height: 5, path: "m".into(), script: "p2sh:p2wpkh".into() });
+        let pinned = CoinControl { inputs: vec![wrapped_txo, segwit_txo.clone(), legacy_txo.clone()], ..Default::default() };
+        let plan = plan_transfer(&a, "bitcoin", None, &Spend::Outputs(vec![(to.clone(), 140_000)]), 2, &more, &pinned).unwrap();
+        let (chain, inputs, outputs, _) = parse_planned(&a, &plan.to_json(), None).unwrap();
+        let raw = sign_planned_with(&env, &a.id, &unlock, &chain, &inputs, &outputs, None, &prev).unwrap();
+        let tx = BtcTx::from_bytes(&raw).unwrap();
+        assert_eq!(tx.inputs.len(), 3);
+        assert!(!tx.inputs[0].script.is_empty() && !tx.inputs[0].witnesses.is_empty(), "p2sh-p2wpkh: redeem script and witness");
+
+        // An HD-pathed coin is not the key's: refused before anything is signed.
+        let mut hd = inputs.clone();
+        hd[1].path = "m/0/0".into();
+        assert!(sign_planned_with(&env, &a.id, &unlock, &chain, &hd, &outputs, None, &prev).is_err());
+    }
+
+    #[test]
+    fn a_single_key_account_survives_promotion_and_backup() {
+        let (env, w, a, _) = single_key_account();
+        // Backed up and restored elsewhere, it is the same single-key account.
+        let data = wallet::backup_entry(&env, &w).unwrap()["data"].as_str().unwrap().to_owned();
+        let dst = Env::init_memory().unwrap();
+        wallet::init(&dst).unwrap();
+        account::init(&dst).unwrap();
+        wallet::restore_entry(&dst, &data).unwrap();
+        let back = account::fetch(&dst, &a.id).unwrap().unwrap();
+        assert!(back.is_single_key());
+        assert_eq!((back.address.as_str(), back.pubkey.as_str()), (a.address.as_str(), a.pubkey.as_str()));
+
+        // Promoted to a 2-of-3 committee, it still spends the key's own coins.
+        let (env, _, a, unlock) = single_key_account();
+        let new_keys = vec![pw("passwordtwo"), pw("passwordthree"), pw("passwordfour")];
+        let promoted = wallet::promote(&env, &a.wallet, &unlock, &new_keys, 1).unwrap();
+        let a = account::fetch(&env, &a.id).unwrap().unwrap();
+        assert!(a.is_single_key());
+        let committee: Vec<(String, String)> = promoted.keys.iter().zip(["passwordtwo", "passwordthree"]).map(|(k, p)| (k.id.clone(), p.to_string())).collect();
+        let coins = vec![DiscoveredUtxo { txo: format!("{}:0", "44".repeat(32)), amount_sats: 60_000, height: 1, path: "m".into(), script: "p2wpkh".into() }];
+        let plan = plan_transfer(&a, "bitcoin", None, &Spend::Max(address_for(&any_pubkey(), "p2wpkh", "bitcoin").unwrap()), 2, &coins, &CoinControl::default()).unwrap();
+        let (chain, inputs, outputs, _) = parse_planned(&a, &plan.to_json(), None).unwrap();
+        assert!(sign_planned(&env, &a.id, &committee, &chain, &inputs, &outputs, None).is_ok());
+    }
 }

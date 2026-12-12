@@ -569,6 +569,12 @@ pub async fn prepare_transaction_impl(env: &Env, params: &Value) -> ApiResult {
     let script = own_script(env, &account);
     let (default_script, _) = crate::bitcoin::hd_address_kind(&chain_id).map_err(bad)?;
     let script_kind = script.as_deref().unwrap_or(default_script);
+    // A single-key account's coins are at the key itself, its primary kind
+    // when a supplied one names none.
+    let single_primary = match account.is_single_key() {
+        true => Some(crate::bitcoin::single_key_kind_on(&chain_id, crate::bitcoin::single_key_primary(&account).map_err(bad)?).map_err(bad)?),
+        false => None,
+    };
 
     // What to pay.
     let spend = match tx.get("Outputs").and_then(Value::as_array).filter(|a| !a.is_empty()) {
@@ -605,15 +611,19 @@ pub async fn prepare_transaction_impl(env: &Env, params: &Value) -> ApiResult {
     // The account's coins: supplied, or asked of the node.
     let mut node = None;
     let all: Vec<crate::bitcoin::DiscoveredUtxo> = match tx.get("UTXOs").and_then(Value::as_array).filter(|a| !a.is_empty()) {
-        Some(list) => list.iter().map(|u| crate::bitcoin::utxo_from_json(u, script_kind)).collect::<Result<_, _>>().map_err(bad)?,
+        Some(list) => list
+            .iter()
+            .map(|u| match single_primary {
+                Some(primary) => crate::bitcoin::single_key_utxo_from_json(u, &chain_id, primary),
+                None => crate::bitcoin::utxo_from_json(u, script_kind),
+            })
+            .collect::<Result<_, _>>()
+            .map_err(bad)?,
         None => {
             let url = resolve_rpc(env, params, "bitcoin")?;
-            let xpub = account.xpub().map_err(ApiError::internal)?;
-            let assets = crate::rpc::call_async(&url, "modchain_assets", serde_json::json!([xpub]))
-                .await
-                .map_err(ApiError::internal)?;
+            let all = crate::bitcoin::list_account_utxos_async(&url, &account, &chain_id).await.map_err(ApiError::internal)?;
             node = Some(url);
-            crate::bitcoin::parse_native_utxos(&assets).map_err(ApiError::internal)?
+            all
         }
     };
     let zcash = chain_id == crate::zcash::CHAIN_ID;
@@ -718,11 +728,7 @@ pub async fn utxos_impl(env: &Env, params: &Value) -> ApiResult {
     }
     let net = super::network_for_kind(env, params, "bitcoin")?;
     let url = resolve_rpc(env, params, "bitcoin")?;
-    let xpub = account.xpub().map_err(ApiError::internal)?;
-    let assets = crate::rpc::call_async(&url, "modchain_assets", serde_json::json!([xpub]))
-        .await
-        .map_err(ApiError::internal)?;
-    let all = crate::bitcoin::parse_native_utxos(&assets).map_err(ApiError::internal)?;
+    let all = crate::bitcoin::list_account_utxos_async(&url, &account, &net.chain_id).await.map_err(ApiError::internal)?;
     utxos_reply(env, &account, &net.chain_id, &all)
 }
 
@@ -1012,11 +1018,7 @@ async fn bitcoin_send_async(env: &Env, account: &crate::models::account::Account
             // defaults to mainnet "bitcoin", overridable via Transaction.ChainId.
             let chain_id = tx.get("ChainId").and_then(Value::as_str).unwrap_or("bitcoin").to_owned();
             let fee_rate = tx.get("FeeRate").and_then(Value::as_u64).unwrap_or(10);
-            let xpub = account.xpub().map_err(ApiError::internal)?;
-            let assets = crate::rpc::call_async(url, "modchain_assets", serde_json::json!([xpub]))
-                .await
-                .map_err(ApiError::internal)?;
-            let all = crate::bitcoin::parse_native_utxos(&assets).map_err(ApiError::internal)?;
+            let all = crate::bitcoin::list_account_utxos_async(url, account, &chain_id).await.map_err(ApiError::internal)?;
             let control = coin_control(tx)?;
             let raw = if chain_id == crate::zcash::CHAIN_ID {
                 let zparams = crate::zcash::fetch_params(url).await.map_err(|e| ApiError::new(502, e.to_string()))?;
@@ -1114,6 +1116,11 @@ pub async fn balance_impl(env: &Env, params: &Value) -> ApiResult {
                 .and_then(|v| v.as_u64())
                 .unwrap_or(890_880);
             raw.saturating_sub(rent).to_string()
+        }
+        "bitcoin" if account.is_single_key() => {
+            // A single key: the sum over its own addresses on the network's chain.
+            let chain_id = super::network_for_kind(env, params, "bitcoin").map_or_else(|_| "bitcoin".to_owned(), |n| n.chain_id);
+            crate::bitcoin::single_key_balance_async(&url, &account, &chain_id).await.map_err(ApiError::internal)?.to_string()
         }
         "bitcoin" => {
             // Prefer the xpub (gap-limit scan across receive+change) when the
@@ -1350,13 +1357,25 @@ pub fn max_sendable(env: &Env, params: &Value) -> ApiResult {
         "bitcoin" => {
             // max = sum(UTXOs) − fee to spend them all into one output. The
             // inputs + rate are returned so the send can pin them.
-            let xpub = account.xpub().map_err(ApiError::internal)?;
+            // A single-key account's coins are at its own addresses.
+            let single_chain = match account.is_single_key() {
+                true => Some(super::network_for_kind(env, params, "bitcoin").map_or_else(|_| "bitcoin".to_owned(), |n| n.chain_id)),
+                false => None,
+            };
+            let xpub = match single_chain {
+                Some(_) => String::new(),
+                None => account.xpub().map_err(ApiError::internal)?,
+            };
             let fee_rate = match params.get("FeeRate").and_then(Value::as_u64).filter(|r| *r > 0) {
                 Some(r) => r,
                 None => bitcoin_priority_fee_rate(&rpc, p(&["priority", "Priority"])),
             };
-            let (total, fee, max, utxos) =
-                crate::bitcoin::max_sendable_sats(&rpc, &xpub, fee_rate).map_err(ApiError::internal)?;
+            let (total, fee, max, utxos) = match &single_chain {
+                Some(chain_id) => crate::bitcoin::list_account_utxos(&rpc, &account, chain_id)
+                    .and_then(|all| crate::bitcoin::max_sendable_of(all, fee_rate))
+                    .map_err(ApiError::internal)?,
+                None => crate::bitcoin::max_sendable_sats(&rpc, &xpub, fee_rate).map_err(ApiError::internal)?,
+            };
             let amt = |v: u64| crate::Amount::new_raw(BigInt::from(v), 8);
             Ok(serde_json::json!({
                 "chain": "bitcoin",
@@ -1487,6 +1506,11 @@ pub fn address_formats(env: &Env, params: &Value) -> ApiResult {
         return Err(ApiError::new(400, "addressFormats is bitcoin-only"));
     }
     let net = resolve_bitcoin_network(env, params)?;
+    if account.is_single_key() {
+        // The key's own addresses: it has no HD children.
+        let formats = crate::bitcoin::single_key_address_formats(&account, &net.chain_id).map_err(ApiError::internal)?;
+        return Ok(serde_json::json!({ "chainId": net.chain_id, "formats": formats }));
+    }
     let pubkey = decode_b64url_33(&account.pubkey)?;
     let chaincode = decode_b64url_32(&account.chaincode)?;
     let formats = crate::bitcoin::address_formats(&pubkey, &chaincode, &net.chain_id)
@@ -1509,6 +1533,15 @@ pub fn all_addresses(env: &Env, params: &Value) -> ApiResult {
         return Err(ApiError::new(400, "allAddresses is bitcoin-only"));
     }
     let net = resolve_bitcoin_network(env, params)?;
+    if account.is_single_key() {
+        // The key's own addresses, its primary one first; no change chain.
+        let receive: Vec<crate::bitcoin::HdAddress> = crate::bitcoin::single_key_addresses(&account, &net.chain_id)
+            .map_err(ApiError::internal)?
+            .into_iter()
+            .map(|(_, address)| crate::bitcoin::HdAddress { index: 0, address, path: crate::bitcoin::SINGLE_KEY_PATH.into(), clean: false })
+            .collect();
+        return Ok(serde_json::json!({ "receive": receive, "change": [] }));
+    }
     let rpc = rpc_for_network(params, &net)?;
     let xpub = account.xpub().map_err(ApiError::internal)?;
     let pubkey = decode_b64url_33(&account.pubkey)?;
@@ -1537,8 +1570,7 @@ pub fn utxos(env: &Env, params: &Value) -> ApiResult {
     }
     let net = resolve_bitcoin_network(env, params)?;
     let rpc = rpc_for_network(params, &net)?;
-    let xpub = account.xpub().map_err(ApiError::internal)?;
-    let utxos = crate::bitcoin::list_utxos(&rpc, &xpub).map_err(ApiError::internal)?;
+    let utxos = crate::bitcoin::list_account_utxos(&rpc, &account, &net.chain_id).map_err(ApiError::internal)?;
     utxos_reply(env, &account, &net.chain_id, &utxos)
 }
 
@@ -1561,6 +1593,21 @@ pub fn next_address(env: &Env, params: &Value) -> ApiResult {
 
     // The requested (or current) bitcoin-family network gives the chain id + RPC.
     let net = resolve_bitcoin_network(env, params)?;
+    if account.is_single_key() {
+        // A single key has one address per kind and no change chain: its
+        // primary address, whether receiving or taking change.
+        let (_, address) = crate::bitcoin::single_key_addresses(&account, &net.chain_id)
+            .map_err(ApiError::internal)?
+            .into_iter()
+            .next()
+            .ok_or_else(|| ApiError::internal("no address for this key"))?;
+        return Ok(serde_json::json!({
+            "address": address,
+            "index": 0,
+            "path": crate::bitcoin::SINGLE_KEY_PATH,
+            "chain": if change { "change" } else { "receive" },
+        }));
+    }
     let rpc = rpc_for_network(params, &net)?;
     let xpub = account.xpub().map_err(ApiError::internal)?;
     let pubkey = decode_b64url_33(&account.pubkey)?;
@@ -1743,7 +1790,10 @@ pub fn route(env: &Env, verb: &str, params: &Value) -> ApiResult {
                     .map_err(|e| ApiError::new(400, e.to_string()))?;
                 crate::models::account::create_monero(env, &req.wallet, &req.name, index, &unlock, derivation)
             } else {
-                crate::models::account::create_with_unlock(env, &req.wallet, &req.name, &req.kind, index, &unlock)
+                // `Script`: the primary address kind of the single-key Bitcoin
+                // account of an imported private key (an Electrum WIF's prefix).
+                let script = params.get("Script").and_then(Value::as_str).filter(|s| !s.is_empty());
+                crate::models::account::create_with_unlock_script(env, &req.wallet, &req.name, &req.kind, index, &unlock, script)
             }
             .map_err(|e| ApiError::new(400, e.to_string()))?;
             Ok(serde_json::to_value(a).unwrap())
@@ -2170,6 +2220,106 @@ mod balance_tests {
     }
     // Prepare shows the transaction; signAndSend signs that very object; an
     // edit made in between is refused.
+    /// A node whose replies are chosen by the first `needle` the request
+    /// contains (an address, or `"method":"…"`).
+    fn mock_rpc_needles(routes: Vec<(String, String)>) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for conn in listener.incoming() {
+                let Ok(mut s) = conn else { break };
+                let mut buf = [0u8; 8192];
+                let n = s.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let result = routes.iter().find(|(needle, _)| req.contains(needle.as_str())).map_or("null".to_owned(), |(_, r)| r.clone());
+                let body = format!(r#"{{"jsonrpc":"2.0","id":1,"result":{result}}}"#);
+                let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                let _ = s.write_all(resp.as_bytes());
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    /// The Bitcoin account of an imported private key, through the request
+    /// API: its coins at the key's P2WPKH and P2PKH addresses are listed,
+    /// counted, prepared, signed and sent, the change back to the key.
+    #[test]
+    fn bitcoin_single_key_account_lists_prepares_and_sends_its_own_coins() {
+        let env = Env::init_memory().unwrap();
+        crate::models::wallet::init(&env).unwrap();
+        crate::models::account::init(&env).unwrap();
+        let key: [u8; 32] = decode_hex("0c28fca386c7a227600b2fe50b7cae11ec86d3bf1fbe471be89827e19d72aa1d").unwrap().try_into().unwrap();
+        let w = crate::models::wallet::import_private_key(&env, "k", "secp256k1", &key, &pw("passwordone")).unwrap();
+        let a = route(&env, "POST", &serde_json::json!({ "Wallet": w.id, "Type": "bitcoin", "Index": 0 })).unwrap();
+        let a: crate::models::account::Account = serde_json::from_value(a).unwrap();
+        assert!(a.is_single_key());
+        assert!(a.address.starts_with("bc1q"));
+        let keys = serde_json::json!([{ "Type": "Password", "Id": w.keys[0].id, "Key": "passwordone" }]);
+        // A Script is for that account only.
+        assert_eq!(route(&env, "POST", &serde_json::json!({ "Wallet": w.id, "Type": "bitcoin", "Index": 1, "Script": "p2pkh" })).unwrap_err().code, 400);
+
+        let addrs = crate::bitcoin::single_key_addresses(&a, "bitcoin").unwrap();
+        let legacy_addr = addrs.iter().find(|(k, _)| *k == "p2pkh").unwrap().1.clone();
+        assert_eq!(legacy_addr, "1LoVGDgRs9hTfTNJNuXKSpywcbdvwRXpmK");
+        // The P2PKH coin's previous transaction, which the node serves.
+        let pk = outscript::crypto::secp256k1::SecpPublicKey::from_sec1(&crate::bitcoin::single_key_pubkey(&a).unwrap()).unwrap();
+        let p2pkh = outscript::script::Script::new(pk).out("p2pkh").unwrap().bytes().to_vec();
+        let mut prev = outscript::btctx::BtcTx { version: 1, ..Default::default() };
+        prev.inputs.push(outscript::btctx::BtcTxInput { txid: [0x99; 32], vout: 0, script: vec![0x51], sequence: 0xffff_ffff, witnesses: Vec::new() });
+        prev.outputs.push(outscript::btctx::BtcTxOutput { amount: outscript::BtcAmount(50_000), n: 0, script: p2pkh });
+        let prev_id: String = prev.hash().iter().map(|b| format!("{b:02x}")).collect();
+        let prev_hex: String = prev.to_bytes().iter().map(|b| format!("{b:02x}")).collect();
+        let segwit_txo = format!("{}:0", "11".repeat(32));
+        let legacy_txo = format!("{prev_id}:0");
+        let url = mock_rpc_needles(vec![
+            ("\"method\":\"getrawtransaction\"".into(), format!("\"{prev_hex}\"")),
+            ("\"method\":\"sendrawtransaction\"".into(), "\"btctxid\"".into()),
+            ("\"method\":\"estimatesmartfee\"".into(), r#"{"feerate":0.00002}"#.into()),
+            (format!("\"{}\"", a.address), format!(r#"{{"assets":[{{"asset":"NATIVE","balance":"0.0008","txo":[{{"txo":"{segwit_txo}","amt":"0.0008","height":5}}]}}]}}"#)),
+            (format!("\"{legacy_addr}\""), format!(r#"{{"assets":[{{"asset":"NATIVE","balance":"0.0005","txo":[{{"txo":"{legacy_txo}","amt":"0.0005","height":6}}]}}]}}"#)),
+            ("\"method\":\"modchain_assets\"".into(), r#"{"assets":[]}"#.into()),
+        ]);
+
+        // Listed and counted at the key's own addresses.
+        let bal = crate::rt::block_on(balance_impl(&env, &serde_json::json!({ "Id": a.id, "RPC": url }))).unwrap();
+        assert_eq!(bal["balance"], "130000");
+        let listed = crate::rt::block_on(prepare_transaction_impl(&env, &serde_json::json!({
+            "Id": a.id, "RPC": url, "Transaction": { "ChainId": "bitcoin", "To": legacy_addr, "Amount": 100000u64, "FeeRate": 2 }
+        })))
+        .unwrap();
+        assert_eq!(listed["Available"], 130_000u64);
+        let tx = &listed["Transaction"];
+        let ins: Vec<(String, String, String, String)> = tx["UTXOs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|u| (u["txo"].as_str().unwrap().into(), u["script"].as_str().unwrap().into(), u["path"].as_str().unwrap().into(), u["address"].as_str().unwrap().into()))
+            .collect();
+        assert_eq!(ins, vec![(segwit_txo.clone(), "p2wpkh".into(), "m".into(), a.address.clone()), (legacy_txo.clone(), "p2pkh".into(), "m".into(), legacy_addr.clone())]);
+        // The change goes back to the key's own address; the P2PKH input's
+        // previous transaction rides along for the signer.
+        assert_eq!(tx["Outputs"][1]["address"], a.address.as_str());
+        assert_eq!(tx["Outputs"][1]["path"], "m");
+        assert!(tx["PrevTxs"][&prev_id].is_string());
+
+        let out = sign_and_send_transaction(&env, &serde_json::json!({ "Id": a.id, "RPC": url, "Keys": keys, "Transaction": tx })).unwrap();
+        assert_eq!(out["txid"], "btctxid");
+        let raw = decode_hex(out["raw"].as_str().unwrap()).unwrap();
+        let parsed = outscript::btctx::BtcTx::from_bytes(&raw).unwrap();
+        assert_eq!(parsed.inputs.len(), 2);
+        assert!(!parsed.inputs[0].witnesses.is_empty() && parsed.inputs[0].script.is_empty(), "p2wpkh");
+        assert!(parsed.inputs[1].witnesses.is_empty() && !parsed.inputs[1].script.is_empty(), "p2pkh");
+
+        // The one-shot send finds the same coins and proofs by itself.
+        let out = sign_and_send_transaction(
+            &env,
+            &serde_json::json!({ "Id": a.id, "RPC": url, "Keys": keys, "Transaction": { "To": legacy_addr, "Amount": 100000u64, "FeeRate": 2 } }),
+        )
+        .unwrap();
+        let parsed = outscript::btctx::BtcTx::from_bytes(&decode_hex(out["raw"].as_str().unwrap()).unwrap()).unwrap();
+        assert_eq!(parsed.inputs.len(), 2);
+    }
+
     #[test]
     fn bitcoin_prepare_then_sign_and_send_the_same_transaction() {
         let env = Env::init_memory().unwrap();

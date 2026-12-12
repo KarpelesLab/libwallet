@@ -218,6 +218,13 @@ async fn bitcoin_utxos(
     }
     let net = super::network_for_kind(env, params, "bitcoin")?;
     let rpc = super::resolve_rpc_for_kind(env, params, "bitcoin")?;
+    if account.is_single_key() {
+        // The coins at the key's own addresses.
+        let utxos = crate::bitcoin::list_account_utxos_async(&rpc, &account, &net.chain_id)
+            .await
+            .map_err(|e| format!("cannot list the account's coins: {e}"));
+        return Ok((account, net, rpc, utxos));
+    }
     let xpub = account.xpub().map_err(ApiError::internal)?;
     let utxos = match crate::rpc::call_async(&rpc, "modchain_assets", json!([xpub])).await {
         Ok(raw) => crate::bitcoin::parse_native_utxos(&raw).map_err(|e| e.to_string()),

@@ -151,6 +151,36 @@ pub fn create_with_unlock(
     index: i64,
     unlock: &[(String, String)],
 ) -> Result<Account> {
+    create_with_unlock_script(env, wallet_id, name, typ, index, unlock, None)
+}
+
+/// [`create_with_unlock`] with the primary address kind of a **single-key**
+/// Bitcoin account (see [`Account::is_single_key`]): `p2wpkh` (the default),
+/// `p2sh:p2wpkh` (Electrum's `p2wpkh-p2sh`) or `p2pkh` — what an Electrum WIF's
+/// script prefix says. It decides the address shown and where change goes;
+/// the coins at the key's other addresses are spent all the same. `script`
+/// is refused for any other account.
+pub fn create_with_unlock_script(
+    env: &Env,
+    wallet_id: &str,
+    name: &str,
+    typ: &str,
+    index: i64,
+    unlock: &[(String, String)],
+    script: Option<&str>,
+) -> Result<Account> {
+    if let Some(script) = script {
+        let wallet = crate::models::wallet::fetch(env, wallet_id)?.ok_or_else(|| Error::Env("wallet not found".into()))?;
+        if typ != "bitcoin" || index != 0 || !is_imported_key(&wallet) {
+            return Err(Error::Env(format!(
+                "Script {script:?} applies only to the Bitcoin account (index 0) of a wallet imported from a private key"
+            )));
+        }
+        let path = default_path(typ, index);
+        let account = derive(env, &wallet, name, typ, index, path.as_deref(), BtcKey::Single(single_key_script(script)?))?;
+        persist(env, &account)?;
+        return Ok(account);
+    }
     if typ == "monero" {
         return create_monero(env, wallet_id, name, index, unlock, crate::monero::Derivation::Ledger);
     }
@@ -484,9 +514,45 @@ fn create_impl(
 ) -> Result<Account> {
     let wallet = crate::models::wallet::fetch(env, wallet_id)?
         .ok_or_else(|| Error::Env("wallet not found".into()))?;
-    let account = derive(env, &wallet, name, typ, index, explicit_path)?;
+    let account = derive(env, &wallet, name, typ, index, explicit_path, BtcKey::Auto)?;
     persist(env, &account)?;
     Ok(account)
+}
+
+/// Whether `wallet` was imported from one secp256k1 private key
+/// (`Wallet:importPrivateKey`): a 1-of-1 DKLs wallet (threshold 0, its one
+/// share a `dkls23` key) — no keygen makes one, and a mnemonic import is
+/// `mnemonic`. Its chain code is random, not the key's: there is no HD tree
+/// whose coins anyone could have received.
+fn is_imported_key(wallet: &crate::models::wallet::Wallet) -> bool {
+    wallet.curve == "secp256k1"
+        && wallet.protocol == "dkls23"
+        && wallet.threshold == 0
+        && wallet.keys.len() == 1
+        && wallet.keys[0].schema == "dkls23"
+}
+
+/// The canonical primary kind of a single-key account from a caller's
+/// `script` (Electrum's names accepted).
+fn single_key_script(script: &str) -> Result<&'static str> {
+    match crate::bitcoin::canonical_script(&script.trim().to_ascii_lowercase()) {
+        "p2wpkh" => Ok("p2wpkh"),
+        "p2sh:p2wpkh" => Ok("p2sh:p2wpkh"),
+        "p2pkh" => Ok("p2pkh"),
+        other => Err(Error::Env(format!("unsupported Script {other:?} (expected p2wpkh, p2wpkh-p2sh or p2pkh)"))),
+    }
+}
+
+/// What a null-derivation Bitcoin account is.
+#[derive(Clone, Copy)]
+enum BtcKey {
+    /// Single-key on an imported-key wallet (primary P2WPKH), HD otherwise.
+    Auto,
+    /// HD below the wallet's chain code, as every Bitcoin account was before
+    /// single-key accounts (a backed-up one is restored as it was).
+    Hd,
+    /// Single-key, with this primary address kind.
+    Single(&'static str),
 }
 
 /// Build (without persisting) account `index` of `typ` from a non-mnemonic
@@ -499,8 +565,10 @@ fn derive(
     typ: &str,
     index: i64,
     explicit_path: Option<&str>,
+    btc: BtcKey,
 ) -> Result<Account> {
     let wallet_id = wallet.id.as_str();
+    let mut chaincode = wallet.chaincode.clone();
 
     let name = if name.is_empty() { format!("Account {}", index + 1) } else { name.to_owned() };
     if index < 0 {
@@ -589,6 +657,27 @@ fn derive(
                         let il = num_bigint::BigInt::from_bytes_be(num_bigint::Sign::Plus, &tweak).to_string();
                         ("secp256k1".into(), explicit_path.unwrap().to_owned(), b64url(&child), addr.clone(), format!("bitcoin:{addr}"), Value::String(il))
                     }
+                    _ if matches!(btc, BtcKey::Single(_)) || (matches!(btc, BtcKey::Auto) && is_imported_key(wallet)) => {
+                        // A single-key account (see Account::is_single_key): the
+                        // imported key and its own addresses, no chain code. The
+                        // address shown is its primary kind (P2WPKH unless the
+                        // import said otherwise) on the current bitcoin-family
+                        // network, else on Bitcoin.
+                        let primary = match btc {
+                            BtcKey::Single(script) => script,
+                            _ => "p2wpkh",
+                        };
+                        let pk: [u8; 33] = pb.as_slice().try_into().map_err(|_| Error::Env("secp256k1 wallet pubkey is not 33 bytes".into()))?;
+                        let chain = crate::models::network::fetch(env, "@")
+                            .ok()
+                            .flatten()
+                            .filter(|n| n.kind == "bitcoin")
+                            .map_or_else(|| "bitcoin".to_owned(), |n| n.chain_id);
+                        let addr = crate::bitcoin::single_key_address(&pk, &chain, primary)
+                            .or_else(|_| crate::bitcoin::single_key_address(&pk, "bitcoin", primary))?;
+                        chaincode = String::new();
+                        ("secp256k1".into(), String::new(), wallet.pubkey.clone(), addr.clone(), format!("bitcoin:{addr}"), Value::Null)
+                    }
                     _ => {
                         // Null derivation: the group key's own BTC address. On a
                         // bitcoin-family network use that chain's format for the
@@ -614,7 +703,7 @@ fn derive(
         address,
         uri,
         pubkey: pubkey_b64,
-        chaincode: wallet.chaincode.clone(),
+        chaincode,
         il,
         created: now.clone(),
         updated: now,
@@ -651,7 +740,20 @@ pub fn restore(env: &Env, wallet: &crate::models::wallet::Wallet, backed: &Accou
         seed_account_from_backup(env, wallet, backed)?
     } else {
         let path = Some(backed.path.as_str()).filter(|p| !p.is_empty() && *p != "m");
-        let derived = derive(env, wallet, &backed.name, &backed.kind, backed.index, path)?;
+        // A Bitcoin account at null derivation comes back as it was backed up:
+        // single-key (no chain code; its primary kind read from its address)
+        // or HD below the wallet's chain code.
+        let btc = if backed.kind == "bitcoin" && path.is_none() {
+            if backed.chaincode.is_empty() {
+                let pk: Option<[u8; 33]> = b64url_decode(&backed.pubkey).ok().and_then(|b| b.try_into().ok());
+                BtcKey::Single(pk.and_then(|pk| crate::bitcoin::single_key_kind_of(&pk, &backed.address)).unwrap_or("p2wpkh"))
+            } else {
+                BtcKey::Hd
+            }
+        } else {
+            BtcKey::Auto
+        };
+        let derived = derive(env, wallet, &backed.name, &backed.kind, backed.index, path, btc)?;
         // Compare keys, not addresses: a bitcoin display address follows the
         // current network.
         if derived.pubkey != backed.pubkey {
@@ -858,6 +960,28 @@ pub fn delete(env: &Env, id: &str) -> Result<()> {
 }
 
 impl Account {
+    /// A **single-key** Bitcoin account: the index-0 account of a wallet
+    /// imported from one secp256k1 private key. Its coins are at that key's
+    /// own addresses (P2WPKH, P2SH-P2WPKH, P2PKH) and every Bitcoin operation
+    /// uses exactly that key — no HD children, since an imported key has no
+    /// chain code of its own (see [`crate::bitcoin::single_key_addresses`]).
+    ///
+    /// Recorded on the account itself, so it survives the wallet being
+    /// promoted to MPC or backed up: a Bitcoin account at null derivation
+    /// (empty path, Null IL, index 0) that has a key but **no chain code**.
+    /// Only [`create`] on an imported-key wallet (and [`restore`] of such an
+    /// account) makes one; with no chain code, every HD code path (the xpub
+    /// included) refuses the account rather than derive below a made-up one.
+    pub fn is_single_key(&self) -> bool {
+        self.kind == "bitcoin"
+            && !self.wallet.is_empty()
+            && self.index == 0
+            && self.path.is_empty()
+            && self.il.is_null()
+            && self.chaincode.is_empty()
+            && !self.pubkey.is_empty()
+    }
+
     /// The BIP-32 extended public key (`xpub…`) for this account, built from its
     /// compressed pubkey + chain code (Go `Account.Xpub`). Secp256k1-family
     /// (bitcoin/ethereum) only; errors when pubkey/chaincode are missing or the

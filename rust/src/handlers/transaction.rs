@@ -580,8 +580,7 @@ fn sign_and_send_bitcoin(
     let unlock = unlock_from_params(params)?;
     let control = super::simulate::coin_control(tx);
     let bad = |e: crate::Error| ApiError::new(400, e.to_string());
-    let xpub = account.xpub().map_err(bad)?;
-    let all = crate::bitcoin::list_utxos(rpc, &xpub).map_err(bad)?;
+    let all = crate::bitcoin::list_account_utxos(rpc, account, &net.chain_id).map_err(bad)?;
     let raw = if zcash {
         let info = crate::rpc::call(rpc, "getblockchaininfo", json!([])).map_err(|e| ApiError::new(502, e.to_string()))?;
         let zparams = crate::zcash::ZcashParams::from_chain_info(&info).map_err(|e| ApiError::new(502, e.to_string()))?;
