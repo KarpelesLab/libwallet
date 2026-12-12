@@ -46,7 +46,7 @@
 #![allow(dead_code)]
 
 pub(crate) mod abi;
-
+pub(crate) mod online;
 pub(crate) mod units;
 
 use outscript::evmtx::{EvmTx, EvmTxType};
