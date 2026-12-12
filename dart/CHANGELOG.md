@@ -1,5 +1,16 @@
 ## Unreleased
 
+- **(new) KeyTool watch-only senders and signers.** `evmSign` of a
+  watch-only key (an EVM address, a public key) returns the transaction
+  unsigned (`WatchOnly: true`, `Unsigned` with the signing hash) and
+  `KeyToolSession.evmAttachSignature` puts its owner's signature on it
+  (hex, or `r` / `s` / `yParity` / `v`), checked to recover to that
+  address. A Solana watch-only signer leaves its slot empty and
+  is listed in the output's `watchOnly`; `solAddSignatures` completes it.
+  A Bitcoin plan may spend coins of a watch-only P2WPKH, P2PKH or P2TR
+  *address* (no public key): its input's `pubkey` is empty and its PSBT
+  input carries no key; a P2SH address is still refused.
+
 - **(new) KeyTool Solana: v0 messages with address lookup tables.** A
   `solBuild` / `solPrepare` spec takes `version: 'v0'` and
   `addressLookupTables: [{account, addresses}]`; compiled like

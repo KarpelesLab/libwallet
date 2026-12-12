@@ -481,6 +481,11 @@ class KeyToolSession {
   /// EVM: build and sign [tx] (the engine's spec; `key` is a key id or
   /// address). [fill] completes it from the node first; [broadcast] sends
   /// it. Returns `{Signed: {raw, hash, from, …}, Preview, Tx, …}`.
+  ///
+  /// With a watch-only `key` (an EVM address, a public key) nothing is
+  /// signed: `{WatchOnly: true, From, Unsigned: {unsigned, signingHash, …},
+  /// Preview, Tx, …}`; its owner signs `signingHash`, and
+  /// [evmAttachSignature] finishes it ([broadcast] is refused).
   Future<Map<String, dynamic>> evmSign(
     Map<String, dynamic> tx, {
     bool fill = false,
@@ -496,6 +501,29 @@ class KeyToolSession {
         if (rpc != null) 'Rpc': rpc,
         if (balance != null) 'Balance': balance,
         if (signatures != null) 'Signatures': signatures,
+      });
+
+  /// EVM: put an external signature on [tx] (as [evmSign] of a watch-only
+  /// key returned it): hex [signature] (`r‖s‖v` or `r‖s`), or [r], [s] and
+  /// [yParity] (0/1) or [v] (27/28, EIP-155). It must recover to the
+  /// address of `tx['key']` (or [from]). Returns `{Signed, Preview}`.
+  Future<Map<String, dynamic>> evmAttachSignature(
+    Map<String, dynamic> tx, {
+    String? signature,
+    String? r,
+    String? s,
+    int? yParity,
+    int? v,
+    String? from,
+  }) =>
+      _call('evmAttachSignature', {
+        'Tx': tx,
+        if (signature != null) 'Signature': signature,
+        if (r != null) 'R': r,
+        if (s != null) 'S': s,
+        if (yParity != null) 'YParity': yParity,
+        if (v != null) 'V': v,
+        if (from != null) 'From': from,
       });
 
   /// EVM: the unsigned transaction and signing hash, the sender taken from
@@ -516,6 +544,9 @@ class KeyToolSession {
   /// null: every held key the message needs; empty: none). [tx] may be a
   /// v0 message (`version: 'v0'`, `addressLookupTables`). [prepare],
   /// [simulate] and [send] are online. Returns `{Transaction, Tx, …}`.
+  /// A watch-only signer signs nothing: its slot stays empty and is listed
+  /// in `Transaction.watchOnly` (`[{pubkey, key}]`); its owner signs
+  /// `Transaction.message`, added with [KeyToolApi.solAddSignatures].
   Future<Map<String, dynamic>> solBuild(
     Map<String, dynamic> tx, {
     List<String>? signers,

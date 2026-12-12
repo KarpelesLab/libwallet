@@ -104,7 +104,9 @@ not open).
     it unless `Chain` says which), EVM (an EIP-55 checksum, if mixed case,
     must be right), Tron, or Solana (an ed25519 public key, so it is held as
     one). An address alone has no public key (`PublicKey: null`): its coins
-    can be listed (`btcUtxos`) but not put in a transaction.
+    can be listed (`btcUtxos`), and spent in a plan when its type fixes the
+    spend's size (P2WPKH, P2PKH, P2TR; not P2SH: see *Watch-only inputs*);
+    an EVM address can be the sender of an unsigned transaction (`evmSign`).
   - a **public key** in hex: 33-byte compressed or 65-byte uncompressed
     secp256k1 (every address of the key, as for a private key), 32 bytes
     with `Curve: "secp256k1"` (a BIP-340 x-only key: its taproot addresses
@@ -128,7 +130,9 @@ not open).
   and its addresses indexed like any key, but it **can't sign or be
   exported**: `export`, `signMessage`, the transaction signers and the
   builders' `KeySource` loan refuse it with an error that says it is
-  watch-only. Importing the private key of a watch-only key upgrades it in
+  watch-only. Transactions leave its part for its owner: a Bitcoin plan
+  becomes a partly signed PSBT, an EVM transaction is returned unsigned with
+  its signing hash, and a Solana transaction keeps its signer slot empty. Importing the private key of a watch-only key upgrades it in
   place (same id, now `Watch: false`); a watch import of a key the session
   holds changes nothing.
 
@@ -415,9 +419,22 @@ gets the key's BIP-32 origin as `bip32` (unless the coin gives one), which
 true, "signer": "watch-only (someone else signs)"` and warns
 `watch_only_inputs`. `btcPsbtSign` never signs for a watch-only key (skipped
 by default, refused when named in `Keys`), and a watch-only key is never a
-default change destination in the page. A watch-only *address* (no public
-key) is refused in a plan with a message saying so: import its public key or
-xpub instead. An x-only key spends `p2tr` coins only.
+default change destination in the page. An x-only key spends `p2tr` coins
+only.
+
+A watch-only *address* (no public key) is planned from its script when the
+script type alone says how large the spend is: **P2WPKH** (a compressed key,
+as segwit v0 policy requires), **P2PKH** (sized for a compressed key; give
+the coin `"script": "p2pkh-uncompressed"` to size it for an uncompressed one,
+32 vbytes more) and **P2TR** (sized for a key-path spend: a script-path spend
+would be larger, so the rate paid would be lower than asked). Its plan input
+has an empty `pubkey`; its PSBT input carries the previous output
+(`witness_utxo`, and `non_witness_utxo` when the previous transaction is
+known, as legacy inputs require) but no key, no internal key and no BIP-32
+origin: the owner's wallet recognises the script. `tap_merkle_root` and
+`bip32` can't be given for such a coin. A **P2SH** address is refused: it may
+lock any script (P2SH-P2WPKH or a multisig), so neither the spend's size nor
+its signer can be known — import the public key (P2SH-P2WPKH) instead.
 
 #### PSBT (BIP-174)
 
@@ -488,14 +505,22 @@ preview decode calldata; `Balance` (wei) enables its balance check.
   Signatures?}: build and sign. `Fill` (online) first completes the spec from
   the node; `Broadcast` (online) sends it after checking the node's chain id.
   `{Signed: {type, chainId, from, raw, hash, unsigned, signingHash}, Preview,
-  Tx, Filled?, Balance?, Rpc?, Hash?}`.
+  Tx, Filled?, Balance?, Rpc?, Hash?}`. With a **watch-only** key as `Tx.key`
+  (an EVM address, a public key or an xpub's child) the transaction is built
+  (and filled) but not signed: `{WatchOnly: true, From, Unsigned: {type,
+  chainId, unsigned, signingHash}, Preview, Tx, Filled?, Balance?, Rpc?}` —
+  its owner signs `signingHash` (or the unsigned bytes) elsewhere, and
+  `evmAttachSignature` with the returned `Tx` finishes it. `Broadcast` is
+  refused.
 - `KeyTool:evmPrepare` {Tx, Session?, Fill?, Rpc?}: for an external signer,
   `{Unsigned: {type, chainId, unsigned, signingHash}, Preview, Tx, …}`.
   `Tx.key` may be left out (then `Fill` needs `Tx.from`).
-- `KeyTool:evmAttachSignature` {Tx, Signature, From?, Session?}: put an
-  external 65-byte `r ‖ s ‖ v` (or 64-byte `r ‖ s`) hex signature on the
-  transaction; it must recover to `From` / `Tx.from` / the key when one is
-  given. `{Signed, Preview}`.
+- `KeyTool:evmAttachSignature` {Tx, Signature | (R, S, YParity | V), From?,
+  Session?}: put an external 65-byte `r ‖ s ‖ v` (or 64-byte `r ‖ s`) hex
+  signature, or its `R`, `S` (hex) and `YParity` (0 / 1) or `V` (27 / 28,
+  EIP-155), on the transaction; it must recover to `From` / `Tx.from` / the
+  key (with a session, a watch-only one too) when one is given. `{Signed,
+  Preview}`.
 - `KeyTool:evmPreview` {Raw | Tx, Session?, Balance?, Signatures?}: explain
   a raw transaction (signed or unsigned) or a spec: fees, decoded calldata,
   warnings (`unlimitedApproval`, `contractCreation`, `insufficientBalance`,
@@ -527,9 +552,17 @@ compute-budget, `memo` and `raw` instructions. `signers` / `Signers` name held k
 when neither is given, every held key the message needs signs; `[]` signs
 nothing. A transaction or message (`Transaction`) is base64 or base58. The
 output is `{transaction, transactionBase58, message, messageBase58,
-signature, complete, missingSigners, signedBy, unusedKeys, warnings,
-preview}`; a partly signed `transaction` keeps zero signatures in the missing
-slots.
+signature, complete, missingSigners, signedBy, unusedKeys, watchOnly,
+warnings, preview}`; a partly signed `transaction` keeps zero signatures in
+the missing slots.
+
+A **watch-only** Ed25519 key (a Solana address or public key held without
+its secret) can be any signer, the fee payer included. It signs nothing: its
+slot stays empty and it is listed in `watchOnly: [{pubkey, key}]` (and in
+`missingSigners`), whether named in `Signers` or taken as a held key the
+message needs. Its owner signs `message` (the exact message bytes, legacy or
+v0) with any Ed25519 signer, and `solAddSignatures` splices the signature in
+after checking it verifies under that public key.
 
 Messages are legacy unless `version` is `"v0"`. A v0 message can load
 accounts from address lookup tables: `addressLookupTables: [{account,
@@ -593,7 +626,9 @@ A Solana off-chain message is `KeyTool:signMessage` with `Scheme: "solana"`.
   KeyTool id, and its secret is lent to the builder's closure for one call.
   A watch-only key has none: the loan fails with a watch-only error,
   `KeySource::secp256k1_public` gives its public key and
-  `KeySource::is_watch_only` says so (builders leave its inputs unsigned).
+  `KeySource::is_watch_only` says so (builders leave its inputs unsigned),
+  `KeySource::ed25519_public` gives a watch-only Ed25519 key's public key
+  and `KeySource::watch_script` a watch-only address's scriptPubKey.
 - `Session::key_by_script(&[u8]) -> Option<(&HeldKey, ScriptKind)>`,
   `key_by_address(&str) -> Option<(&HeldKey, &AddressRef)>`,
   `key_by_pubkey(&[u8], Option<Curve>) -> Option<&HeldKey>`: O(1) lookups to
@@ -706,6 +741,15 @@ transaction) has a copy button and wraps in monospace.
   lookup tables; with v0 chosen, the tables listed resolve the looked-up
   accounts of an inspected or signed transaction; simulate and send are
   online.
+- **Watch-only entries** in the panes: a watch-only card on the Keys tab has
+  a dashed, warn-tinted edge. EVM offers a watch-only sender (an EVM
+  address or public key): *Sign* becomes *Build unsigned*, shows the signing
+  hash, the unsigned bytes and the spec, and fills *Attach a signature*
+  (which takes `r ‖ s ‖ v` hex, `r, s, yParity`, or `{r, s, yParity | v}`).
+  Solana never offers a watch-only key to sign; a build that needs one shows
+  the message to sign and pre-fills its row under *Signatures made
+  elsewhere*. Bitcoin spends coins of watch-only P2WPKH, P2PKH and P2TR
+  addresses (a P2SH one is listed only).
 
 ### The network
 
@@ -755,11 +799,9 @@ family chain works; only the online buttons are limited.
 
 ## Not supported
 
-- Spending the coins of a watch-only *address* (its public key is unknown):
-  import the public key or the xpub instead. A P2SH address is taken for
-  P2SH-P2WPKH (the only P2SH script KeyTool knows); multisig is not modelled.
-- Watch-only keys in EVM and Solana transactions (their builders can't
-  sign for them; a watch-only Solana address can't be a signer).
+- Spending the coins of a watch-only *P2SH* address (its script is
+  unknown): import the public key (P2SH-P2WPKH) instead; multisig is not
+  modelled.
 - BIP-322 *full* and *legacy* signatures (P2PKH, P2SH-P2WPKH, multisig);
   use the `bitcoin` scheme for those address types.
 - Litecoin, Dogecoin and Monacoin test networks (outscript has no address
