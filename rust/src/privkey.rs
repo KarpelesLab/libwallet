@@ -211,11 +211,7 @@ pub(crate) fn select<'a>(p: &'a Parsed, curve: &str, encoding: &str, kind: &str)
     if p.needs_password {
         return Err("this is an encrypted keystore: its Password is required".into());
     }
-    let found = p.candidates.iter().find(|c| {
-        (curve.is_empty() || c.curve == curve)
-            && (encoding.is_empty() || c.encoding == encoding || c.format == encoding)
-            && (kind.is_empty() || c.curve != "ed25519" || c.key.kind() == kind)
-    });
+    let found = p.candidates.iter().find(|c| matches(c, curve, encoding, kind));
     if let Some(c) = found {
         return Ok(c);
     }
@@ -235,6 +231,14 @@ pub(crate) fn select<'a>(p: &'a Parsed, curve: &str, encoding: &str, kind: &str)
         (_, Some(_)) => format!("this key can't be read as an{what} {curve} key"),
         (_, None) => "not a private key libwallet recognises".into(),
     })
+}
+
+/// Whether candidate `c` fits the request's `curve`, `encoding` and `kind`
+/// (each ignored when empty), as [`select`] filters.
+pub(crate) fn matches(c: &Candidate, curve: &str, encoding: &str, kind: &str) -> bool {
+    (curve.is_empty() || c.curve == curve)
+        && (encoding.is_empty() || c.encoding == encoding || c.format == encoding)
+        && (kind.is_empty() || c.curve != "ed25519" || c.key.kind() == kind)
 }
 
 /// Validate a 32-byte secp256k1 scalar: non-zero and below the group order.

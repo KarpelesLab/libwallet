@@ -44,6 +44,7 @@ mod quote;
 pub(crate) mod remotekey;
 pub(crate) mod bitfi;
 pub(crate) mod recovery;
+pub(crate) mod keytool;
 mod storekey;
 mod vault;
 #[cfg(not(target_arch = "wasm32"))]
@@ -413,6 +414,10 @@ pub fn route(handle: &Handle, path: &str, verb: &str, params: &Value) -> ApiResu
         // CatCard hardware wallets (see handlers/catcard.rs), likewise.
         #[cfg(not(target_arch = "wasm32"))]
         p if p.starts_with("CatCard:") => crate::rt::block_on(catcard::route(&handle.env, &p["CatCard:".len()..], params)),
+        // KeyTool: memory-only keys (see handlers/keytool.rs). The browser
+        // awaits the same router from dispatch::handle_parsed_async.
+        #[cfg(not(target_arch = "wasm32"))]
+        p if p.starts_with("KeyTool:") => crate::rt::block_on(keytool::route(&p["KeyTool:".len()..], params)),
         // Air-gapped signer interop (QR payload strings; see handlers/airgap.rs).
         "Airgap:decoderNew" => airgap::decoder_new(&handle.env, params),
         "Airgap:decoderFeed" => airgap::decoder_feed(&handle.env, params),

@@ -68,6 +68,9 @@ jobs:
       - name: Test private-key import in the built WASM
         run: node web/tools/test-privkey-import.mjs web/pkg
 
+      - name: Test the KeyTool (memory-only keys) in the built WASM
+        run: node web/tools/test-keytool.mjs web/pkg
+
       - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@v3
         with:

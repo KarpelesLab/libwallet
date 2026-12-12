@@ -72,6 +72,8 @@ pub mod bitfi;
 pub mod recovery;
 /// Raw private keys in the formats other wallets export them.
 pub(crate) mod privkey;
+/// Memory-only key workbench (`KeyTool:*`).
+pub(crate) mod keytool;
 // KeyTool transaction builders over memory-held keys (docs/keytool.md).
 pub(crate) mod txbuild;
 // Tron (TRX / TRC-20) over java-tron's HTTP API; the round trips have async

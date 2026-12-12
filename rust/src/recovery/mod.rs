@@ -158,12 +158,17 @@ pub fn open_bitfi(salt: &str, secret: &str) -> Result<Session, String> {
 /// Open a BIP-39 mnemonic. The checksum must be valid: a mistyped word would
 /// otherwise derive a wallet that never held anything.
 pub fn open_mnemonic(mnemonic: &str, passphrase: &str) -> Result<Session, String> {
-    let normalized = mnemonic.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+    Ok(Session { kind: "mnemonic", secret: Secret::Seed(mnemonic_seed(mnemonic, passphrase)?) })
+}
+
+/// The BIP-39 seed of a recovery phrase (spacing and case normalised), after
+/// checking its checksum. Shared with [`crate::keytool`].
+pub(crate) fn mnemonic_seed(mnemonic: &str, passphrase: &str) -> Result<Zeroizing<[u8; 64]>, String> {
+    let normalized = Zeroizing::new(mnemonic.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase());
     if !crate::walletcore::validate_mnemonic(&normalized) {
         return Err("That isn't a valid recovery phrase: a word is misspelled, missing or in the wrong place.".into());
     }
-    let seed = Zeroizing::new(crate::bip39::mnemonic_to_seed(&normalized, passphrase));
-    Ok(Session { kind: "mnemonic", secret: Secret::Seed(seed) })
+    Ok(Zeroizing::new(crate::bip39::mnemonic_to_seed(&normalized, passphrase)))
 }
 
 /// Open a single private key: 32-byte hex (secp256k1, and also tried as a

@@ -181,6 +181,15 @@ export 'src/api/remote_key_api.dart' show RemoteKeyApi;
 export 'src/api/wallet_api.dart' show WalletApi, CreateAgentWalletResult;
 export 'src/models/probe_activity.dart' show ProbeActivityRow, ChainMigration;
 export 'src/api/wallet_key_api.dart' show WalletKeyApi, WalletKeyCheck;
+export 'src/api/keytool_api.dart'
+    show
+        KeyToolApi,
+        KeyToolSession,
+        KeyToolKey,
+        KeyToolAddress,
+        KeyToolImport,
+        KeyToolSignature,
+        KeyToolVerification;
 export 'src/api/recovery_api.dart'
     show
         RecoveryApi,

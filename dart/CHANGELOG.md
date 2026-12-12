@@ -1,5 +1,16 @@
 ## Unreleased
 
+- **KeyTool (`client.keyTool`, `KeyToolApi`).** A memory-only key
+  workbench: open a session, import raw private keys (every format
+  `inspectPrivateKey` reads; ambiguous inputs are refused with their
+  candidates), BIP-39 mnemonics (explicit paths or the standard
+  BIP-84/86/49/44, EVM, Tron and Solana set), extended private keys
+  (xprv/tprv/yprv/zprv/uprv/vprv) or fresh random keys; list every address
+  each key controls (EVM, Tron, Bitcoin P2PKH / P2WPKH / P2SH-P2WPKH /
+  Taproot, testnet, Litecoin, Dogecoin, Bitcoin Cash, Monacoin, Zcash,
+  Solana); export as hex, WIF, Solana keypair or an Ethereum keystore; sign
+  and verify messages (EIP-191, Bitcoin signed message, BIP-322, Solana).
+  Nothing is written to storage. See `docs/keytool.md`.
 - **Import more private-key formats.** `WalletApi.importPrivateKey` also
   takes a raw 32-byte key as base64 / base64url or (for `secp256k1` too) a
   JSON byte array, an Electrum script-typed WIF (`p2wpkh:…`, `p2pkh:…`,
