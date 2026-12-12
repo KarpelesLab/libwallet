@@ -54,7 +54,7 @@ const session = {
   passphrase: null,  // BIP-39 passphrase for this session; never persisted
   mpc:       false,  // true when the dashboard is backed by the MPC committee
   hw:        null,   // { device } when the dashboard is backed by a hardware wallet
-  privkey:   null,   // { curve, format, source, compressed } for a private-key vault (no secret)
+  privkey:   null,   // { curve, format, source, compressed, script } for a private-key vault (no secret)
   addresses: null,   // { evm, bitcoin, solana }
   balances:  {}      // chain → formatted string
 };
@@ -229,8 +229,14 @@ function parseKeyVault(plain) {
   if (d.curve !== 'secp256k1' && d.curve !== 'ed25519') throw new Error('bad curve');
   if (!/^[0-9a-f]{64}$/.test(d.key || '')) throw new Error('bad key');
   if (d.curve === 'ed25519' && d.format !== 'seed' && d.format !== 'scalar') throw new Error('bad key form');
+  if (d.script != null && !BTC_KEY_SCRIPTS.includes(d.script)) throw new Error('bad script type');
   return d;
 }
+
+// An Electrum WIF's script prefix, kept (non-secret) in a key vault: the kind of
+// Bitcoin address the key's wallet shows and takes change at. Without one it is
+// P2WPKH; the key's coins at its other addresses are found and spent either way.
+const BTC_KEY_SCRIPTS = ['p2wpkh', 'p2pkh', 'p2wpkh-p2sh'];
 
 // The passphrase is never stored, so there is nothing to check a typo against
 // later. On a new wallet the only defence is typing it twice; on an import the
@@ -391,7 +397,7 @@ async function unlockWithKey(doc) {
   session.passphrase = null;
   session.mpc = false;
   session.hw = null;
-  session.privkey = { curve: doc.curve, format: doc.format || '', source: doc.source || '', compressed: doc.compressed ?? null };
+  session.privkey = { curve: doc.curve, format: doc.format || '', source: doc.source || '', compressed: doc.compressed ?? null, script: doc.script || null };
   backendOpen();
   await loadChainMeta();
   try {
@@ -484,8 +490,7 @@ function renderAccounts() {
     const addr = session.addresses[chain];
     const m = CHAIN_META[chain];
     if (!addr && session.privkey) {
-      // A single private key serves one curve, and Bitcoin isn't offered for
-      // one (see keyMissingNote).
+      // A single private key serves one curve (see keyMissingNote).
       const none = el('div', 'asset');
       none.dataset.chain = chain;
       none.innerHTML = `
@@ -537,9 +542,6 @@ function renderAccounts() {
 
 // Why a private-key wallet has no account on `chain`.
 function keyMissingNote(chain) {
-  if (chain === 'bitcoin' && session.privkey?.curve === 'secp256k1') {
-    return 'Not available for an imported private key yet — sweep any BTC on this key with a Bitcoin wallet';
-  }
   return session.privkey?.curve === 'ed25519'
     ? 'Not part of this wallet — it holds a Solana key'
     : 'Not part of this wallet — it holds an EVM key';
@@ -617,10 +619,12 @@ async function importWalletcoreWallet(mnemonic, passphrase = '') {
 // Import a private-key vault document as a 1-of-1 model wallet sealed with
 // session.wcKey (the same in-memory seal as importWalletcoreWallet). The key is
 // canonical hex, so it re-decodes exactly as it did at setup. secp256k1 gets an
-// Ethereum account — not Bitcoin: libwallet's Bitcoin account scans and spends
-// the HD children of an xpub, and a bare key has no chain code of its own (the
-// import draws a random one), so its own address would never be scanned or
-// spent from. ed25519 gets a Solana account. Index 0 is the key's own address.
+// Ethereum account and a Bitcoin one; ed25519 gets a Solana account. Index 0 is
+// the key's own address. The Bitcoin account of an imported key is a single-key
+// account: libwallet lists and spends the coins at the key's own P2WPKH,
+// P2SH-P2WPKH and P2PKH addresses (no HD children — a bare key has no chain
+// code) and returns change to its primary address, P2WPKH unless the WIF's
+// Electrum prefix said otherwise (doc.script).
 async function importKeyWallet(doc) {
   if (!session.wcKey) {
     const b = crypto.getRandomValues(new Uint8Array(32));
@@ -641,8 +645,17 @@ async function importKeyWallet(doc) {
   }
   backend.wallet = w;
   backend.walletEd = null;
-  const evm = await backendRequest('Account', 'POST', { Name: '', Wallet: w.Id, Type: 'ethereum', Index: 0, Keys: keys });
-  return { evm: { id: evm.Id, address: evm.Address } };
+  const [evm, btc] = await Promise.all([
+    backendRequest('Account', 'POST', { Name: '', Wallet: w.Id, Type: 'ethereum', Index: 0, Keys: keys }),
+    backendRequest('Account', 'POST', {
+      Name: '', Wallet: w.Id, Type: 'bitcoin', Index: 0, Keys: keys,
+      ...(doc.script ? { Script: doc.script } : {}),
+    }),
+  ]);
+  return {
+    evm:     { id: evm.Id, address: evm.Address },
+    bitcoin: { id: btc.Id, address: btc.Address },
+  };
 }
 
 // ============================================================================
@@ -958,13 +971,16 @@ function keyRender() {
   const fmt = KEY_FORMAT_NAMES[c.Format] || c.Format;
   const what = c.Curve === 'ed25519'
     ? (c.KeyType === 'seed' ? 'Solana · ed25519 seed' : 'Solana · ed25519 raw scalar')
-    : 'EVM · secp256k1';
+    : 'EVM + Bitcoin · secp256k1';
   let rows = '';
   if (c.Curve === 'secp256k1') {
     rows += keyRow('EVM', a.EVM, 'evm');
-    if (a.BitcoinP2WPKH) rows += keyRow('BTC P2WPKH', a.BitcoinP2WPKH);
-    if (a.BitcoinP2SHP2WPKH && info.ScriptType === 'p2wpkh-p2sh') rows += keyRow('BTC P2SH-P2WPKH', a.BitcoinP2SHP2WPKH);
-    if (a.BitcoinP2PKH) rows += keyRow('BTC P2PKH', a.BitcoinP2PKH);
+    // The Bitcoin account shows (and takes change at) the WIF's own script
+    // type, P2WPKH by default; it finds and spends the coins at all three.
+    const btc = [['p2wpkh', 'BTC P2WPKH', a.BitcoinP2WPKH], ['p2wpkh-p2sh', 'BTC P2SH-P2WPKH', a.BitcoinP2SHP2WPKH], ['p2pkh', 'BTC P2PKH', a.BitcoinP2PKH]];
+    const primary = BTC_KEY_SCRIPTS.includes(info.ScriptType) ? info.ScriptType : 'p2wpkh';
+    btc.sort((x, y) => (y[0] === primary) - (x[0] === primary));
+    for (const [, label, addr] of btc) if (addr) rows += keyRow(label, addr);
     if (a.BitcoinP2PKHUncompressed) rows += keyRow('BTC uncompr.', a.BitcoinP2PKHUncompressed);
   } else {
     rows += keyRow('Solana', a.Solana, 'solana');
@@ -976,11 +992,8 @@ function keyRender() {
   root.classList.remove('hidden');
 
   const notes = [];
-  if (c.Curve === 'secp256k1') {
-    notes.push('<strong>Bitcoin isn\'t available</strong> for a wallet set up from a private key: only the EVM account is created. The Bitcoin addresses above are shown so you can recognise funds — if this key holds BTC, sweep it with a Bitcoin wallet (e.g. Electrum).');
-    if (info.Compressed === false) {
-      notes.push('<strong>This WIF is uncompressed.</strong> Your EVM address is unaffected, but Bitcoin sent to the uncompressed address <span class="mono">' + esc(short(a.BitcoinP2PKHUncompressed || '', 8, 6)) + '</span> can only be spent with this uncompressed WIF — keep it, or sweep those coins in a wallet that supports uncompressed keys.');
-    }
+  if (c.Curve === 'secp256k1' && info.Compressed === false) {
+    notes.push('<strong>This WIF is uncompressed.</strong> Your EVM address is unaffected, and this wallet\'s Bitcoin account uses the compressed addresses above, but Bitcoin sent to the uncompressed address <span class="mono">' + esc(short(a.BitcoinP2PKHUncompressed || '', 8, 6)) + '</span> can only be spent with this uncompressed WIF — keep it, or sweep those coins in a wallet that supports uncompressed keys.');
   }
   if (notes.length) {
     warn.innerHTML = notes.map(n => `<div>${n}</div>`).join('<div style="height:8px"></div>');
@@ -1074,6 +1087,7 @@ async function keyContinue() {
   onboardDraft.key = {
     v: 1, kind: 'privkey', curve: r.Curve, key: r.Key, format: r.KeyType, source: r.Format,
     ...(r.Compressed != null ? { compressed: r.Compressed } : {}),
+    ...(r.Curve === 'secp256k1' && BTC_KEY_SCRIPTS.includes(r.ScriptType) ? { script: r.ScriptType } : {}),
   };
   keyReset();
   goStep('password');
