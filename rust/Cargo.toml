@@ -56,7 +56,8 @@ unicode-normalization = "0.1.25"
 # 0.2.5 adds DerSignature::from_rs_low_s, which is how an external signer
 # (our TSS committee) hands back an ECDSA signature; 0.2.6 adds Tron addresses
 # and transactions (tron / trontx). 0.2.8 marks EvmTx #[non_exhaustive].
-outscript = "0.4.0"
+# 0.4.1 adds EIP-4844 and EIP-7702 transactions.
+outscript = "0.4.1"
 chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
 # graphitesql (pure-Rust SQLite) is declared per-target: native uses the default
 # std + filesystem VFS; the browser drops `std` (default-features = false) so its
