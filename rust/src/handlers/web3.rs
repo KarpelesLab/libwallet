@@ -68,6 +68,10 @@ pub fn request(env: &Env, params: &Value) -> ApiResult {
         400,
         "origin is required: the authoritative scheme://host of the requesting frame, from the webview's per-frame message API (iOS WKScriptMessage.frameInfo.securityOrigin, Android WebMessageListener sourceOrigin) — never the top-level page URL",
     ))?;
+    // Origin gating, before anything else (and so before any prompt): an
+    // insecure origin without the host's opt-in, or one on the phishing
+    // denylist, is refused for every method.
+    origin_gate(env, &key)?;
     request_for_key(env, &key, params)
 }
 
@@ -538,6 +542,10 @@ fn wallet_add_chain(env: &Env, host: &str, q_params: &[Value]) -> ApiResult {
         crate::models::network::validate_rpc_url(rpc)
             .map_err(|e| ApiError::new(-32602, format!("Invalid rpcUrls entry: {e}")))?;
     }
+    // The explorer is where the wallet's transaction links point: https only,
+    // never an internal / loopback host. Refused (not stripped), like MetaMask.
+    crate::models::network::validate_network_explorer(explorer)
+        .map_err(|e| ApiError::new(-32602, format!("Invalid blockExplorerUrls entry: {e}")))?;
 
     let net_id = format!("evm.{chain_dec}");
     if evm_network_stored(env, &chain_dec) {
@@ -928,6 +936,28 @@ fn host_key(raw: &str) -> Option<String> {
     Some(format!("{scheme}://{host}"))
 }
 
+/// Refuse a request from `key` before it is handled (G7 / G6):
+///
+/// - an `http://` origin that is not loopback, unless the host enabled
+///   `AllowInsecureOrigins` (`Web3:setConfig`): EIP-1193 4100;
+/// - an origin on the host-loaded phishing denylist (blocklist or fuzzy
+///   match, allowlist honoured): EIP-1193 4100, whatever the method.
+fn origin_gate(env: &Env, key: &str) -> Result<(), ApiError> {
+    let Some(o) = crate::origin::Origin::parse(key) else {
+        return Err(ApiError::new(400, format!("invalid origin {key:?}")));
+    };
+    if let Some(msg) = crate::origin::insecure_refusal(env, &o) {
+        return Err(ApiError::new(4100, msg));
+    }
+    if let Some((kind, m)) = crate::origin::phishing_match(env, &o) {
+        return Err(ApiError::new(
+            4100,
+            format!("Blocked: {} is on the phishing denylist ({kind} match: {m}). The wallet will not connect to or sign for this site.", o.ascii()),
+        ));
+    }
+    Ok(())
+}
+
 /// EVM (secp256k1) 0x-addresses among a host's connected accounts.
 pub(super) fn collect_evm_addresses(env: &Env, conn: &[crate::models::connected_site::ConnectedSite]) -> Vec<String> {
     let mut out = Vec::with_capacity(conn.len());
@@ -998,6 +1028,9 @@ fn build_connect_value(env: &Env, host: &str, method: &str, family: &str, perms:
     if !perms.is_empty() {
         v["requestedPermissions"] = json!(perms);
     }
+    // Origin classification (trusted / unknown / lookalike), its warnings,
+    // and what connecting grants.
+    crate::origin::annotate_connect(env, host, &mut v);
     v
 }
 
@@ -1423,6 +1456,115 @@ mod tests {
         });
     }
 
+    /// G14: a dApp-proposed explorer must be https on a public host; it is
+    /// refused (-32602) before any prompt.
+    #[test]
+    fn add_chain_refuses_an_unsafe_explorer() {
+        let (env, host, _addr) = connected_env();
+        for bad in ["http://explorer.example", "https://192.168.1.1", "https://localhost", "https://scan.local", "javascript:alert(1)"] {
+            let mut p = chain_param("0x2105", "https://rpc.example", json!(18));
+            p["blockExplorerUrls"] = json!([bad]);
+            let err = add_chain(&env, &host, p).unwrap_err();
+            assert_eq!(err.code, -32602, "{bad}: {}", err.message);
+            assert!(err.message.contains("blockExplorerUrls"), "{bad}: {}", err.message);
+        }
+        assert!(crate::models::request::list(&env).unwrap().is_empty(), "no approval may be raised");
+        let mut p = chain_param("0x2105", "https://rpc.example", json!(18));
+        p["blockExplorerUrls"] = json!(["https://basescan.org"]);
+        with_pending_request(env, json!({ "origin": host, "query": { "method": "wallet_addEthereumChain", "params": [p] } }), |r| {
+            assert_eq!(r.value.as_ref().unwrap()["network"]["BlockExplorer"], "https://basescan.org");
+        });
+    }
+
+    fn chain_id_for(env: &Env, origin: &str) -> ApiResult {
+        request(env, &json!({ "origin": origin, "query": { "method": "eth_chainId", "params": [] } }))
+    }
+
+    /// G7: a non-loopback http origin is refused (4100) unless the host opted
+    /// in; loopback http and https are served.
+    #[test]
+    fn insecure_origins_are_refused_unless_opted_in() {
+        let (env, _host, _addr) = connected_env();
+        for bad in ["http://dapp.example", "http://192.168.1.20:3000", "http://10.0.0.2"] {
+            let err = chain_id_for(&env, bad).unwrap_err();
+            assert_eq!(err.code, 4100, "{bad}: {}", err.message);
+            assert!(err.message.contains("Insecure origin"), "{}", err.message);
+        }
+        for ok in ["http://localhost:3000", "http://127.0.0.1:8080", "http://[::1]:5173", "https://dapp.example"] {
+            assert_eq!(chain_id_for(&env, ok).unwrap(), json!("0x1"), "{ok}");
+        }
+        set_config(&env, &json!({ "AllowInsecureOrigins": true })).unwrap();
+        assert_eq!(chain_id_for(&env, "http://192.168.1.20:3000").unwrap(), json!("0x1"));
+        assert_eq!(get_config(&env).unwrap()["AllowInsecureOrigins"], true);
+        // The injected provider is told too.
+        let script = injection_script(&env, &json!({ "Name": "W", "Rdns": "x.w", "Uuid": "u", "Bridge": "b" })).unwrap();
+        assert!(script["script"].as_str().unwrap().contains("\"allowInsecureOrigins\":true"));
+        set_config(&env, &json!({ "AllowInsecureOrigins": false })).unwrap();
+        assert_eq!(chain_id_for(&env, "http://192.168.1.20:3000").unwrap_err().code, 4100);
+        assert!(set_config(&env, &json!({ "AllowInsecureOrigins": "yes" })).is_err());
+    }
+
+    /// G6: an origin on the phishing denylist (MetaMask format) is refused
+    /// with 4100 for every method, before any prompt; the whitelist wins.
+    #[test]
+    fn phishing_origins_are_refused_before_any_prompt() {
+        let (env, _host, _addr) = connected_env();
+        set_phishing_list(&env, &json!({ "List": {
+            "version": 2, "tolerance": 1,
+            "blacklist": ["evil.example", "dapp.example"],
+            "whitelist": ["metamask.io", "safe.dapp.example"],
+            "fuzzylist": ["metamask.io"],
+        } })).unwrap();
+        // dapp.example is connected, and now listed: even eth_accounts is refused.
+        for origin in ["https://dapp.example", "https://evil.example", "https://login.evil.example", "https://metamask.money"] {
+            for method in ["eth_requestAccounts", "eth_accounts", "eth_chainId", "personal_sign", "wallet_requestPermissions"] {
+                let err = request(&env, &json!({ "origin": origin, "query": { "method": method, "params": [] } })).unwrap_err();
+                assert_eq!(err.code, 4100, "{origin} {method}: {}", err.message);
+                assert!(err.message.contains("phishing"), "{}", err.message);
+            }
+        }
+        assert!(crate::models::request::list(&env).unwrap().is_empty(), "no prompt may be raised");
+        // Whitelist overrides the blacklisted parent; unlisted sites work.
+        assert_eq!(chain_id_for(&env, "https://safe.dapp.example").unwrap(), json!("0x1"));
+        assert_eq!(chain_id_for(&env, "https://metamask.io").unwrap(), json!("0x1"));
+        assert_eq!(chain_id_for(&env, "https://unrelated.example").unwrap(), json!("0x1"));
+        let c = check_origin(&env, &json!({ "Origin": "https://www.evil.example/login" })).unwrap();
+        assert_eq!(c["classification"], "phishing");
+        assert_eq!(c["phishing"]["match"], "evil.example");
+        assert_eq!(c["allowed"], false);
+        assert_eq!(phishing_list_status(&env).unwrap()["blocklist"], 2);
+        // Clearing the list lifts the block.
+        set_phishing_list(&env, &json!({ "List": null })).unwrap();
+        assert_eq!(chain_id_for(&env, "https://evil.example").unwrap(), json!("0x1"));
+    }
+
+    /// G6: the connect prompt carries the full / decoded origin, the
+    /// classification, its warnings and the disclosure.
+    #[test]
+    fn connect_value_carries_origin_classification_and_disclosure() {
+        let (env, _host, _addr) = connected_env();
+        let v = build_connect_value(&env, "https://app.uniswap.org", "eth_requestAccounts", "evm", &[]);
+        assert_eq!(v["origin"], "https://app.uniswap.org");
+        assert_eq!(v["originClassification"], "trusted");
+        assert_eq!(v["originTrusted"], true);
+        assert_eq!(v["knownName"], "Uniswap");
+        assert_eq!(v["disclosure"]["accountRead"], true);
+        assert_eq!(v["disclosure"]["requestTransactions"], true);
+        assert!(v["disclosure"]["text"].as_str().unwrap().contains("approve transactions"));
+
+        let v = build_connect_value(&env, "https://xn--80ak6aa92e.com", "eth_requestAccounts", "evm", &[]);
+        assert_eq!(v["originUnicode"], "https://аррӏе.com");
+        assert_eq!(v["originClassification"], "unknown");
+        let codes: Vec<&str> = v["originWarnings"].as_array().unwrap().iter().map(|w| w["code"].as_str().unwrap()).collect();
+        assert!(codes.contains(&"punycode") && codes.contains(&"confusable_script"), "{codes:?}");
+
+        let v = build_connect_value(&env, "https://app-uniswap.org", "eth_requestAccounts", "evm", &[]);
+        assert_eq!(v["originClassification"], "lookalike");
+        assert_eq!(v["originTrusted"], false);
+        assert_eq!(v["lookalikeOf"]["origin"], "https://app.uniswap.org");
+        assert!(v.get("knownName").is_none());
+    }
+
     /// Audit F13: "already registered" must find networks stored under their
     /// real (`net-…`) id, not only a literal `evm.N` id.
     #[test]
@@ -1653,10 +1795,81 @@ pub fn injection_script(env: &Env, params: &Value) -> ApiResult {
         }
     }
 
+    // provider.js stays out of non-secure contexts unless the host opted in to
+    // insecure origins (which Web3:request then accepts too).
+    if crate::origin::allow_insecure(env) {
+        cfg["allowInsecureOrigins"] = json!(true);
+    }
+
     // `Host`/`initialAccounts` pre-seeding depends on the connected-site
     // permission store (Web3:request), ported alongside that endpoint.
 
     let cfg_json = serde_json::to_string(&cfg).map_err(ApiError::internal)?;
     let script = PROVIDER_JS.replace(CONFIG_PLACEHOLDER, &cfg_json);
     Ok(json!({ "script": script }))
+}
+
+/// `Web3:checkOrigin {Origin}` — classify an origin (or URL) without a
+/// request: `origin`, `originUnicode`, `host`, `hostUnicode`, `classification`
+/// (`trusted` / `unknown` / `lookalike` / `phishing`), `knownName`,
+/// `lookalikeOf`, `phishing {type, match}`, `secureContext`, `warnings`. For a
+/// host to check a page before loading it.
+pub fn check_origin(env: &Env, params: &Value) -> ApiResult {
+    let raw = params.get("Origin").or_else(|| params.get("origin")).and_then(Value::as_str).unwrap_or("");
+    let mut a = crate::origin::analyze(env, raw).ok_or_else(|| ApiError::new(400, "Origin must be scheme://host[:port] or a URL"))?;
+    if let Some(o) = crate::origin::Origin::parse(raw) {
+        a["allowed"] = json!(crate::origin::insecure_refusal(env, &o).is_none() && a["classification"] != "phishing");
+    }
+    Ok(a)
+}
+
+/// `Web3:setPhishingList {List}` — load or replace the phishing denylist with
+/// a MetaMask `eth-phishing-detect` config (`blacklist`, `whitelist`,
+/// `fuzzylist`, `tolerance`, `version`); `List: null` clears it. Persisted.
+/// Returns the list's status (entry counts).
+pub fn set_phishing_list(env: &Env, params: &Value) -> ApiResult {
+    let list = params.get("List").ok_or_else(|| ApiError::new(400, "List is required (an eth-phishing-detect config object, or null)"))?;
+    crate::origin::set_phishing_list(env, list).map_err(|e| ApiError::new(400, e))
+}
+
+/// `Web3:phishingListStatus` — `{loaded, version, blocklist, allowlist,
+/// fuzzylist, tolerance, skippedPathEntries}`.
+pub fn phishing_list_status(env: &Env) -> ApiResult {
+    Ok(crate::origin::phishing_status(env))
+}
+
+fn trusted_json(list: &[crate::origin::TrustedDapp]) -> Value {
+    Value::Array(list.iter().map(|t| json!({ "origin": t.origin, "name": t.name })).collect())
+}
+
+/// `Web3:setTrustedOrigins {Origins: [{Origin, Name}], Replace?}` — extend
+/// (default) or replace the embedded trusted-dApp list. Origins must be
+/// https and are matched exactly. `Origins: []` without `Replace` restores the
+/// embedded list. Returns the effective list.
+pub fn set_trusted_origins(env: &Env, params: &Value) -> ApiResult {
+    let origins = params.get("Origins").ok_or_else(|| ApiError::new(400, "Origins is required"))?;
+    let replace = params.get("Replace").and_then(Value::as_bool).unwrap_or(false);
+    let list = crate::origin::set_trusted(env, origins, replace).map_err(|e| ApiError::new(400, e))?;
+    Ok(trusted_json(&list))
+}
+
+/// `Web3:trustedOrigins` — the effective trusted list `[{origin, name}]`.
+pub fn trusted_origins(env: &Env) -> ApiResult {
+    Ok(trusted_json(&crate::origin::trusted_list(env)))
+}
+
+/// `Web3:setConfig {AllowInsecureOrigins?}` / `Web3:getConfig` — provider
+/// settings. `AllowInsecureOrigins` (default false) lets non-loopback
+/// `http://` origins use the provider (LAN development); it also makes the
+/// next `Web3:injectionScript` install in non-secure contexts.
+pub fn set_config(env: &Env, params: &Value) -> ApiResult {
+    if let Some(v) = params.get("AllowInsecureOrigins") {
+        let on = v.as_bool().ok_or_else(|| ApiError::new(400, "AllowInsecureOrigins must be a boolean"))?;
+        crate::origin::set_allow_insecure(env, on).map_err(ApiError::internal)?;
+    }
+    get_config(env)
+}
+
+pub fn get_config(env: &Env) -> ApiResult {
+    Ok(json!({ "AllowInsecureOrigins": crate::origin::allow_insecure(env) }))
 }

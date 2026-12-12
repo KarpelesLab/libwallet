@@ -1,0 +1,15 @@
+[
+  { "origin": "https://app.uniswap.org", "name": "Uniswap" },
+  { "origin": "https://app.aave.com", "name": "Aave" },
+  { "origin": "https://app.compound.finance", "name": "Compound" },
+  { "origin": "https://stake.lido.fi", "name": "Lido" },
+  { "origin": "https://app.1inch.io", "name": "1inch" },
+  { "origin": "https://pancakeswap.finance", "name": "PancakeSwap" },
+  { "origin": "https://app.ens.domains", "name": "ENS" },
+  { "origin": "https://app.safe.global", "name": "Safe" },
+  { "origin": "https://opensea.io", "name": "OpenSea" },
+  { "origin": "https://blur.io", "name": "Blur" },
+  { "origin": "https://revoke.cash", "name": "Revoke.cash" },
+  { "origin": "https://jup.ag", "name": "Jupiter" },
+  { "origin": "https://magiceden.io", "name": "Magic Eden" }
+]

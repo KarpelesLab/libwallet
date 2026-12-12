@@ -147,6 +147,10 @@ pub mod names;
 // Recipient checks (contact / past send / lookalike / denylist): local DB
 // only, so they build everywhere.
 pub mod recipient;
+// dApp origin checks for Web3:request: normalisation, trusted / lookalike /
+// phishing classification, secure-context gating.
+#[cfg(not(target_arch = "wasm32"))]
+pub mod origin;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod contract;
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
