@@ -10,6 +10,12 @@
 //! The KeyTool lock is never held across a network call: the key's address
 //! is read under the lock, the network work runs without it, and the lock is
 //! taken again only for the signing call itself.
+//!
+//! A watch-only key (an EVM address, a public key or an xpub's child: no
+//! secret) can be the sender: `evmSign` then returns the transaction
+//! unsigned (`WatchOnly: true`, `Unsigned`) for its owner's signer, and
+//! `evmAttachSignature` puts that signer's signature on it, checking that it
+//! recovers to the key's address.
 
 use outscript::evmtx::EvmTx;
 use serde_json::{json, Value};
@@ -45,12 +51,19 @@ fn rpc(params: &Value, chain_id: u64) -> Result<String, ApiError> {
 }
 
 /// The held secp256k1 key named by its KeyTool id or by one of its
-/// addresses: `(id, EIP-55 address)`.
+/// addresses: `(id, EIP-55 address)`. A watch-only EVM address is its own.
 fn resolve(s: &Session, name: &str) -> Result<(String, String), ApiError> {
     let key = s
         .key(name)
         .or_else(|| s.key_by_address(name).map(|(k, _)| k))
         .ok_or_else(|| ApiError::new(404, format!("no key {name:?} in this session (a key id or one of its addresses)")))?;
+    if let Some(w) = key.watch_address() {
+        if w.chain != "evm" {
+            return Err(bad(format!("key {} is a watch-only {} address, not an EVM one", key.id(), w.chain)));
+        }
+        // stored EIP-55 checksummed at import
+        return Ok((key.id().to_owned(), w.address.clone()));
+    }
     let public = key.secp_public().ok_or_else(|| bad(format!("key {} is an ed25519 key: EVM transactions need secp256k1", key.id())))?;
     let address = crate::hdderive::evm_address(&public).map_err(|e| ApiError::internal(e.to_string()))?;
     Ok((key.id().to_owned(), address))
@@ -119,13 +132,31 @@ async fn fill_into(params: &Value, from: &str, spec: &mut EvmTxSpec, out: &mut V
 /// node; `Broadcast` sends the signed transaction. Returns `{Signed: {type,
 /// chainId, from, raw, hash, unsigned, signingHash}, Preview, Tx, Filled?,
 /// Balance?, Rpc?, Hash?}`.
+///
+/// With a watch-only key (someone else signs) the transaction is built but
+/// not signed: `{WatchOnly: true, From, Unsigned: {type, chainId, unsigned,
+/// signingHash}, Preview, Tx, Filled?, Balance?, Rpc?}`, for
+/// `evmAttachSignature` once its owner has signed `signingHash`
+/// (`Broadcast` is refused).
 pub(super) async fn sign(params: &Value) -> ApiResult {
     let mut spec = spec_param(params, true)?;
     let from = bind_key(params, &mut spec)?.ok_or_else(|| bad("Session required"))?;
+    let watch = session(params, |s| Ok(s.key(&spec.key).is_some_and(crate::keytool::HeldKey::is_watch)))?;
+    if watch && flag(params, "Broadcast") {
+        return Err(bad(format!("key {} is watch-only: its owner signs, so there is nothing to broadcast yet (sign without Broadcast for the unsigned transaction)", spec.key)));
+    }
     let mut out = json!({});
     let mut balance = None;
     if flag(params, "Fill") {
         balance = Some(fill_into(params, &from, &mut spec, &mut out).await?);
+    }
+    if watch {
+        out["WatchOnly"] = json!(true);
+        out["From"] = json!(from);
+        out["Unsigned"] = to_json(&engine::prepare(&spec).map_err(bad)?)?;
+        out["Preview"] = to_json(&engine::preview_spec(&spec, &preview_options(params, balance)?).map_err(bad)?)?;
+        out["Tx"] = to_json(&spec)?;
+        return Ok(out);
     }
     // The lock is held for the signing call only.
     let signed = session(params, |s| engine::sign(s, &spec).map_err(bad))?;
@@ -162,18 +193,56 @@ pub(super) async fn prepare(params: &Value) -> ApiResult {
     Ok(out)
 }
 
-/// `KeyTool:evmAttachSignature` {Tx, Signature, From?, Session?} — put an
-/// external signer's 65-byte `r ‖ s ‖ v` (or 64-byte `r ‖ s`) hex signature
-/// on `Tx`. It must recover to `From`, `Tx.from` or (with a session) the
-/// key's address when any is given. Returns `{Signed, Preview}`.
+/// `KeyTool:evmAttachSignature` {Tx, Signature | (R, S, YParity | V),
+/// From?, Session?} — put an external signer's 65-byte `r ‖ s ‖ v` (or
+/// 64-byte `r ‖ s`) hex signature, or its `R`, `S` (32-byte hex) and
+/// `YParity` (0/1; or `V`: 27/28 or EIP-155) on `Tx`. It must recover to
+/// `From`, `Tx.from` or (with a session) the key's address when any is
+/// given. Returns `{Signed, Preview}`.
 pub(super) fn attach_signature(params: &Value) -> ApiResult {
     let mut spec = spec_param(params, false)?;
     let bound = bind_key(params, &mut spec)?;
-    let sig = engine::hex_decode(text(params, "Signature")?).map_err(|_| bad("Signature must be hex"))?;
+    let sig = signature_param(params)?;
     let expected = opt(params, "From").map(str::to_owned).or(bound);
     let signed = engine::attach_signature(&spec, &sig, expected.as_deref()).map_err(bad)?;
     let preview = engine::preview_raw(&signed.raw, &preview_options(params, None)?).map_err(bad)?;
     Ok(json!({ "Signed": to_json(&signed)?, "Preview": to_json(&preview)? }))
+}
+
+/// `Signature` (hex), or `R`, `S` and `YParity` / `V`: `r ‖ s [‖ v]`.
+fn signature_param(params: &Value) -> Result<Vec<u8>, ApiError> {
+    if params.get("R").is_none() && params.get("S").is_none() {
+        return engine::hex_decode(text(params, "Signature")?).map_err(|_| bad("Signature must be hex"));
+    }
+    if opt(params, "Signature").is_some() {
+        return Err(bad("Signature, or R and S: not both"));
+    }
+    let word = |name: &str| -> Result<Vec<u8>, ApiError> {
+        let b = engine::hex_decode(text(params, name)?).map_err(|_| bad(format!("{name} must be hex")))?;
+        if b.len() > 32 || b.is_empty() {
+            return Err(bad(format!("{name} must be 1 to 32 bytes")));
+        }
+        let mut w = vec![0u8; 32 - b.len()];
+        w.extend_from_slice(&b);
+        Ok(w)
+    };
+    let mut sig = word("R")?;
+    sig.extend(word("S")?);
+    let v = match (params.get("YParity").filter(|v| !v.is_null()), params.get("V").filter(|v| !v.is_null())) {
+        (Some(_), Some(_)) => return Err(bad("YParity or V, not both")),
+        (Some(y), None) => match units::u64_from_json(y).map_err(|e| bad(format!("YParity: {e}")))? {
+            p @ (0 | 1) => Some(p as u8),
+            _ => return Err(bad("YParity must be 0 or 1")),
+        },
+        // the engine reads 27/28, EIP-155 values and 0/1 alike; only its parity counts
+        (None, Some(v)) => {
+            let v = units::u64_from_json(v).map_err(|e| bad(format!("V: {e}")))?;
+            Some(if v >= 35 { ((v - 35) % 2) as u8 } else { (v & 1) as u8 ^ u8::from(v >= 27) })
+        }
+        (None, None) => None,
+    };
+    sig.extend(v);
+    Ok(sig)
 }
 
 /// `KeyTool:evmPreview` {Raw | Tx, Session?, Balance?, Signatures?} —
@@ -385,6 +454,48 @@ mod tests {
         let ed = ok("generate", json!({ "Session": s, "Curve": "ed25519" }))["Key"]["Id"].as_str().unwrap().to_owned();
         assert!(call("evmSign", json!({ "Session": s, "Tx": random2(&ed) })).unwrap_err().contains("secp256k1"));
         ok("close", json!({ "Session": s }));
+    }
+
+    /// A watch-only sender (its address, or its public key): evmSign hands
+    /// back the unsigned transaction, and the owner's signature (r, s,
+    /// yParity) is attached after it is checked to recover to that address.
+    #[test]
+    fn watch_only_sender_unsigned_then_attached() {
+        let (signer, _, address) = session_with(RANDOM2_KEY);
+        let s = ok("open", json!({}))["Session"].as_str().unwrap().to_owned();
+        let w = ok("import", json!({ "Session": s, "Type": "watch", "Address": address.to_lowercase() }))["Keys"][0]["Id"].as_str().unwrap().to_owned();
+        let out = ok("evmSign", json!({ "Session": s, "Tx": random2(&w) }));
+        assert_eq!(out["WatchOnly"], true);
+        assert_eq!(out["From"], address);
+        assert!(out.get("Signed").is_none());
+        assert_eq!(out["Tx"]["from"], address);
+        let signed = ok("evmSign", json!({ "Session": signer, "Tx": random2(&address) }));
+        assert_eq!(out["Unsigned"]["signingHash"], signed["Signed"]["signingHash"]);
+        assert_eq!(out["Unsigned"]["unsigned"], signed["Signed"]["unsigned"]);
+        assert!(call("evmSign", json!({ "Session": s, "Tx": random2(&w), "Broadcast": true, "Rpc": "http://127.0.0.1:1" })).unwrap_err().contains("watch-only"));
+        // the owner's signature, as r, s and yParity
+        let sig = &RANDOM2_LONDON[RANDOM2_LONDON.len() - 134..];
+        let (y, r, ss) = (&sig[..2], &sig[4..68], &sig[70..134]);
+        let a = ok("evmAttachSignature", json!({ "Session": s, "Tx": out["Tx"], "R": r, "S": ss, "YParity": y.parse::<u8>().unwrap() }));
+        assert_eq!(a["Signed"]["raw"], RANDOM2_LONDON);
+        let a = ok("evmAttachSignature", json!({ "Session": s, "Tx": random2(&w), "R": format!("0x{r}"), "S": ss, "V": 27 + y.parse::<u64>().unwrap() }));
+        assert_eq!(a["Signed"]["raw"], RANDOM2_LONDON);
+        // a signature over another transaction is refused
+        let other = ok("evmSign", json!({ "Session": signer, "Tx": { "key": address, "chainId": 1, "nonce": 0, "gas": 21000, "gasPrice": 1, "to": address, "value": 0 } }));
+        let raw = other["Signed"]["raw"].as_str().unwrap();
+        let tail = &raw[raw.len() - 134..];
+        let e = call("evmAttachSignature", json!({ "Session": s, "Tx": random2(&w), "Signature": format!("{}{}", &tail[4..68], &tail[70..134]) })).unwrap_err();
+        assert!(e.contains("not from"), "{e}");
+        assert!(call("evmAttachSignature", json!({ "Tx": random2(""), "R": r, "Signature": "00" })).unwrap_err().contains("not both"));
+        // a watch-only public key is a sender too
+        let pk = ok("import", json!({ "Session": signer, "Key": RANDOM2_KEY, "Curve": "secp256k1" }))["Keys"][0]["PublicKey"].clone();
+        let s2 = ok("open", json!({}))["Session"].as_str().unwrap().to_owned();
+        let wp = ok("import", json!({ "Session": s2, "Type": "watch", "PublicKey": pk }))["Keys"][0]["Id"].as_str().unwrap().to_owned();
+        let out2 = ok("evmSign", json!({ "Session": s2, "Tx": random2(&wp) }));
+        assert_eq!((out2["WatchOnly"].clone(), out2["From"].clone()), (json!(true), json!(address)));
+        for x in [s, s2, signer] {
+            ok("close", json!({ "Session": x }));
+        }
     }
 
     // go-ethereum core/types/transaction_test.go signedEip2718Tx, through the

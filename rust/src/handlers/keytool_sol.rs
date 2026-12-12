@@ -107,6 +107,11 @@ fn decode(params: &Value) -> Result<Transaction, ApiError> {
 /// spec online (blockhash, nonce value, rent, token decimals), `Simulate`
 /// runs it on the node, `Send` broadcasts it (it must be complete). Returns
 /// `{Transaction: output, Tx, Notes?, Simulation?, Signature?, Rpc?}`.
+///
+/// A watch-only signer (a Solana address or ed25519 public key held without
+/// its secret) signs nothing: its slot is left empty and listed in
+/// `Transaction.watchOnly`; its owner signs `Transaction.message` and the
+/// signature is added with `solAddSignatures`.
 pub(super) async fn build(params: &Value) -> ApiResult {
     let (mut spec, listed) = spec_param(params)?;
     let mut out = json!({});
@@ -382,6 +387,54 @@ mod tests {
         assert!(call("solSign", json!({ "Session": s, "Transaction": msg, "Signers": [secp] })).unwrap_err().contains("ed25519"));
         assert!(call("solBuild", json!({ "Tx": fee_payer_spec(&a, &b), "Signers": [a] })).unwrap_err().contains("Session"));
         ok("close", json!({ "Session": s }));
+    }
+
+    /// The fee payer B is watch-only here: A signs, B's slot is left empty
+    /// and listed, B's owner signs the message elsewhere and the signature
+    /// is spliced in (legacy and v0 messages).
+    #[test]
+    fn build_with_a_watch_only_signer() {
+        let (owner, (_, a), (b_id, b)) = session_ab();
+        let s = ok("open", json!({}))["Session"].as_str().unwrap().to_owned();
+        let a_id = ok("import", json!({ "Session": s, "Key": crate::keytool::hex(&[1; 32]), "Curve": "ed25519", "Format": "seed" }))["Keys"][0]["Id"].as_str().unwrap().to_owned();
+        let w = ok("import", json!({ "Session": s, "Type": "watch", "Address": b }))["Keys"][0]["Id"].as_str().unwrap().to_owned();
+        for v0 in [false, true] {
+            let mut spec = fee_payer_spec(&a, &b);
+            if v0 {
+                spec["version"] = json!("v0");
+            }
+            for listed in [None, Some(json!([a_id, w]))] {
+                let mut params = json!({ "Session": s, "Tx": spec });
+                if let Some(l) = &listed {
+                    params["Signers"] = l.clone();
+                }
+                let part = ok("solBuild", params);
+                let t = &part["Transaction"];
+                assert_eq!(t["complete"], false);
+                assert_eq!(t["missingSigners"], json!([b]));
+                assert_eq!(t["watchOnly"], json!([{ "pubkey": b, "key": w }]));
+                assert_eq!(t["signedBy"], json!([{ "pubkey": a, "key": a_id }]));
+                assert!(t["signature"].is_null(), "the fee payer's slot is empty");
+                // B's owner signs the message bytes
+                let sig = ok("signMessage", json!({ "Session": owner, "Key": b_id, "Scheme": "solana", "Message": t["message"], "MessageEncoding": "base64" }));
+                let done = ok("solAddSignatures", json!({ "Transaction": t["transaction"], "Signatures": [{ "Pubkey": b, "Signature": sig["Signature"] }] }));
+                assert_eq!(done["Transaction"]["complete"], true);
+                if !v0 {
+                    assert_eq!(tx_bytes(&done), unhex(FEE_PAYER_TX));
+                }
+                // a signature by A in B's slot does not verify
+                let wrong = ok("signMessage", json!({ "Session": s, "Key": a_id, "Scheme": "solana", "Message": t["message"], "MessageEncoding": "base64" }));
+                let e = call("solAddSignatures", json!({ "Transaction": t["transaction"], "Signatures": [{ "Pubkey": b, "Signature": wrong["Signature"] }] })).unwrap_err();
+                assert!(e.contains("does not verify"), "{e}");
+            }
+        }
+        // solSign of the unsigned message: the same
+        let unsigned = ok("solBuild", json!({ "Tx": fee_payer_spec(&a, &b) }));
+        let signed = ok("solSign", json!({ "Session": s, "Transaction": unsigned["Transaction"]["message"] }));
+        assert_eq!(signed["Transaction"]["watchOnly"][0]["key"], w);
+        for x in [s, owner] {
+            ok("close", json!({ "Session": x }));
+        }
     }
 
     #[test]

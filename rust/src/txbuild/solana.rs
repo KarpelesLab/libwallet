@@ -76,6 +76,7 @@
 //!   "missingSigners": ["<base58>"],
 //!   "signedBy": [{ "pubkey": "<base58>", "key": "<handle>" }],
 //!   "unusedKeys": ["<handle>"],
+//!   "watchOnly": [{ "pubkey": "<base58>", "key": "<handle>" }],
 //!   "warnings": ["..."],
 //!   "preview": { ... see preview::preview ... }
 //! }
@@ -83,7 +84,11 @@
 //!
 //! A partially signed `transaction` keeps all-zero signatures in the missing
 //! slots: hand it (or `message`) to the other signers, then complete it with
-//! [`add_signatures`] or [`sign`].
+//! [`add_signatures`] or [`sign`]. A watch-only signer handle (a public key
+//! held without its secret, [`KeySource::is_watch_only`]) signs nothing: its
+//! slot stays empty and is listed in `watchOnly` (it is among
+//! `missingSigners` too) — its owner signs `message` with an external
+//! ed25519 signer and the signature is spliced in by [`add_signatures`].
 
 #![allow(dead_code)] // wired into KeyTool:* requests by the session layer
 
@@ -242,6 +247,7 @@ pub(crate) fn output(tx: &Transaction, signed: &sign::Signed, mut warnings: Vec<
         "missingSigners": missing,
         "signedBy": signed.by.iter().map(|(pk, h)| json!({ "pubkey": b58(pk), "key": h })).collect::<Vec<_>>(),
         "unusedKeys": signed.unused,
+        "watchOnly": signed.watch.iter().map(|(pk, h)| json!({ "pubkey": b58(pk), "key": h })).collect::<Vec<_>>(),
         "warnings": warnings,
         "preview": preview,
     })

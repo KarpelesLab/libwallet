@@ -66,13 +66,27 @@ pub(crate) struct Signed {
     pub by: Vec<(Pubkey, String)>,
     /// Handles whose key is not a required signer (nothing signed).
     pub unused: Vec<String>,
+    /// (signer pubkey, handle) of watch-only keys the message needs: their
+    /// slots are left empty for their owner's signature.
+    pub watch: Vec<(Pubkey, String)>,
 }
 
 /// Sign every slot of `tx` whose signer is one of `handles`. Each key signs
-/// the message bytes as they are; other slots are left as they were.
+/// the message bytes as they are; other slots are left as they were. A
+/// watch-only key (no secret) signs nothing: its slot is reported in
+/// [`Signed::watch`] and left as it was, for its owner.
 pub(crate) fn sign_tx(tx: &mut Transaction, keys: &dyn KeySource, handles: &[String]) -> Result<Signed, String> {
     let mut done = Signed::default();
     for h in handles {
+        if keys.is_watch_only(h) {
+            let pk = keys.ed25519_public(h).ok_or_else(|| format!("key {h:?} is watch-only but not an ed25519 key"))?;
+            if tx.message.signers().contains(&pk) {
+                done.watch.push((pk, h.clone()));
+            } else {
+                done.unused.push(h.clone());
+            }
+            continue;
+        }
         // Only lend the secret to sign when the key is actually a signer.
         let pk = pubkey_of(keys, h)?;
         let Some(slot) = tx.message.signers().iter().position(|s| *s == pk) else {
