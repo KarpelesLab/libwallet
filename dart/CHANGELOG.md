@@ -1,5 +1,17 @@
 ## Unreleased
 
+- **EIP-55 checks on every EVM signing path.** **(change)** A recipient
+  written in mixed case must be its exact EIP-55 checksum on every EVM
+  signer: the Ledger, air-gap, CatCard and Bitfi flows used to sign such a
+  transaction and now refuse it before the device is asked, as the MPC
+  signer already did; so do `walletcore` (the web wallet's signer) and
+  ERC-20 sends, whose recipient was encoded into calldata unchecked. A dApp
+  `eth_sendTransaction` with a bad checksum is refused (-32602) before any
+  approval prompt is raised. All-lowercase / all-uppercase addresses are
+  still accepted, with a `recipient_no_checksum` warning in
+  `Transaction:simulate` / `Transaction:validate` and in a dApp
+  transaction request's `value.warnings`. New `Address:validate
+  {Address}` returns `{valid, checksummed, warning}` for send forms.
 - **Docs: Wallet Security Framework.** New
   `docs/wallet-security-framework.md` maps every Coinspect Wallet Security
   Framework control (WSC) and Wallet Security Ranking / Benchmark check

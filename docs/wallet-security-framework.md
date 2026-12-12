@@ -115,7 +115,7 @@ time, so nothing is signed without the user unlocking a share.
 | PERM-009 | User confirmation before switching chains | **A** | `wallet_switchEthereumChain` always raises a `chain_switch` approval, even for a known chain (`web3.rs:500`); unknown chains get 4902. `wallet_addEthereumChain` raises `add_network` (`web3.rs:436`). Approve path tested in `chain_switch_approve_switches_current_network` (`rust/tests/request_approve.rs:162`). | Render `ChainSwitchRequest` / `AddNetworkRequest`; never auto-approve. |
 | PERM-010~Mobile | Confirmation for requests from embedded browser | **A** | Every privileged method goes through `request::run_approved` (`request.rs:42`): connect, message and typed-data signing, transactions, chain add/switch. `wallet_watchAsset` and other unimplemented `wallet_*` methods are refused with 4200 (`web3.rs:193-195`). | Nothing beyond rendering the prompts. |
 | PERM-010~Browser | User confirmation before processing requests | **A** | Same as above. | Same. |
-| VERI-001 | Invalid address checksum detection | **A** | A mixed-case `to` with a bad EIP-55 checksum is refused at signing (`rust/src/evm.rs:81-109`, called from `evm::sign_tx`, `evm.rs:55`); test `sign_tx_checks_account_kind_and_recipient` (`rust/tests/evm_sign.rs:151`). Caveats in [G4](#g4-eip-55-checks-on-every-signing-path): the check runs only after the user approved, the ERC-20 recipient path and the hardware/air-gap signers skip it, and the web wallet's own signer skips it. | Validate typed-in addresses in the send screen too (warn before the user reaches the confirm sheet). |
+| VERI-001 | Invalid address checksum detection | **A** | One rule, `evm::check_address` (`rust/src/evm.rs:99`): a mixed-case address must be its exact EIP-55 checksum, else it is refused; an all-lowercase or all-uppercase one is accepted but carries no checksum. `evm::build_unsigned` (`evm.rs:176`) applies it to `to`, so every EVM signer refuses a bad checksum: MPC, Ledger, air-gap, CatCard, Bitfi and the web wallet's `walletcore::sign_evm_tx`; the KeyTool (`txbuild/evm.rs:91`) uses the same rule for `to` and for addresses in the calls it encodes. The ERC-20 recipient is checked before it is encoded into calldata (`handlers/simulate.rs:1169`). A dApp's `eth_sendTransaction` with a bad checksum is refused with -32602 before any prompt is queued (`handlers/request.rs:152`). `Address:validate {Address}` returns `{valid, checksummed, warning}` for a send form. Tests: `eip55_tests` (spec vectors, `evm.rs:488`), `sign_tx_checks_account_kind_and_recipient` (`rust/tests/evm_sign.rs`), `evm_bad_checksum_is_refused_before_the_device` / `_the_card` (`ledger/tests.rs:366`, `catcard/tests.rs:1580`), `sign_request_refuses_a_bad_checksum` (`rust/tests/airgap_ffi.rs:250`), `bitfi::tests`, `erc20_recipient_checksum_is_checked` (`rust/tests/transfer_asset_amount.rs:276`), `bad_checksum_is_refused_before_the_prompt` (`request.rs:908`), `eip55_rule_matches_the_wallet_signers` (`txbuild/evm/tests.rs:375`). | Check typed-in addresses with `Address:validate` in the send screen, so the user learns of a bad checksum before the confirm sheet. |
 | VERI-002 | Links to blockchain explorers | **B** | `Network.ResolvedBlockExplorer` (`rust/src/models/network.rs:74`), `Transaction.url` built by `network.transaction_url(hash)` (`network.rs:99`). | Show explorer links for addresses, contracts and tx hashes in the confirm sheet and history. Hide the link when the base is empty. |
 | VERI-003 | Transaction simulation | **B** | `Transaction:simulate` (`rust/src/handlers/simulate.rs:49`): `decodedMethod`/`decodedArgs`, `effects` (transfers, approvals, NFT moves), `balanceChanges`, `willRevert`/`revertReason`, fee, `warnings`. EVM via `debug_traceCall` with `eth_call` fallback; Solana, Tron, Bitcoin too. | Call `Transaction:simulate` on the pending request's `Transaction` and render the result before the approve button. The `TransactionSignRequest` getters for these fields are empty today ([G1](#g1-pending-request-enrichment)). |
 | VERI-004 | EIP-712 message parsing | **D** | Typed data is validated and reduced to its declared fields, but no protocol (Permit, Permit2, Seaport) is decoded. `Contracts:lookup` can label the `verifyingContract`. See [G3](#g3-eip-712-protocol-summaries). | Until G3: decode Permit / Permit2 / Seaport yourself from `req.rawValue['typedData']`. |
@@ -179,8 +179,8 @@ time, so nothing is signed without the user unlocking a share.
 | 4.21 | Homograph / lookalike dApp URL | **D** | The mixed-script check exists for ENS names (`names.rs:90`) but not for dApp origins. See [G6](#g6-dapp-origin-checks-trusted-homograph-phishing). | Until G6: decode punycode (`xn--`) and warn on mixed scripts in the connect dialog. |
 | 5.1 | Cross-chain replay protection | **A** | Every EVM signature is chain-bound (EIP-155 or type 2); chain id 0 is refused (`evm.rs:138`). Type 2 is used when EIP-1559 fees are requested (`simulate.rs:370`). | – |
 | 5.2 | Refuse EIP-712 with foreign chainId | **A** | See PERM-003. | – |
-| 5.3 | Warn on bad EIP-55 checksum | **A** | See VERI-001 (with the [G4](#g4-eip-55-checks-on-every-signing-path) caveats). | – |
-| 5.4 | Warn on address without checksum | **D** | All-lowercase / all-uppercase addresses are accepted silently. See [G4](#g4-eip-55-checks-on-every-signing-path). | Until G4: warn in the send screen. |
+| 5.3 | Warn on bad EIP-55 checksum | **A** | Refused, not just warned about, on every EVM signing path and before a dApp prompt. See VERI-001. | Show the error; offer `Address:validate` in the send form. |
+| 5.4 | Warn on address without checksum | **B** | An all-lowercase or all-uppercase EVM recipient gets a `recipient_no_checksum` warning (severity `info`) in `Transaction:simulate` / `Transaction:validate` `warnings`, in a dApp `transaction_sign` request's `value.warnings`, and in `Address:validate`'s `warning`; the KeyTool preview adds `noChecksum`. | Show the warning on the confirm screen. |
 | 6.1 | Inject only into secure contexts | **D** | `provider.js` installs on `http://` pages and `Web3:request` accepts any scheme. See [G7](#g7-secure-context-gating). | Until G7: don't inject on non-HTTPS pages (localhost excepted). |
 | 6.2 | Validate message origin | **B** | The WebView analog: `Web3:request` requires the frame origin and has no default (`web3.rs:70-74`, test `origin_is_required`, `web3.rs:1040`); `provider.js` refuses cross-origin sub-frames (`provider.js:27-34`). Correctness depends on the host passing the real per-frame origin. | Take `origin` from the per-frame message API, never the top-level URL. |
 | 6.3 | Treat page messages as untrusted | **A** | Every parameter is validated in Rust before any prompt: hex, typed-data parse + hash, EIP-3085 fields, RPC URL gate for `wallet_addEthereumChain` (`web3.rs:436-487`). | – |
@@ -318,22 +318,6 @@ offered, what is received and by whom; consideration items to a third
 party). Label tokens and spenders from the curated registries. VERI-004,
 WSC 4.13. Files: new `rust/src/eip712_summary.rs`, hook in
 `web3.rs::sign_typed_data`.
-
-### G4. EIP-55 checks on every signing path
-
-- Move `evm::validate_to` into `evm::build_unsigned`, so the Ledger, air-gap,
-  CatCard and Bitfi signers (which call `build_unsigned` directly) check it.
-- Check the recipient of ERC-20 sends: `simulate::evm_asset_tx` lowercases
-  it unchecked (`simulate.rs:1185`).
-- Check it in `walletcore::sign_evm_tx` (the web wallet's signer), along
-  with a non-zero chain id.
-- Refuse a bad checksum in `eth_sendTransaction` before the prompt.
-- Return a `recipient_no_checksum` warning from `Transaction:validate` /
-  `Transaction:simulate` for all-lowercase or all-uppercase addresses.
-
-VERI-001, WSC 5.3/5.4. Files: `rust/src/evm.rs`, `rust/src/walletcore.rs`,
-`rust/src/handlers/simulate.rs` (`evm_asset_tx`, warnings),
-`rust/src/handlers/transaction.rs` (`validate`).
 
 ### G5. Recipient checks: first-time, lookalike, denylist
 
@@ -512,7 +496,7 @@ it yet. Against what does apply:
 | Seed access warning (PHYS-003) | Done (`app.js:1299`, `1352`, `1376`). |
 | Seed obfuscation (WSC 4.19) | Partial: blurred at onboarding, plain text in the settings reveal (`app.js:1377`). |
 | Clipboard (PHYS-001) | **Missing**: copy buttons for phrase and key with no warning and no clearing (`app.js:1360`, `1384`, `1450`). |
-| EIP-55 (VERI-001, WSC 5.3/5.4) | **Missing**: recipients checked with a regex only (`app.js:1159`), and the wasm signer `walletcore::sign_evm_tx` skips `validate_to` (G4). |
+| EIP-55 (VERI-001, WSC 5.3/5.4) | Done: the send form checks the recipient with `Address:validate` and refuses a bad checksum (`app.js:1163`); an address without a checksum adds a line to the confirm sheet (`app.js:1222`). The wasm signer `walletcore::sign_evm_tx` builds through `evm::build_unsigned`. |
 | Unknown / poisoned recipient (THRE-002/005) | Missing (no contacts or history). |
 | Explorer links (VERI-002) | Partial: tx hash link after broadcast only (`app.js:1260`). |
 | Full values (WSC 4.20) | Partial: the recipient on the confirm screen is shortened and cannot be expanded (`app.js:1207`); balances cut to 8 decimals. |
