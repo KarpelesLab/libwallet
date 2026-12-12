@@ -35,6 +35,25 @@
 
   var CONFIG = __LIBWALLET_CONFIG__;
 
+  // Secure-context gating (WSC 6.1). The wallet is not exposed to a page that
+  // is not a secure context (plain http, except localhost / loopback, which
+  // browsers already treat as secure): anyone on the network path could inject
+  // script into such a page and drive the provider. A host that opted in to
+  // insecure origins (Web3:setConfig {AllowInsecureOrigins}) sets
+  // allowInsecureOrigins, for LAN development. Web3:request enforces the same
+  // rule on its side. Older WebViews without isSecureContext fall back to the
+  // scheme and host.
+  var secure = window.isSecureContext;
+  if (typeof secure !== 'boolean') {
+    var h = window.location.hostname;
+    secure = window.location.protocol === 'https:' ||
+      h === 'localhost' || /\.localhost$/.test(h) ||
+      /^127\.\d+\.\d+\.\d+$/.test(h) || h === '[::1]' || h === '::1';
+  }
+  if (!secure && !CONFIG.allowInsecureOrigins) {
+    return;
+  }
+
   var bridgeChannel = window[CONFIG.bridge];
   if (!bridgeChannel || typeof bridgeChannel.postMessage !== 'function') {
     console.warn('[libwallet] host bridge "' + CONFIG.bridge +
