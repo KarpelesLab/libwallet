@@ -6,10 +6,13 @@
 //   nothing). Exported keys stay in a local variable and reach the DOM only when
 //   the user reveals them; secret inputs are cleared once a request is sent.
 // - Everything shown comes in through textContent / attributes, never innerHTML.
-// - Offline by default: no request here touches the network. The network toggle
-//   is plumbing for the transaction phase (see ONLINE_FEATURES).
+// - Offline by default. The transaction panes (tx-*.mjs) have online buttons
+//   (fetch coins, fill, broadcast, …) that work only once the user turns the
+//   network on, after a confirmation naming the hosts; nothing fetches on its own.
 // - The KeyTool session opens on load and closes (wiping its keys) on pagehide
 //   and on "Forget everything".
+
+import { MODCHAIN_HOST, customRpcHosts } from './tx-common.mjs';
 
 const $ = id => document.getElementById(id);
 function el(tag, className, text) {
@@ -72,24 +75,26 @@ function closeSession() {
 }
 
 // --- Network: offline by default ---------------------------------------------
-// Phase 1 has no request that uses the network, so the toggle stays disabled.
-// Phase 2 sets ONLINE_FEATURES, and every request that goes online first calls
-// requireOnline(): the user has to have turned the network on.
+// Every request that goes online first calls requireOnline(): the user has to
+// have turned the network on. The hosts the page may reach are the CSP's
+// connect-src (index.html), listed in tx-common.mjs.
 
-const ONLINE_FEATURES = false;
-const NET_HOST = 'rpc.modchain.net'; // the only host the page's CSP lets it reach
+const ONLINE_FEATURES = true;
 const net = { online: false };
+const netListeners = new Set();
 
 function setOnline(on) {
+  const was = net.online;
   net.online = !!on && ONLINE_FEATURES;
   $('netState').classList.toggle('online', net.online);
   $('netLabel').textContent = net.online
-    ? `Online — requests you start go to ${NET_HOST}`
+    ? 'Online — only the requests you start, to the node each pane names'
     : 'Offline — nothing leaves this page';
   $('netToggle').textContent = net.online ? 'Go offline' : 'Go online';
   $('netToggle').setAttribute('aria-pressed', String(net.online));
   $('netToggle').disabled = !ONLINE_FEATURES;
   $('netHint').hidden = ONLINE_FEATURES;
+  if (was !== net.online) for (const listener of netListeners) listener(net.online);
 }
 
 function requireOnline(what) {
@@ -98,9 +103,13 @@ function requireOnline(what) {
 
 async function toggleNetwork() {
   if (net.online) return setOnline(false);
+  const custom = customRpcHosts();
   const ok = await confirmAction(
-    `Going online lets this page send the requests you start (balances, coins, broadcasting) to ${NET_HOST}. ` +
-    'That server sees the addresses you look up together, and your IP address. Keys never leave the page.',
+    'Going online lets this page send the requests you start, when you press a button marked “online” ' +
+    `(coins, fees, nonce, blockhash, balances, broadcasting), to: ${MODCHAIN_HOST} for Bitcoin-family chains and Solana; ` +
+    'the chosen EVM chain’s public node (named in the EVM pane, e.g. api.mycryptoapi.com for Ethereum)' +
+    `${custom.length ? `; and the custom node${custom.length > 1 ? 's' : ''} you set: ${custom.join(', ')}` : ''}. ` +
+    'That node sees the addresses you ask about, together, and your IP address. Keys never leave the page.',
     'Go online', 'btn primary grow');
   if (ok) setOnline(true);
 }
@@ -831,13 +840,17 @@ async function verifyMessage() {
   result.hidden = false;
 }
 
-// --- Transactions (phase 2) ----------------------------------------------------
+// --- Transactions ----------------------------------------------------
 // Each chain pane has four slots (data-slot="form" | "review" | "output" |
-// "online"). Phase 2 sets a loader here, e.g. bitcoin: () => import('./tx-bitcoin.mjs'),
-// whose module exports mount(slots, api) and reset(). It is loaded the first time
-// its tab opens; reset() runs on "Forget everything".
+// "online"). TX_PANES maps a chain to its module, which exports mount(slots, api)
+// and reset(). It is loaded the first time its tab shows; reset() runs on
+// "Forget everything".
 
-const TX_PANES = { bitcoin: null, evm: null, solana: null };
+const TX_PANES = {
+  bitcoin: () => import('./tx-bitcoin.mjs'),
+  evm: () => import('./tx-evm.mjs'),
+  solana: () => import('./tx-solana.mjs'),
+};
 const txMounted = new Map(); // chain -> module
 
 const txApi = {
@@ -845,6 +858,7 @@ const txApi = {
   keys: () => keys,
   addresses: id => addrs.get(id) || [],
   onKeysChanged: listener => { keyListeners.add(listener); return () => keyListeners.delete(listener); },
+  onNetChanged: listener => { netListeners.add(listener); return () => netListeners.delete(listener); },
   refreshKeys,
 };
 
@@ -903,7 +917,9 @@ async function forgetAll() {
 // --- Wiring --------------------------------------------------------------------
 
 function wire() {
-  wireTabs($('mainTabs'));
+  wireTabs($('mainTabs'), tab => {
+    if (tab.id === 'tab-tx') mountTx($('txTabs').querySelector('[aria-selected="true"]').dataset.chain);
+  });
   wireTabs($('txTabs'), tab => mountTx(tab.dataset.chain));
 
   document.addEventListener('click', event => {

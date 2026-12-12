@@ -5,10 +5,13 @@
 <meta name="color-scheme" content="dark" />
 <meta name="referrer" content="no-referrer" />
 <!-- Private keys are typed here: only our own scripts run, no inline code or style, and
-     the page can reach nothing but itself and our RPC server (used only once online
-     features exist and the user turns them on). frame-ancestors can't be set from a
-     meta tag: keytool.mjs refuses to run framed. -->
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; connect-src 'self' https://rpc.modchain.net; base-uri 'none'; form-action 'none'; object-src 'none'" />
+     the page can reach nothing but itself, our RPC server (Bitcoin family, Solana), the
+     default public node of each EVM chain in the picker, and a node on this computer
+     (loopback) — and only when the user turns the network on and presses an online
+     button. Keep connect-src in step with ALLOWED_HOSTS in tx-common.mjs; a page can't
+     widen its own CSP, so other RPC hosts are refused (docs/keytool.md, "The web page").
+     frame-ancestors can't be set from a meta tag: keytool.mjs refuses to run framed. -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; connect-src 'self' https://rpc.modchain.net https://api.mycryptoapi.com https://mainnet.optimism.io https://mainnet.base.org https://arb1.arbitrum.io https://polygon.drpc.org https://bsc-dataseed1.bnbchain.org https://api.avax.network https://rpc.gnosischain.com https://rpc.linea.build https://rpc.scroll.io https://mainnet.era.zksync.io https://mainnet.unichain.org https://rpc.sepolia.org https://rpc.holesky.ethpandaops.io https://sepolia.base.org http://127.0.0.1:* http://localhost:* https://127.0.0.1:* https://localhost:*; base-uri 'none'; form-action 'none'; object-src 'none'" />
 <meta name="description" content="Import, inspect, convert and sign with private keys in your browser's memory only. Nothing is saved." />
 <title>Key tool · libwallet</title>
 <link rel="stylesheet" href="../styles.css" />
@@ -21,15 +24,15 @@
       <span class="kt-net-dot" aria-hidden="true"></span>
       <span id="netLabel">Offline — nothing leaves this page</span>
     </div>
-    <button class="btn subtle sm" id="netToggle" type="button" aria-pressed="false" aria-describedby="netHint" disabled>Go online</button>
+    <button class="btn subtle sm" id="netToggle" type="button" aria-pressed="false">Go online</button>
   </header>
-  <p class="kt-hint kt-net-hint" id="netHint">Nothing here uses the network yet. Balances and broadcasting arrive with transactions, and only when you turn them on.</p>
+  <p class="kt-hint kt-net-hint" id="netHint" hidden>Nothing here uses the network.</p>
 
   <section class="stack gap-12" aria-labelledby="ktTitle">
     <h1 class="title" id="ktTitle">Key tool</h1>
     <p class="subtitle">
       Bring private keys from other wallets, see every address they control, convert them to
-      other formats and sign with them. Keys are held in this page's memory only.
+      other formats, sign messages and build transactions with them. Keys are held in this page's memory only.
     </p>
     <div class="kt-terms">
       <p><strong>Nothing is saved.</strong> Keys stay in this tab's memory: no storage, no cookies, no server. Closing or reloading the tab forgets them.</p>
@@ -293,10 +296,9 @@
   </section>
 
   <!-- ══ TRANSACTIONS ══════════════════════════════════════════════════
-       Phase 2 fills each chain's pane: data-slot="form" (what to build),
+       tx-<chain>.mjs fills each chain's pane: data-slot="form" (what to build),
        "review" (the preview the engine returns), "output" (signed result,
-       PSBT, raw tx), "online" (opt-in fill / broadcast, behind the network
-       toggle). -->
+       PSBT, raw tx), "online" (the node, behind the network toggle). -->
   <section class="kt-panel stack gap-18" id="panel-tx" role="tabpanel" aria-labelledby="tab-tx" hidden>
     <div class="segmented kt-modes" role="tablist" aria-label="Chain" id="txTabs">
       <button type="button" role="tab" id="txtab-bitcoin" aria-controls="txBitcoin" aria-selected="true" class="on" data-chain="bitcoin">Bitcoin</button>
@@ -305,8 +307,8 @@
     </div>
 
     <section class="kt-card stack gap-14" id="txBitcoin" data-tx-pane="bitcoin" role="tabpanel" aria-labelledby="txtab-bitcoin">
-      <h2 class="kt-h2">Bitcoin transactions <span class="kt-soon">Coming next</span></h2>
-      <p class="kt-note">Spend coins held by any of your keys here: plan the inputs and outputs, review exactly what each key signs, then sign or export a PSBT. Looking up coins and broadcasting will be optional and need the network turned on.</p>
+      <h2 class="kt-h2">Bitcoin-family transactions</h2>
+      <p class="kt-note">Spend coins of any of your keys here, several keys in one transaction if you like: choose the coins, recipients, fee and change, review exactly what each key signs, then sign or export a PSBT. Fetching coins and broadcasting are optional and need the network turned on.</p>
       <div class="kt-slot" id="txBitcoinForm" data-slot="form"></div>
       <div class="kt-slot" id="txBitcoinReview" data-slot="review"></div>
       <div class="kt-slot" id="txBitcoinOutput" data-slot="output"></div>
@@ -314,8 +316,8 @@
     </section>
 
     <section class="kt-card stack gap-14" id="txEvm" data-tx-pane="evm" role="tabpanel" aria-labelledby="txtab-evm" hidden>
-      <h2 class="kt-h2">EVM transactions <span class="kt-soon">Coming next</span></h2>
-      <p class="kt-note">Build a transfer or contract call for any EVM chain, review it, and sign it offline. Filling in the nonce and fees and broadcasting will be optional and need the network turned on.</p>
+      <h2 class="kt-h2">EVM transactions</h2>
+      <p class="kt-note">Build a transfer or contract call for any EVM chain, review it, and sign it offline. Filling in the nonce and fees and broadcasting are optional and need the network turned on.</p>
       <div class="kt-slot" id="txEvmForm" data-slot="form"></div>
       <div class="kt-slot" id="txEvmReview" data-slot="review"></div>
       <div class="kt-slot" id="txEvmOutput" data-slot="output"></div>
@@ -323,8 +325,8 @@
     </section>
 
     <section class="kt-card stack gap-14" id="txSolana" data-tx-pane="solana" role="tabpanel" aria-labelledby="txtab-solana" hidden>
-      <h2 class="kt-h2">Solana transactions <span class="kt-soon">Coming next</span></h2>
-      <p class="kt-note">Build a transfer, review it and sign it offline. Fetching a recent blockhash and broadcasting will be optional and need the network turned on.</p>
+      <h2 class="kt-h2">Solana transactions</h2>
+      <p class="kt-note">Build transfers, token transfers and other instructions, review them and sign offline, fully or partly. Fetching a blockhash, simulating and sending are optional and need the network turned on.</p>
       <div class="kt-slot" id="txSolanaForm" data-slot="form"></div>
       <div class="kt-slot" id="txSolanaReview" data-slot="review"></div>
       <div class="kt-slot" id="txSolanaOutput" data-slot="output"></div>
