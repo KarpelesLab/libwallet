@@ -212,6 +212,23 @@ New `KeyTool:*` actions are one line each in
 `rust/src/handlers/keytool.rs`'s `route`, which is `async` and wired for both
 native and wasm.
 
+## The web page
+
+`web/keytool/` (linked from the wallet's onboarding screen and dashboard)
+is the browser front end: a standalone page that shares nothing with the
+wallet's vault. It opens a session on load and closes it on `pagehide` and
+on "Forget everything"; it stores nothing, runs under a strict CSP
+(`connect-src 'self' https://rpc.modchain.net`, no inline code or style),
+refuses to run framed, and is offline by default: the network toggle in its
+header stays disabled until a feature needs it.
+
+Transactions plug in per chain: each pane in `index.html` (`data-tx-pane`
+`bitcoin` / `evm` / `solana`) has four empty slots (`data-slot` `form`,
+`review`, `output`, `online`), and `TX_PANES` in `keytool.mjs` maps a chain
+to a lazily imported module exporting `mount(slots, api)` and `reset()`.
+`api` gives `call`, `kt`, `keys()`, `addresses(id)`, `onKeysChanged`,
+`refreshKeys`, `net` and `requireOnline(what)`.
+
 ## Not supported
 
 - Watch-only entries (an address, a public key or an xpub without the
