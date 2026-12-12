@@ -116,6 +116,47 @@ ChainId?}` still builds, signs and broadcasts in one call. It accepts the same
 `Inputs`, `Exclude` and `ConfirmedOnly`. `Transaction:signAndSend` honours a
 `bitcoin_transfer`'s `utxos` (and `excludeUtxos`) the same way.
 
+## Single-key accounts (an imported private key)
+
+A wallet imported with `Wallet:importPrivateKey` from a `secp256k1` key
+(hex, WIF, keystore…) has no HD tree of its own: the import draws a random
+chain code. Its Bitcoin account (index 0) is therefore a **single-key**
+account: every call above works on that one key and its own addresses, with
+no HD derivation.
+
+- Its coins are looked for at the key's P2WPKH, P2SH-P2WPKH and P2PKH
+  addresses (P2PKH only on Bitcoin Cash, Dogecoin and Zcash; no P2SH-P2WPKH
+  on Monacoin). `Account:utxos` lists them with `"path": "m"` and the
+  `script` and `address` each is at; the balance is their sum.
+- The address shown is the key's **primary** one: P2WPKH, unless the account
+  was created with `Script` (`p2wpkh`, `p2wpkh-p2sh` or `p2pkh`), e.g. the
+  prefix of an Electrum WIF (`p2pkh:K…`). It is the address
+  `Wallet:inspectPrivateKey` reports for that kind:
+
+  ```json
+  { "Wallet": "<wallet>", "Type": "bitcoin", "Index": 0, "Script": "p2pkh" }
+  ```
+
+- A plan spends coins of every kind of the key in one transaction. Its change
+  returns to the primary address, marked `"path": "m"`; when signing, such an
+  output must be one of the key's own addresses. A P2PKH input needs its
+  previous transaction (`PrevTxs`) like any legacy input: the node's, or the
+  host's when it supplies the coins.
+- An HD `path` (`m/0/3`) on one of its coins is refused, and so are the
+  calls that only make sense below a chain code: `Account:xpub`, transaction
+  history, and signing a raw transaction (`mpurse_signRawTransaction`).
+- `Account:addressFormats`, `nextAddress` and `allAddresses` report the key's
+  own addresses (path `m`).
+- Coins at the **uncompressed** P2PKH address of an uncompressed WIF stay out
+  of reach: the wallet signs with the compressed key.
+
+The account records that it is single-key itself (it has no chain code), so
+it stays so once its wallet is promoted to an MPC committee, and a backup
+restores it as it was. Further Bitcoin accounts of such a wallet (index 1 on),
+and every account of a mnemonic or MPC wallet, are HD as before. A Bitcoin
+account made on such a wallet before single-key accounts existed keeps its HD
+behaviour; delete it and create it again to reach the key's own coins.
+
 ## Hardware wallets
 
 `Account:prepareTransaction` works for a hardware wallet's account too, with

@@ -54,6 +54,13 @@ class AccountApi {
   /// `'ledger'` (the default, `m/44'/128'/i'/0/0`) or `'trezor'`
   /// (`m/44'/128'/i'`), so the same phrase opens the same Monero wallet as on
   /// that device.
+  ///
+  /// The `bitcoin` account (index 0) of a wallet imported from a `secp256k1`
+  /// private key is a single-key account: it lists and spends the coins at
+  /// the key's own P2WPKH, P2SH-P2WPKH and P2PKH addresses, with no HD
+  /// children. [script] (`'p2wpkh'`, the default, `'p2wpkh-p2sh'` or
+  /// `'p2pkh'`, e.g. an Electrum WIF's prefix) picks the address it shows
+  /// and returns change to; it is refused for any other account.
   Future<Account> create({
     required String name,
     required String wallet,
@@ -61,6 +68,7 @@ class AccountApi {
     int? index,
     List<Map<String, dynamic>>? keys,
     String? derivation,
+    String? script,
   }) async {
     final data = await _conn.request('Account', 'POST', {
       'Name': name,
@@ -69,6 +77,7 @@ class AccountApi {
       if (index != null) 'Index': index,
       if (keys != null) 'Keys': keys,
       if (derivation != null) 'Derivation': derivation,
+      if (script != null) 'Script': script,
     });
     return Account.fromJson(data as Map<String, dynamic>);
   }

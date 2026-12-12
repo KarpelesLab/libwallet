@@ -25,6 +25,23 @@
   (`PrivateKeyInspection`). An uncompressed WIF is flagged: the imported
   wallet signs with the compressed key, so Bitcoin at the uncompressed
   address is not reachable from it.
+- **Bitcoin for a wallet imported from a private key.** The `bitcoin`
+  account (index 0) of a `secp256k1` `importPrivateKey` wallet is now a
+  single-key account: `listUTXOs`, the balance, `maxSendable`,
+  `prepareTransaction` and the sends find and spend the coins at the key's
+  own P2WPKH, P2SH-P2WPKH and P2PKH addresses (P2PKH inputs checked against
+  their previous transactions, as for any legacy input), and the change goes
+  back to the key's address. Before, they looked only at HD children below
+  a random chain code, so the key's own coins were never found.
+  `accounts.create(script: …)` (`'p2wpkh'` by default, `'p2wpkh-p2sh'` or
+  `'p2pkh'`, e.g. an Electrum WIF's prefix) picks the address shown and the
+  change address; it matches what `inspectPrivateKey` reports. Such an
+  account has no chain code: its coins and change carry the path `m`, and
+  `xpub` (and the HD-only calls built on it, such as transaction history and
+  raw-transaction signing) are refused for it. **(change)** A Bitcoin account
+  created before this release on such a wallet keeps its old (HD) behaviour;
+  delete it and create it again to get the key's own coins. Uncompressed
+  P2PKH coins remain out of reach, as before.
 
 ## 0.5.16
 
