@@ -11,6 +11,19 @@
   Solana); export as hex, WIF, Solana keypair or an Ethereum keystore; sign
   and verify messages (EIP-191, Bitcoin signed message, BIP-322, Solana).
   Nothing is written to storage. See `docs/keytool.md`.
+- **KeyTool transactions.** `KeyToolSession` builds and signs transactions
+  with held keys: Bitcoin family (`btcPlan` with inputs of several keys,
+  `btcSign`, `btcPsbtSign`, `btcPreview`, `btcUtxos`; change must be named,
+  outputs shuffled by default, anti-fee-sniping locktime), EVM (`evmSign`,
+  `evmPrepare`, `evmFill`, `evmBalance`; legacy, EIP-2930, EIP-1559, ABI and
+  ERC-20 calls) and Solana (`solBuild` with several signers, `solSign`).
+  `KeyToolApi` adds the session-less steps: EVM prepare / attach an external
+  signature / preview / broadcast / balance, Solana add signatures / inspect
+  / prepare / simulate / send, Bitcoin PSBT export / combine / finalize /
+  extract, preview, fee rate, broadcast. Each takes and returns the engines'
+  JSON maps. Offline unless an online call or flag is used; an online call
+  shows the node your addresses and IP. `signMessage` / `verifyMessage`
+  take the `eip712` scheme (typed data). See `docs/keytool.md`.
 - **Import more private-key formats.** `WalletApi.importPrivateKey` also
   takes a raw 32-byte key as base64 / base64url or (for `secp256k1` too) a
   JSON byte array, an Electrum script-typed WIF (`p2wpkh:…`, `p2pkh:…`,

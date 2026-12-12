@@ -38,8 +38,8 @@ class KeyToolApi {
     return KeyToolSession._(_conn, data['Session'] as String);
   }
 
-  /// Check a signature (no session needed). [scheme]: `evm`, `bitcoin`,
-  /// `bip322` or `solana`. [messageEncoding]: `utf8` (default), `hex` or
+  /// Check a signature (no session needed). [scheme]: `evm`, `eip712`,
+  /// `bitcoin`, `bip322` or `solana`. [messageEncoding]: `utf8` (default), `hex` or
   /// `base64`. [chain]: the Bitcoin-family chain (inferred from the address
   /// when omitted).
   Future<KeyToolVerification> verifyMessage({
@@ -60,6 +60,97 @@ class KeyToolApi {
     });
     return KeyToolVerification.fromJson(Map<String, dynamic>.from(data as Map));
   }
+
+  // ── Transactions without a session ──────────────────────────────────────
+  //
+  // These pass the engines' JSON through (see `docs/keytool.md`,
+  // "Transactions"). Each is offline unless documented online; an online
+  // call shows the node your addresses and IP. [rpc] defaults to the
+  // documented endpoint of the chain.
+
+  Future<Map<String, dynamic>> _tx(String action, Map<String, dynamic> params) async =>
+      Map<String, dynamic>.from(await _conn.request('KeyTool:$action', 'POST', params) as Map);
+
+  /// EVM: the unsigned transaction and the hash an external signer signs,
+  /// for [tx] (the engine's spec; `key` may be left out). [fill]: online.
+  Future<Map<String, dynamic>> evmPrepare(Map<String, dynamic> tx, {bool fill = false, String? rpc}) =>
+      _tx('evmPrepare', {'Tx': tx, if (fill) 'Fill': true, if (rpc != null) 'Rpc': rpc});
+
+  /// EVM: put an external signer's hex [signature] (`r‖s‖v` or `r‖s`) on [tx].
+  Future<Map<String, dynamic>> evmAttachSignature(Map<String, dynamic> tx, String signature, {String? from}) =>
+      _tx('evmAttachSignature', {'Tx': tx, 'Signature': signature, if (from != null) 'From': from});
+
+  /// EVM: explain a [raw] transaction or a [tx] spec.
+  Future<Map<String, dynamic>> evmPreview({String? raw, Map<String, dynamic>? tx, String? balance, List<String>? signatures}) =>
+      _tx('evmPreview', {
+        if (raw != null) 'Raw': raw,
+        if (tx != null) 'Tx': tx,
+        if (balance != null) 'Balance': balance,
+        if (signatures != null) 'Signatures': signatures,
+      });
+
+  /// EVM, online: send a signed [raw] transaction. Returns `{Hash, ChainId, Rpc}`.
+  Future<Map<String, dynamic>> evmBroadcast(String raw, {int? chainId, String? rpc}) =>
+      _tx('evmBroadcast', {'Raw': raw, if (chainId != null) 'ChainId': chainId, if (rpc != null) 'Rpc': rpc});
+
+  /// EVM, online: the native balance of [address].
+  Future<Map<String, dynamic>> evmBalance(String address, int chainId, {String? rpc}) =>
+      _tx('evmBalance', {'Address': address, 'ChainId': chainId, if (rpc != null) 'Rpc': rpc});
+
+  /// Solana: splice signatures made elsewhere (`{'Pubkey', 'Signature'}`)
+  /// into [transaction] (base64 or base58).
+  Future<Map<String, dynamic>> solAddSignatures(String transaction, List<Map<String, String>> signatures) =>
+      _tx('solAddSignatures', {'Transaction': transaction, 'Signatures': signatures});
+
+  /// Solana: decode a transaction or message for review.
+  Future<Map<String, dynamic>> solInspect(String transaction) => _tx('solInspect', {'Transaction': transaction});
+
+  /// Solana, online: fill in the blockhash / nonce value, rents and token
+  /// decimals of [tx]. Returns `{Tx, Notes, Rpc}`.
+  Future<Map<String, dynamic>> solPrepare(Map<String, dynamic> tx, {String? rpc}) =>
+      _tx('solPrepare', {'Tx': tx, if (rpc != null) 'Rpc': rpc});
+
+  /// Solana, online: simulate [transaction]. Returns `{Simulation, Fee, Rpc}`.
+  Future<Map<String, dynamic>> solSimulate(String transaction, {bool sigVerify = false, String? rpc}) =>
+      _tx('solSimulate', {'Transaction': transaction, if (sigVerify) 'SigVerify': true, if (rpc != null) 'Rpc': rpc});
+
+  /// Solana, online: send a fully signed [transaction]. Returns `{Signature, Rpc}`.
+  Future<Map<String, dynamic>> solSend(String transaction, {String? rpc}) =>
+      _tx('solSend', {'Transaction': transaction, if (rpc != null) 'Rpc': rpc});
+
+  /// Bitcoin: a plan as an unsigned PSBT (`{Psbt, PsbtHex}`). [online]
+  /// adds every input's previous transaction.
+  Future<Map<String, dynamic>> btcPsbt(Map<String, dynamic> plan, {bool online = false, String? rpc}) =>
+      _tx('btcPsbt', {'Plan': plan, if (online) 'Online': true, if (rpc != null) 'Rpc': rpc});
+
+  /// Bitcoin: the union of PSBTs of one transaction.
+  Future<Map<String, dynamic>> btcPsbtCombine(List<String> psbts) => _tx('btcPsbtCombine', {'Psbts': psbts});
+
+  /// Bitcoin: finalize what has its signatures; [extract] also returns the
+  /// network transaction as `Signed`.
+  Future<Map<String, dynamic>> btcPsbtFinalize(String psbt, {bool extract = false}) =>
+      _tx('btcPsbtFinalize', {'Psbt': psbt, if (extract) 'Extract': true});
+
+  /// Bitcoin: the network transaction of a finalized PSBT (`{Signed}`).
+  Future<Map<String, dynamic>> btcPsbtExtract(String psbt) => _tx('btcPsbtExtract', {'Psbt': psbt});
+
+  /// Bitcoin: what a [raw] transaction or [psbt] does (no held keys known).
+  Future<Map<String, dynamic>> btcPreview(String chainId, {String? raw, String? psbt, Map<String, String>? prevTxs}) =>
+      _tx('btcPreview', {
+        'ChainId': chainId,
+        if (raw != null) 'Raw': raw,
+        if (psbt != null) 'Psbt': psbt,
+        if (prevTxs != null) 'PrevTxs': prevTxs,
+      });
+
+  /// Bitcoin, online: the node's fee estimate. [priority]: `low`,
+  /// `medium` (default) or `high`. Returns `{FeeRate, Target, Rpc}`.
+  Future<Map<String, dynamic>> btcFeeRate(String chainId, {String? priority, String? rpc}) =>
+      _tx('btcFeeRate', {'ChainId': chainId, if (priority != null) 'Priority': priority, if (rpc != null) 'Rpc': rpc});
+
+  /// Bitcoin, online: send a signed [raw] transaction. Returns `{Txid, Rpc}`.
+  Future<Map<String, dynamic>> btcBroadcast(String chainId, String raw, {String? rpc}) =>
+      _tx('btcBroadcast', {'ChainId': chainId, 'Raw': raw, if (rpc != null) 'Rpc': rpc});
 }
 
 /// An open KeyTool session.
@@ -198,8 +289,9 @@ class KeyToolSession {
   }
 
   /// Sign [message] with [key], or with the key behind [address] (which also
-  /// picks the chain and address type). [scheme]: `evm`, `bitcoin`, `bip322`
-  /// or `solana`.
+  /// picks the chain and address type). [scheme]: `evm` (EIP-191),
+  /// `eip712` ([message] is the typed-data JSON), `bitcoin`, `bip322` or
+  /// `solana`.
   Future<KeyToolSignature> signMessage({
     required String scheme,
     required String message,
@@ -218,6 +310,134 @@ class KeyToolSession {
         if (chain != null) 'Chain': chain,
         if (kind != null) 'Kind': kind,
       }));
+
+  // ── Transactions with held keys ────────────────────────────────────────
+  //
+  // These pass the engines' JSON through (see `docs/keytool.md`,
+  // "Transactions"). Keys are named by id or by one of their addresses.
+  // Offline unless an online flag is set; an online call shows the node
+  // your addresses and IP. [rpc] defaults to the chain's documented
+  // endpoint.
+
+  /// Bitcoin: plan a transaction (`Tx` is the engine's plan request; coins
+  /// may belong to several held keys). [tx] must name its `Change` (a held
+  /// key `{'key', 'script'}`, an address or `'none'`). [order]: `random`
+  /// (default), `bip69` or `as-given`. [height] sets the locktime against
+  /// fee sniping; [online] lists the coins of [from], estimates the fee rate
+  /// and reads the height. Returns `{Plan, Preview, Height?, Rpc?}`.
+  Future<Map<String, dynamic>> btcPlan(
+    Map<String, dynamic> tx, {
+    String? order,
+    bool? antiFeeSniping,
+    int? height,
+    bool online = false,
+    List<String>? from,
+    String? priority,
+    int? spacingMs,
+    String? rpc,
+  }) =>
+      _call('btcPlan', {
+        'Tx': tx,
+        if (order != null) 'Order': order,
+        if (antiFeeSniping != null) 'AntiFeeSniping': antiFeeSniping,
+        if (height != null) 'Height': height,
+        if (online) 'Online': true,
+        if (from != null) 'From': from,
+        if (priority != null) 'Priority': priority,
+        if (spacingMs != null) 'SpacingMs': spacingMs,
+        if (rpc != null) 'Rpc': rpc,
+      });
+
+  /// Bitcoin: sign a [plan] with the held keys its inputs name. [online]
+  /// fetches legacy inputs' previous transactions; [broadcast] sends it.
+  /// Returns `{Signed: {Raw, Txid, …}, Preview, Plan, Txid?, Rpc?}`.
+  Future<Map<String, dynamic>> btcSign(Map<String, dynamic> plan, {bool online = false, bool broadcast = false, String? rpc}) =>
+      _call('btcSign', {'Plan': plan, if (online) 'Online': true, if (broadcast) 'Broadcast': true, if (rpc != null) 'Rpc': rpc});
+
+  /// Bitcoin: sign what held keys can of any [psbt] (base64 or hex);
+  /// [keys] defaults to every held secp256k1 key.
+  Future<Map<String, dynamic>> btcPsbtSign(String psbt, {List<String>? keys, List<String>? allowSighash, String? chainId}) =>
+      _call('btcPsbtSign', {
+        'Psbt': psbt,
+        if (keys != null) 'Keys': keys,
+        if (allowSighash != null) 'AllowSighash': allowSighash,
+        if (chainId != null) 'ChainId': chainId,
+      });
+
+  /// Bitcoin: preview a [plan], [raw] transaction or [psbt], naming the held
+  /// keys involved.
+  Future<Map<String, dynamic>> btcPreview(String chainId, {Map<String, dynamic>? plan, String? raw, String? psbt, Map<String, String>? prevTxs}) =>
+      _call('btcPreview', {
+        'ChainId': chainId,
+        if (plan != null) 'Plan': plan,
+        if (raw != null) 'Raw': raw,
+        if (psbt != null) 'Psbt': psbt,
+        if (prevTxs != null) 'PrevTxs': prevTxs,
+      });
+
+  /// Bitcoin, online: the coins of [from] (key ids or addresses). One node
+  /// sees them all; [spacingMs] asks each address on its own, spaced out.
+  Future<Map<String, dynamic>> btcUtxos(String chainId, List<String> from, {int? spacingMs, String? rpc}) =>
+      _call('btcUtxos', {'ChainId': chainId, 'From': from, if (spacingMs != null) 'SpacingMs': spacingMs, if (rpc != null) 'Rpc': rpc});
+
+  /// EVM: build and sign [tx] (the engine's spec; `key` is a key id or
+  /// address). [fill] completes it from the node first; [broadcast] sends
+  /// it. Returns `{Signed: {raw, hash, from, …}, Preview, Tx, …}`.
+  Future<Map<String, dynamic>> evmSign(
+    Map<String, dynamic> tx, {
+    bool fill = false,
+    bool broadcast = false,
+    String? rpc,
+    String? balance,
+    List<String>? signatures,
+  }) =>
+      _call('evmSign', {
+        'Tx': tx,
+        if (fill) 'Fill': true,
+        if (broadcast) 'Broadcast': true,
+        if (rpc != null) 'Rpc': rpc,
+        if (balance != null) 'Balance': balance,
+        if (signatures != null) 'Signatures': signatures,
+      });
+
+  /// EVM: the unsigned transaction and signing hash, the sender taken from
+  /// a held key. [fill]: online.
+  Future<Map<String, dynamic>> evmPrepare(Map<String, dynamic> tx, {bool fill = false, String? rpc}) =>
+      _call('evmPrepare', {'Tx': tx, if (fill) 'Fill': true, if (rpc != null) 'Rpc': rpc});
+
+  /// EVM, online: complete [tx] from the node (nonce, fees, gas, ERC-20
+  /// decimals) without signing. Returns `{Tx, From, Balance, Filled, Rpc, Preview}`.
+  Future<Map<String, dynamic>> evmFill(Map<String, dynamic> tx, {String? rpc}) =>
+      _call('evmFill', {'Tx': tx, if (rpc != null) 'Rpc': rpc});
+
+  /// EVM, online: the native balance of held [key] (id or address).
+  Future<Map<String, dynamic>> evmBalance(String key, int chainId, {String? rpc}) =>
+      _call('evmBalance', {'Key': key, 'ChainId': chainId, if (rpc != null) 'Rpc': rpc});
+
+  /// Solana: compile [tx] and sign it with [signers] (ids or addresses;
+  /// null: every held key the message needs; empty: none). [prepare],
+  /// [simulate] and [send] are online. Returns `{Transaction, Tx, …}`.
+  Future<Map<String, dynamic>> solBuild(
+    Map<String, dynamic> tx, {
+    List<String>? signers,
+    bool prepare = false,
+    bool simulate = false,
+    bool send = false,
+    String? rpc,
+  }) =>
+      _call('solBuild', {
+        'Tx': tx,
+        if (signers != null) 'Signers': signers,
+        if (prepare) 'Prepare': true,
+        if (simulate) 'Simulate': true,
+        if (send) 'Send': true,
+        if (rpc != null) 'Rpc': rpc,
+      });
+
+  /// Solana: sign an existing [transaction] or message (base64 / base58)
+  /// with held keys. Returns `{Transaction}`.
+  Future<Map<String, dynamic>> solSign(String transaction, {List<String>? signers}) =>
+      _call('solSign', {'Transaction': transaction, if (signers != null) 'Signers': signers});
 
   /// Close the session: every key's secret is wiped.
   Future<bool> close() async =>
