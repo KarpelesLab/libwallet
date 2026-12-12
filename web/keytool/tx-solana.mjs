@@ -2,8 +2,10 @@
 // payer (any held Ed25519 key, or someone else), a list of instructions to
 // add, remove and reorder, a recent blockhash or a durable nonce; build a
 // signed or partly signed transaction, sign an existing one, add signatures
-// made elsewhere, inspect anything. Prepare, simulate and send are online and
-// only run when pressed.
+// made elsewhere, inspect anything. Legacy or v0 messages; a v0 message loads
+// accounts from address lookup tables, whose addresses are pasted or fetched.
+// Prepare, simulate, send and fetching a table are online and only run when
+// pressed.
 
 import {
   MODCHAIN_HOST, toBase, fromBase, group, el, button, input, textarea, select, setOptions, checkbox, field, row, stack,
@@ -76,9 +78,31 @@ export function instructionSpec(ix, n) {
 }
 
 /**
+ * Lookup tables of the form, [{account, addresses: text, one per line}] → the
+ * spec's addressLookupTables. `forPrepare` leaves out empty address lists
+ * (prepare fetches them).
+ */
+export function tablesSpec(tables, { forPrepare = false } = {}) {
+  const seen = new Set();
+  return (tables || []).map((tb, i) => {
+    const at = `Lookup table ${i + 1}`;
+    const account = t(tb.account);
+    if (!account) throw new Error(`${at}: the table address is empty.`);
+    if (seen.has(account)) throw new Error(`${at}: ${account} is listed twice.`);
+    seen.add(account);
+    const addresses = lines(tb.addresses).map(l => l.trim()).filter(Boolean);
+    if (addresses.length > 256) throw new Error(`${at}: ${addresses.length} addresses (a table holds at most 256).`);
+    if (addresses.length) return { account, addresses };
+    if (forPrepare) return { account };
+    throw new Error(`${at}: the addresses are empty: paste them (one per line, index 0 first), or fetch them online.`);
+  });
+}
+
+/**
  * The engine's message spec for a form state:
  * {feePayer, blockhashMode: recent|nonce, recentBlockhash, nonce: {account, authority, value},
- *  instructions: [{type, …}]}. `forPrepare` allows a missing blockhash / nonce value.
+ *  version: legacy|v0, tables: [{account, addresses}], instructions: [{type, …}]}.
+ * `forPrepare` allows a missing blockhash / nonce value / table addresses.
  */
 export function solSpec(s, { forPrepare = false } = {}) {
   const spec = { feePayer: need(s.feePayer, 'Fee payer'), instructions: [] };
@@ -90,6 +114,11 @@ export function solSpec(s, { forPrepare = false } = {}) {
   else if (!forPrepare) throw new Error('Recent blockhash is empty: enter one, or fetch it online.');
   spec.instructions = s.instructions.map((ix, i) => instructionSpec(ix, i + 1));
   if (!spec.instructions.length) throw new Error('Add at least one instruction.');
+  if (s.version === 'v0') {
+    spec.version = 'v0';
+    const tables = tablesSpec(s.tables, { forPrepare });
+    if (tables.length) spec.addressLookupTables = tables;
+  }
   return spec;
 }
 
@@ -147,6 +176,17 @@ function build() {
   ui.addType.setAttribute('aria-label', 'Instruction to add');
   form.append(stack(12, subhead('Instructions'), ui.ixList, adder));
 
+  // Message version and lookup tables
+  ui.version = select([['legacy', 'Legacy'], ['v0', 'v0 (address lookup tables)']], { value: 'legacy' });
+  ui.version.addEventListener('change', versionChanged);
+  ui.tables = [];
+  ui.tableList = el('ol', 'kt-ix-list');
+  ui.tableAdd = button('btn ghost sm', 'Add a lookup table', () => addTable());
+  ui.v0Box = stack(12,
+    note('Signers, the fee payer and programs stay in the message; every other account a table holds is loaded from the first table that has it. A table with none of them is left out.'),
+    ui.tableList, ui.tableAdd);
+  form.append(stack(12, subhead('Message'), field('Format', ui.version), ui.v0Box));
+
   // Blockhash / nonce
   ui.bhMode = select([['recent', 'Recent blockhash (expires in about a minute)'], ['nonce', 'Durable nonce (never expires)']], { value: 'recent' });
   ui.blockhash = input({ mono: true, placeholder: 'base58' });
@@ -160,10 +200,10 @@ function build() {
     field('Nonce account', ui.nonceAccount), field('Nonce authority', ui.nonceAuthority), field('Nonce value', ui.nonceValue));
   ui.bhMode.addEventListener('change', bhChanged);
   ui.prepErr = errorLine();
-  ui.prepBtn = button('btn ghost sm', 'Fetch the blockhash, nonce and token details (online)', prepare);
+  ui.prepBtn = button('btn ghost sm', 'Fetch the blockhash, nonce, token details and empty lookup tables (online)', prepare);
   ui.prepOut = el('div', 'stack gap-6');
   form.append(stack(12, subhead('Blockhash'), field('Anchor', ui.bhMode), ui.bhRecent, ui.bhNonce,
-    hint('Online, the node fills what is empty: the blockhash or nonce value, rents and each token’s decimals and program. It sees every address in the transaction.'),
+    hint('Online, the node fills what is empty: the blockhash or nonce value, rents, each token’s decimals and program, and (v0) the addresses of lookup tables. It sees every address in the transaction.'),
     ui.prepBtn, ui.prepErr, ui.prepOut));
 
   // Signers
@@ -189,8 +229,56 @@ function build() {
 
   refreshKeys();
   bhChanged();
+  versionChanged();
   ui.signKeys.hidden = true;
   addInstruction('transfer');
+}
+
+function versionChanged() {
+  ui.v0Box.hidden = ui.version.value !== 'v0';
+}
+
+// --- Lookup tables ---------------------------------------------------------------------------
+
+function addTable() {
+  const card = el('li', 'kt-ix');
+  const entry = { card };
+  const head = el('div', 'kt-ix-head');
+  const remove = button('copy', 'Remove', () => { ui.tables = ui.tables.filter(x => x !== entry); card.remove(); });
+  const btns = el('div', 'kt-addr-btns');
+  btns.append(remove);
+  head.append(el('strong', '', 'Lookup table'), btns);
+  entry.account = input({ mono: true, placeholder: 'Table address (base58)' });
+  entry.addresses = textarea({ rows: 4, placeholder: 'The table’s addresses, one per line, index 0 first' });
+  const err = errorLine();
+  entry.info = hint('');
+  const fetchBtn = button('btn ghost sm', 'Fetch the addresses (online)', () => busy(fetchBtn, 'Asking the node…', err, () => fetchTable(entry)));
+  card.append(head, field('Table', entry.account), field('Addresses', entry.addresses, 'Empty: Fetch, or the online fill above, reads them from the node.'), fetchBtn, err, entry.info);
+  entry.read = () => ({ account: entry.account.value, addresses: entry.addresses.value });
+  ui.tables.push(entry);
+  ui.tableList.append(card);
+  return entry;
+}
+
+async function fetchTable(entry) {
+  const Account = entry.account.value.trim();
+  if (!Account) throw new Error('Enter the table address first.');
+  const params = { Account, ...ui.rpc.params() };
+  api.requireOnline('Fetching the lookup table');
+  const r = await api.call('KeyTool:solLookupTable', params);
+  const tb = r.Table;
+  entry.addresses.value = tb.addresses.join('\n');
+  const state = tb.active ? 'active' : `being deactivated since slot ${tb.deactivationSlot}`;
+  const auth = tb.authority ? `authority ${tb.authority}` : 'frozen (no authority)';
+  entry.info.textContent = `${tb.addresses.length} addresses · ${state} · ${auth}`;
+  entry.info.className = tb.active ? 'kt-hint' : 'kt-hint bad';
+}
+
+/** Tables with addresses, to resolve a v0 message's lookups when inspecting or signing. */
+function knownTables() {
+  if (ui.version.value !== 'v0') return {};
+  const tables = ui.tables.map(x => x.read()).filter(x => t(x.account) && t(x.addresses));
+  return tables.length ? { AddressLookupTables: tablesSpec(tables) } : {};
 }
 
 function bhChanged() {
@@ -322,6 +410,8 @@ function readState() {
   return {
     feePayer: ui.payer.value === 'other' ? ui.payerOther.value : ui.payer.value,
     blockhashMode: ui.bhMode.value,
+    version: ui.version.value,
+    tables: ui.tables.map(x => x.read()),
     recentBlockhash: ui.blockhash.value,
     nonce: { account: ui.nonceAccount.value, authority: ui.nonceAuthority.value, value: ui.nonceValue.value },
     instructions: ui.list.map(x => x.read()),
@@ -346,6 +436,11 @@ async function prepare() {
     const r = await api.call('KeyTool:solPrepare', params);
     if (r.Tx.recentBlockhash) ui.blockhash.value = r.Tx.recentBlockhash;
     if (r.Tx.nonce?.value) ui.nonceValue.value = r.Tx.nonce.value;
+    // Lookup table addresses, by position.
+    (r.Tx.addressLookupTables || []).forEach((tb, i) => {
+      const entry = ui.tables[i];
+      if (entry && entry.account.value.trim() === tb.account && tb.addresses && !entry.addresses.value.trim()) entry.addresses.value = tb.addresses.join('\n');
+    });
     // Token decimals and programs, by position.
     r.Tx.instructions.forEach((ix, i) => {
       const entry = ui.list[i];
@@ -411,6 +506,7 @@ function previewNode(p) {
     ['Compute units', p.fee ? `${group(p.fee.computeUnitLimit)}${p.fee.computeUnitLimitIsDefault ? ' (default)' : ''} at ${group(p.fee.computeUnitPrice)} µlamports` : ''],
     ['Size', p.size ? `${p.size} bytes of 1232` : ''],
     ['Message', String(p.version)],
+    ['Lookup tables', (p.addressLookupTables || []).map(l => `${l.account} (${l.writable.length} writable, ${l.readonly.length} read-only${l.resolved ? '' : ', not resolved'})`).join('; ')],
   ]));
   const ol = el('ol', 'kt-io');
   for (const ix of p.instructions || []) {
@@ -477,7 +573,7 @@ function buildTools() {
   ui.toolOut = el('div', 'stack gap-12');
   const b = (text, run) => { const x = button('btn ghost sm', text, () => busy(x, `${text}…`, ui.toolErr, run)); return x; };
   d.append(stack(12,
-    field('Transaction', ui.existing, 'Filled in by Build. Signing uses the “Sign with” choice above.'),
+    field('Transaction', ui.existing, 'Filled in by Build. Signing uses the “Sign with” choice above; with v0 chosen, the lookup tables above resolve looked-up accounts.'),
     buttons(b('Inspect', inspect), b('Sign with keys here', signExisting)),
     subhead('Signatures made elsewhere'),
     ui.sigRows,
@@ -504,12 +600,12 @@ const existing = () => {
 };
 
 async function inspect() {
-  const r = await api.call('KeyTool:solInspect', { Transaction: existing() });
+  const r = await api.call('KeyTool:solInspect', { Transaction: existing(), ...knownTables() });
   showTx(r.Transaction, 'Inspected transaction', ui.toolOut);
 }
 
 async function signExisting() {
-  const r = await api.kt('solSign', { Transaction: existing(), ...signersParam(ui.signMode.value, selectedSigners()) });
+  const r = await api.kt('solSign', { Transaction: existing(), ...signersParam(ui.signMode.value, selectedSigners()), ...knownTables() });
   showTx(r.Transaction, 'Signed here', ui.toolOut);
 }
 
@@ -517,6 +613,6 @@ async function addSignatures() {
   const Signatures = [...ui.sigRows.children].map(r => r._read()).filter(s => s.Pubkey || s.Signature);
   if (!Signatures.length) throw new Error('Enter a signer and its signature.');
   if (Signatures.some(s => !s.Pubkey || !s.Signature)) throw new Error('Each row needs both the signer and the signature.');
-  const r = await api.call('KeyTool:solAddSignatures', { Transaction: existing(), Signatures });
+  const r = await api.call('KeyTool:solAddSignatures', { Transaction: existing(), Signatures, ...knownTables() });
   showTx(r.Transaction, 'With the added signatures', ui.toolOut);
 }

@@ -2,7 +2,8 @@
 // Runs the KeyTool transaction requests (docs/keytool.md, "Transactions") in
 // the built WASM module, offline: an EIP-1559 transaction signed from a held
 // key (ethers.js vector), a Solana transfer with a separate fee payer signed
-// by two held keys (@solana/web3.js vector), and a Bitcoin transaction
+// by two held keys and a v0 transaction with a lookup table (@solana/web3.js
+// vectors), and a Bitcoin transaction
 // spending coins of two different held keys, signed directly and through a
 // PSBT. `fetch` is disabled throughout: nothing here may touch the network.
 //   node web/tools/test-keytool-tx.mjs [pkg dir, default web/pkg]
@@ -14,6 +15,7 @@ import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { openSession } from '../examples/solana-sign.mjs';
 import { parseCoins, confirmationFields, coinConfirmation, prevTxsFrom, planParams } from '../keytool/tx-bitcoin.mjs';
+import { solSpec } from '../keytool/tx-solana.mjs';
 
 const pkg = resolve(process.argv[2] || 'web/pkg');
 const wasm = await import(pathToFileURL(`${pkg}/libwallet.js`).href);
@@ -102,6 +104,40 @@ await test('Solana: transfer with a separate fee payer, two held signers (web3.j
   assert.deepEqual(part.Transaction.missingSigners, [b.Addresses.solana]);
   const done = await kt('solSign', { Session, Transaction: part.Transaction.transaction, Signers: [b.Id] });
   assert.equal(hex(Buffer.from(done.Transaction.transaction, 'base64')), expected);
+});
+
+await test('Solana: offline v0 build with one lookup table, from the page form (web3.js vector)', async () => {
+  const a = await importHex(hex(fill(1)), 'ed25519', 'seed');
+  const b = await importHex(hex(fill(2)), 'ed25519', 'seed');
+  const A = a.Addresses.solana;
+  const ataA = 'E4VbB7La8Gwfj9RuJHoAk7uZMkKNJsozVQmLh3HhByjR';
+  const ataR = '4HmXCC1ZUwewRgZReE8Y5kk9aBqqZ6VnutFDvumMquwc';
+  const table = [b58(fill(0x66)), b58(fill(0x33)), ataR, ataA, b58(fill(0x44)), b58(fill(0x55)),
+    '11111111111111111111111111111111', 'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA', A];
+  const form = {
+    feePayer: b.Addresses.solana, blockhashMode: 'recent', recentBlockhash: b58(fill(7)), version: 'v0',
+    tables: [{ account: b58(fill(0x99)), addresses: table.join('\n') }],
+    instructions: [
+      { type: 'transfer', from: A, to: b58(fill(0x33)), amount: '0.001' },
+      { type: 'tokenTransfer', owner: A, to: b58(fill(0x55)), mint: b58(fill(0x44)), amount: '1.5', decimals: '6', tokenProgram: 'spl-token', createAta: true },
+    ],
+  };
+  // ALT_TX in rust/src/txbuild/solana/tests.rs (@solana/web3.js 1.99.0, compileToV0Message)
+  const expected = '02a44897f0474122fd66114828520c07fec3234fac30b2d58f1b7ce3b6366be422861b0fe9395c058163d6f08961a747e58b227467529b324ba94edf775c73db0b185e317d750adb98711e3d627e1e8072be548733b4502ac907909960a9913bced0b8ebf37b41656e83220d512d0ad5af535f3262bf784c8418f91e3284c48c0580020003058139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b3948a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c00000000000000000000000000000000000000000000000000000000000000008c97258f4e2489f1bb3d1029148e0d830b5a1399daff1084048e7bd8dbe9f85906ddf6e1d765a193d9cbe146ceeb79ac1cb485ed5f5b37913a8cf5857eff00a9070707070707070707070707070707070707070707070707070707070707070703020201050c0200000040420f0000000000030600060809020401010404070906010a0c60e31600000000000601999999999999999999999999999999999999999999999999999999999999999903010203020504';
+  const out = await kt('solBuild', { Session, Tx: solSpec(form) });
+  assert.equal(hex(Buffer.from(out.Transaction.transaction, 'base64')), expected);
+  assert.equal(out.Transaction.preview.version, 0);
+  assert.equal(out.Transaction.preview.instructions[0].info.to, b58(fill(0x33)));
+  // Empty addresses: refused offline, left for prepare to fetch.
+  const empty = { ...form, tables: [{ account: b58(fill(0x99)), addresses: '' }] };
+  assert.throws(() => solSpec(empty), /addresses are empty/);
+  assert.deepEqual(solSpec(empty, { forPrepare: true }).addressLookupTables, [{ account: b58(fill(0x99)) }]);
+  assert.equal(solSpec({ ...form, version: 'legacy' }).addressLookupTables, undefined);
+  // Inspecting the message resolves the lookups only with the table given.
+  const bare = await kt('solInspect', { Transaction: out.Transaction.message });
+  assert.match(bare.Transaction.preview.instructions[0].info.to, /^lookup:/);
+  const resolved = await kt('solInspect', { Transaction: out.Transaction.message, AddressLookupTables: solSpec(form).addressLookupTables });
+  assert.equal(resolved.Transaction.preview.instructions[0].info.to, b58(fill(0x33)));
 });
 
 await test('Bitcoin: one transaction spending coins of two held keys, direct and through a PSBT', async () => {
