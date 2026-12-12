@@ -315,13 +315,14 @@
   // out to each provider with the appropriate shape per standard.
   window.__libwalletEvent = function (name, data) {
     try {
+      // Events are per origin (accountsChanged, chainChanged, …): one tagged
+      // for another origin (e.g. a different site in a sub-frame, or a host
+      // that broadcast to every frame) is not ours to see.
+      if (data && typeof data === 'object' && !Array.isArray(data) &&
+          typeof data.host === 'string' && data.host !== window.location.origin) {
+        return;
+      }
       if (name === 'accountsChanged') {
-        // Account lists are per origin: an event tagged for another origin
-        // (e.g. a different site in a sub-frame) is not ours to see.
-        if (data && typeof data === 'object' && !Array.isArray(data) &&
-            typeof data.host === 'string' && data.host !== window.location.origin) {
-          return;
-        }
         var accounts = Array.isArray(data) ? data : (data && data.accounts) || [];
         ethereum.selectedAddress = accounts[0] || null;
         ethereum.emit('accountsChanged', accounts);

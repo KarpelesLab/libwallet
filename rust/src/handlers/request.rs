@@ -40,14 +40,26 @@ pub fn run(env: &Env, req: Request) -> Result<Request, ApiError> {
 /// rejected" error, so a dApp is never told that a connect / chain switch /
 /// signature it was refused went through.
 pub fn run_approved(env: &Env, req: Request) -> Result<Request, ApiError> {
-    let out = run(env, req)?;
+    run_approved_with(env, req, |_| {})
+}
+
+/// [`run_approved`], with `enrich` adding display fields to the request once
+/// it has passed every check that could refuse it, just before it is queued
+/// (the Web3 builders pass `web3_enrich::enrich`). Enrichment may take a few
+/// seconds (simulation), so a request that is refused anyway never pays for it.
+pub fn run_approved_with(env: &Env, req: Request, enrich: impl FnOnce(&mut Request)) -> Result<Request, ApiError> {
+    let out = run_inner(env, req, APPROVAL_TIMEOUT, enrich)?;
     if out.status != "accepted" {
         return Err(ApiError::new(4001, "User rejected the request."));
     }
     Ok(out)
 }
 
-fn run_with_timeout(env: &Env, mut req: Request, timeout: Duration) -> Result<Request, ApiError> {
+fn run_with_timeout(env: &Env, req: Request, timeout: Duration) -> Result<Request, ApiError> {
+    run_inner(env, req, timeout, |_| {})
+}
+
+fn run_inner(env: &Env, mut req: Request, timeout: Duration, enrich: impl FnOnce(&mut Request)) -> Result<Request, ApiError> {
     // What would be refused at signing is refused now, before the user is
     // asked to approve it.
     check_before_prompt(&mut req)?;
@@ -62,6 +74,7 @@ fn run_with_timeout(env: &Env, mut req: Request, timeout: Duration) -> Result<Re
             return Err(ApiError::new(-32002, "Too many requests from this site are already pending. Please wait."));
         }
     }
+    enrich(&mut req);
     if req.id.is_empty() {
         req.id = xuid::Xuid::new("req").to_string();
     }
@@ -358,15 +371,23 @@ fn stored_network_target(env: &Env, target: &str) -> String {
 /// is chain-independent so no re-derivation is needed). The host may override
 /// the target via the `Network` param; otherwise the request's target is used.
 fn approve_chain_switch(env: &Env, req: &Request, params: &Value) -> Result<(), ApiError> {
+    // The target is `targetNetworkId`; `targetNetwork` is the display object
+    // (a plain id string only on rows from older versions) and never decides.
+    let field = |k: &str| req.value.as_ref().and_then(|v| v.get(k)).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned);
     let target = params
         .get("Network")
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
-        .or_else(|| req.value.as_ref().and_then(|v| v.get("targetNetwork")).and_then(Value::as_str).map(str::to_owned))
+        .or_else(|| field("targetNetworkId"))
+        .or_else(|| field("targetNetwork"))
         .ok_or_else(|| ApiError::new(400, "chain_switch: no target network"))?;
     let target = stored_network_target(env, &target);
+    let before = super::web3::current_evm_chain(env);
     env.set_current("network", &target).map_err(ApiError::internal)?;
+    // The pages see the new chain: every connected origin, and the one that
+    // asked for the switch (it may not be connected).
+    super::web3::emit_chain_changed(env, before.as_deref(), Some(&req.host));
     // Record the applied selection on the request for the host.
     if let Ok(Some(mut r)) = request::fetch(env, &req.id) {
         r.result = Some(json!({ "network": target }));

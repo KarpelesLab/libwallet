@@ -65,6 +65,8 @@ mod wallet_key;
 mod wc;
 #[cfg(not(target_arch = "wasm32"))]
 mod web3;
+#[cfg(not(target_arch = "wasm32"))]
+mod web3_enrich;
 
 use serde_json::Value;
 
@@ -503,6 +505,8 @@ pub fn route(handle: &Handle, path: &str, verb: &str, params: &Value) -> ApiResu
         "Web3:setConfig" => web3::set_config(&handle.env, params),
         #[cfg(not(target_arch = "wasm32"))]
         "Web3:getConfig" => web3::get_config(&handle.env),
+        #[cfg(not(target_arch = "wasm32"))]
+        "Web3:setSimulationTimeout" => web3_enrich::set_simulation_timeout(&handle.env, params),
         "Lifecycle:update" => lifecycle::update(&handle.env, params),
         #[cfg(not(target_arch = "wasm32"))]
         "Spot:status" => spot::status(&handle.env),

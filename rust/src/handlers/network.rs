@@ -187,7 +187,9 @@ pub fn resolve_rpc(env: &Env, params: &Value) -> ApiResult {
     Ok(serde_json::json!({ "rpc": rpc, "type": net.kind, "chainId": net.chain_id }))
 }
 
-/// `Network:setCurrent` — mark a network as the active one.
+/// `Network:setCurrent` — mark a network as the active one. When that changes
+/// the EVM chain the injected provider reports, each connected origin gets a
+/// `js:chainChanged` (see `web3::emit_chain_changed`).
 pub fn set_current(env: &Env, params: &Value) -> ApiResult {
     let id = params
         .get("Id")
@@ -198,6 +200,10 @@ pub fn set_current(env: &Env, params: &Value) -> ApiResult {
     if id.is_empty() || id == "@" {
         return Err(ApiError::new(400, "invalid network Id"));
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    let before = super::web3::current_evm_chain(env);
     env.set_current("network", id).map_err(ApiError::internal)?;
+    #[cfg(not(target_arch = "wasm32"))]
+    super::web3::emit_chain_changed(env, before.as_deref(), None);
     Ok(serde_json::json!({ "network": id }))
 }

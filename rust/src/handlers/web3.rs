@@ -35,7 +35,12 @@ pub fn connection_route(env: &Env, verb: &str, id: Option<&str>, params: &Value)
             Ok(enrich_connection(env, &created))
         }
         ("DELETE", Some(id)) => {
+            let row = crate::models::connected_site::fetch(env, id).map_err(ApiError::internal)?;
             crate::models::connected_site::delete(env, id).map_err(ApiError::internal)?;
+            // The open page drops the account it may have cached.
+            if let Some(row) = row {
+                emit_accounts_changed(env, &row.host);
+            }
             Ok(json!({ "deleted": true }))
         }
         (other, _) => Err(ApiError::new(405, format!("unsupported verb {other} for Web3/Connection"))),
@@ -143,6 +148,9 @@ pub(super) fn request_for_key(env: &Env, key: &str, params: &Value) -> ApiResult
                 for c in &conn {
                     crate::models::connected_site::delete(env, &c.id).map_err(ApiError::internal)?;
                 }
+                if !conn.is_empty() {
+                    emit_accounts_changed(env, &key);
+                }
             }
             Ok(Value::Null)
         }
@@ -170,6 +178,9 @@ pub(super) fn request_for_key(env: &Env, key: &str, params: &Value) -> ApiResult
             let conn = crate::models::connected_site::for_host(env, &key).map_err(ApiError::internal)?;
             for c in &conn {
                 crate::models::connected_site::delete(env, &c.id).map_err(ApiError::internal)?;
+            }
+            if !conn.is_empty() {
+                emit_accounts_changed(env, &key);
             }
             Ok(Value::Null)
         }
@@ -249,7 +260,7 @@ fn mpurse_sign_raw_tx(env: &Env, host: &str, q_params: &[Value]) -> ApiResult {
         value: Some(json!({ "method": "mpurse_signRawTransaction", "chain": "bitcoin", "raw": tx_hex })),
         ..Default::default()
     };
-    let out = super::request::run_approved(env, req)?;
+    let out = run_enriched(env, req)?;
     out.result.ok_or_else(|| ApiError::new(500, "transaction approval produced no result"))
 }
 
@@ -306,7 +317,7 @@ fn mpurse_send_asset(
         value: Some(json!({ "method": "mpurse_sendAsset", "chain": "bitcoin", "raw": unsigned_hex })),
         ..Default::default()
     };
-    let out = super::request::run_approved(env, req)?;
+    let out = run_enriched(env, req)?;
     let signed = out
         .result
         .as_ref()
@@ -375,7 +386,7 @@ fn mpurse_sign_message(env: &Env, host: &str, net: &crate::models::network::Netw
         value: Some(value),
         ..Default::default()
     };
-    let out = super::request::run_approved(env, req)?;
+    let out = run_enriched(env, req)?;
     out.result.ok_or_else(|| ApiError::new(500, "sign approval produced no result"))
 }
 
@@ -454,7 +465,7 @@ fn personal_sign(env: &Env, host: &str, q_params: &[Value]) -> ApiResult {
         value: Some(value),
         ..Default::default()
     };
-    let out = super::request::run_approved(env, req)?;
+    let out = run_enriched(env, req)?;
     out.result.ok_or_else(|| ApiError::new(500, "sign approval produced no result"))
 }
 
@@ -563,7 +574,7 @@ fn wallet_add_chain(env: &Env, host: &str, q_params: &[Value]) -> ApiResult {
         value: Some(json!({ "method": "wallet_addEthereumChain", "network": network })),
         ..Default::default()
     };
-    super::request::run_approved(env, req)?;
+    run_enriched(env, req)?;
     Ok(Value::Null)
 }
 
@@ -590,7 +601,7 @@ fn wallet_switch_chain(env: &Env, host: &str, q_params: &[Value]) -> ApiResult {
     let value = json!({
         "method": "wallet_switchEthereumChain",
         "chain": "evm",
-        "targetNetwork": target_id,
+        "targetNetworkId": target_id,
         "chainId": chain_hex,
     });
     let req = crate::models::request::Request {
@@ -599,7 +610,7 @@ fn wallet_switch_chain(env: &Env, host: &str, q_params: &[Value]) -> ApiResult {
         value: Some(value),
         ..Default::default()
     };
-    super::request::run_approved(env, req)?;
+    run_enriched(env, req)?;
     Ok(Value::Null)
 }
 
@@ -685,7 +696,7 @@ fn solana_sign_message(env: &Env, host: &str, q_params: &[Value]) -> ApiResult {
         value: Some(value),
         ..Default::default()
     };
-    let out = super::request::run_approved(env, req)?;
+    let out = run_enriched(env, req)?;
     out.result.ok_or_else(|| ApiError::new(500, "sign approval produced no result"))
 }
 
@@ -714,7 +725,7 @@ fn solana_sign_tx(env: &Env, host: &str, method: &str, q_params: &[Value]) -> Ap
         value: Some(value),
         ..Default::default()
     };
-    let out = super::request::run_approved(env, req)?;
+    let out = run_enriched(env, req)?;
     out.result.ok_or_else(|| ApiError::new(500, "transaction approval produced no result"))
 }
 
@@ -805,7 +816,7 @@ fn sign_typed_data(env: &Env, host: &str, method: &str, q_params: &[Value]) -> A
         value: Some(value),
         ..Default::default()
     };
-    let out = super::request::run_approved(env, req)?;
+    let out = run_enriched(env, req)?;
     out.result.ok_or_else(|| ApiError::new(500, "sign approval produced no result"))
 }
 
@@ -889,7 +900,7 @@ fn eth_send_transaction(env: &Env, host: &str, q_params: &[Value]) -> ApiResult 
         value: Some(json!({ "method": "eth_sendTransaction", "chain": "evm" })),
         ..Default::default()
     };
-    let out = super::request::run_approved(env, req)?;
+    let out = run_enriched(env, req)?;
     out.result.ok_or_else(|| ApiError::new(500, "transaction approval produced no result"))
 }
 
@@ -917,6 +928,57 @@ fn connect_request(env: &Env, host: &str, method: &str, family: &str, perms: &[S
     };
     super::request::run_approved(env, req)?;
     Ok(())
+}
+
+/// Raise a signing / network approval whose prompt carries the display
+/// fields of [`super::web3_enrich`] (decoded call, simulation, networks,
+/// …). Enrichment runs once the request has passed the checks that could
+/// refuse it, and never changes what the approve arm signs or applies.
+fn run_enriched(env: &Env, req: crate::models::request::Request) -> Result<crate::models::request::Request, ApiError> {
+    super::request::run_approved_with(env, req, |r| super::web3_enrich::enrich(env, r))
+}
+
+/// What `eth_chainId` answers now: the current network's chain id as 0x-hex,
+/// or None when the current network is not EVM.
+pub(super) fn current_evm_chain(env: &Env) -> Option<String> {
+    let net = crate::models::network::fetch(env, "@").ok().flatten().filter(|n| n.kind == "evm")?;
+    let n = BigInt::parse_bytes(net.chain_id.as_bytes(), 10)?;
+    Some(format!("0x{n:x}"))
+}
+
+/// After the current network changed from `before` (what [`current_evm_chain`]
+/// answered then): when the EVM chain the pages see is now different, emit one
+/// `js:chainChanged` `{host, chainId}` per connected origin (and to `also`,
+/// the origin that asked for the switch). Origins with no connection are not
+/// told: a site the user never connected learns nothing of their activity.
+/// The host forwards each event to that origin's frames only.
+pub(super) fn emit_chain_changed(env: &Env, before: Option<&str>, also: Option<&str>) {
+    let Some(after) = current_evm_chain(env) else { return };
+    if before == Some(after.as_str()) {
+        return;
+    }
+    let mut hosts: Vec<String> = crate::models::connected_site::list(env, None)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|c| c.host)
+        .collect();
+    if let Some(h) = also.filter(|h| !h.is_empty()) {
+        hosts.push(h.to_owned());
+    }
+    hosts.sort();
+    hosts.dedup();
+    for host in hosts {
+        env.broadcast(&crate::response::event("js:chainChanged", json!({ "host": host, "chainId": after })));
+    }
+}
+
+/// Emit `js:accountsChanged` `{host, accounts}` for `host` after its
+/// connections changed: `accounts` is exactly what `eth_accounts` now returns
+/// there (`[]` once disconnected), so the open page drops a revoked account.
+pub(super) fn emit_accounts_changed(env: &Env, host: &str) {
+    let conn = crate::models::connected_site::for_host(env, host).unwrap_or_default();
+    let addrs = collect_evm_addresses(env, &conn);
+    env.broadcast(&crate::response::event("js:accountsChanged", json!({ "host": host, "accounts": addrs })));
 }
 
 /// The `scheme://host` permission key for a frame origin (Go:
@@ -1105,6 +1167,9 @@ mod tests {
             ],
         ).unwrap();
         env.set_current("network", "evm.1").unwrap();
+        // No transaction simulation: these tests have no node (web3_enrich
+        // tests cover it against a mock one).
+        super::super::web3_enrich::set_simulation_timeout(&env, &json!({ "Ms": 0 })).unwrap();
 
         let addr = "0x1111111111111111111111111111111111111111";
         env.exec(
