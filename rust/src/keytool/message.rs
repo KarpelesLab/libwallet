@@ -204,9 +204,12 @@ pub fn verify(scheme: Scheme, message: &[u8], signature: &str, address: &str, ch
     }
 }
 
+/// An EIP-712 digest, domain separator and struct hash.
+type TypedDataHashes = ([u8; 32], [u8; 32], [u8; 32]);
+
 /// The EIP-712 digest, domain separator and struct hash of a typed-data JSON
 /// document.
-fn typed_data_hashes(message: &[u8]) -> Result<([u8; 32], [u8; 32], [u8; 32]), String> {
+fn typed_data_hashes(message: &[u8]) -> Result<TypedDataHashes, String> {
     let text = std::str::from_utf8(message).map_err(|_| "eip712: the message must be the typed-data JSON document")?;
     let td = crate::eip712::parse(text)?;
     let (domain, msg) = td.hashes()?;

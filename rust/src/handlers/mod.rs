@@ -45,6 +45,7 @@ pub(crate) mod remotekey;
 pub(crate) mod bitfi;
 pub(crate) mod recovery;
 pub(crate) mod keytool;
+pub(crate) mod keytool_btc;
 pub(crate) mod keytool_evm;
 pub(crate) mod keytool_sol;
 mod storekey;

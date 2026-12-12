@@ -1,14 +1,14 @@
 //! `KeyTool:*` — a memory-only key workbench: import keys in many formats,
 //! list the addresses they control, export them, sign and verify messages,
-//! and build / sign EVM and Solana transactions with them
-//! ([`super::keytool_evm`], [`super::keytool_sol`]). See [`crate::keytool`]
+//! and build / sign Bitcoin-family, EVM and Solana transactions with them
+//! ([`super::keytool_btc`], [`super::keytool_evm`], [`super::keytool_sol`]). See [`crate::keytool`]
 //! and `docs/keytool.md`.
 //!
 //! Nothing here touches the database: keys live in process memory under the
 //! session `open` returns, until `close`, `remove` or the process ends. Only
 //! `export` returns secret material, and only when asked. Only the requests
-//! documented as online (`evmFill`, `evmBroadcast`, `solPrepare`, …, or a
-//! `Fill` / `Prepare` / `Simulate` / `Send` / `Broadcast` flag) touch the
+//! documented as online (`btcUtxos`, `evmFill`, `solPrepare`, …, or an
+//! `Online` / `Fill` / `Prepare` / `Simulate` / `Send` / `Broadcast` flag) touch the
 //! network, and never while the session lock is held.
 
 use base64::Engine;
@@ -20,6 +20,9 @@ use crate::keytool::{self, addr, export, import, message, Curve, HeldKey, Script
 /// Route `KeyTool:<action>`. Async so that actions needing the network (fee
 /// estimates, UTXO lookups, broadcasts) can be added as one line each; the
 /// native router drives it with `rt::block_on`, the browser awaits it.
+///
+/// Each async arm is boxed: their futures (RPC calls nested several deep)
+/// would otherwise all be laid out inline in this one.
 pub async fn route(action: &str, params: &Value) -> ApiResult {
     match action {
         "open" => open(),
@@ -34,20 +37,31 @@ pub async fn route(action: &str, params: &Value) -> ApiResult {
         "export" => export_key(params),
         "signMessage" => sign_message(params),
         "verifyMessage" => verify_message(params),
-        "evmSign" => super::keytool_evm::sign(params).await,
-        "evmPrepare" => super::keytool_evm::prepare(params).await,
+        "evmSign" => Box::pin(super::keytool_evm::sign(params)).await,
+        "evmPrepare" => Box::pin(super::keytool_evm::prepare(params)).await,
         "evmAttachSignature" => super::keytool_evm::attach_signature(params),
         "evmPreview" => super::keytool_evm::preview(params),
-        "evmFill" => super::keytool_evm::fill(params).await,
-        "evmBroadcast" => super::keytool_evm::broadcast(params).await,
-        "evmBalance" => super::keytool_evm::balance(params).await,
-        "solBuild" => super::keytool_sol::build(params).await,
+        "evmFill" => Box::pin(super::keytool_evm::fill(params)).await,
+        "evmBroadcast" => Box::pin(super::keytool_evm::broadcast(params)).await,
+        "evmBalance" => Box::pin(super::keytool_evm::balance(params)).await,
+        "solBuild" => Box::pin(super::keytool_sol::build(params)).await,
         "solSign" => super::keytool_sol::sign(params),
         "solAddSignatures" => super::keytool_sol::add_signatures(params),
         "solInspect" => super::keytool_sol::inspect(params),
-        "solPrepare" => super::keytool_sol::prepare(params).await,
-        "solSimulate" => super::keytool_sol::simulate(params).await,
-        "solSend" => super::keytool_sol::send(params).await,
+        "solPrepare" => Box::pin(super::keytool_sol::prepare(params)).await,
+        "solSimulate" => Box::pin(super::keytool_sol::simulate(params)).await,
+        "solSend" => Box::pin(super::keytool_sol::send(params)).await,
+        "btcPlan" => Box::pin(super::keytool_btc::plan(params)).await,
+        "btcSign" => Box::pin(super::keytool_btc::sign(params)).await,
+        "btcPsbt" => Box::pin(super::keytool_btc::psbt_export(params)).await,
+        "btcPsbtSign" => super::keytool_btc::psbt_sign(params),
+        "btcPsbtCombine" => super::keytool_btc::psbt_combine(params),
+        "btcPsbtFinalize" => super::keytool_btc::psbt_finalize(params),
+        "btcPsbtExtract" => super::keytool_btc::psbt_extract(params),
+        "btcPreview" => super::keytool_btc::preview(params),
+        "btcUtxos" => Box::pin(super::keytool_btc::utxos(params)).await,
+        "btcFeeRate" => Box::pin(super::keytool_btc::fee_rate(params)).await,
+        "btcBroadcast" => Box::pin(super::keytool_btc::broadcast(params)).await,
         _ => Err(ApiError::not_found(&format!("KeyTool:{action}"))),
     }
 }
