@@ -1,5 +1,23 @@
 ## Unreleased
 
+- **(new) KeyTool EVM: EIP-7702 (set code) and EIP-4844 (blob)
+  transactions.** A spec takes `type: 'eip7702'` with an
+  `authorizationList` (signed entries `{chainId, address, nonce, yParity,
+  r, s}`, or `{chainId, address, nonce?, key}` signed by a held key), and
+  `type: 'eip4844'` with `blobVersionedHashes` and `maxFeePerBlobGas`
+  (computed elsewhere: no KZG here). `KeyToolSession.evmSign` gains
+  `confirmDelegation` / `confirmAnyChain`: an authorization that delegates
+  an account to contract code is signed only with the first, one valid on
+  every chain (`chainId` 0) only with both (a revocation, to the zero
+  address, needs none). `evmSign` / `evmAttachSignature` take
+  `blobSidecar` for the network form (`Signed.networkRaw`, which
+  broadcasting needs). New `KeyToolSession.evmSignAuthorization` signs a
+  lone authorization for a sponsor.
+- **(change) Web3: dApp EIP-7702 / EIP-4844 transactions are refused.**
+  `eth_sendTransaction` with an `authorizationList`, blob fields or a
+  `type` other than 0 to 2 now fails with 4200 before any prompt (these
+  fields used to be dropped and an EIP-1559 transaction signed).
+
 - **(new) KeyTool watch-only senders and signers.** `evmSign` of a
   watch-only key (an EVM address, a public key) returns the transaction
   unsigned (`WatchOnly: true`, `Unsigned` with the signing hash) and

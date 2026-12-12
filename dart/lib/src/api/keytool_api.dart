@@ -77,8 +77,16 @@ class KeyToolApi {
       _tx('evmPrepare', {'Tx': tx, if (fill) 'Fill': true, if (rpc != null) 'Rpc': rpc});
 
   /// EVM: put an external signer's hex [signature] (`r‖s‖v` or `r‖s`) on [tx].
-  Future<Map<String, dynamic>> evmAttachSignature(Map<String, dynamic> tx, String signature, {String? from}) =>
-      _tx('evmAttachSignature', {'Tx': tx, 'Signature': signature, if (from != null) 'From': from});
+  /// A blob transaction takes its [blobSidecar] (`{blobs, commitments,
+  /// proofs}`) for its network form (`Signed.networkRaw`).
+  Future<Map<String, dynamic>> evmAttachSignature(Map<String, dynamic> tx, String signature,
+          {String? from, Map<String, dynamic>? blobSidecar}) =>
+      _tx('evmAttachSignature', {
+        'Tx': tx,
+        'Signature': signature,
+        if (from != null) 'From': from,
+        if (blobSidecar != null) 'BlobSidecar': blobSidecar,
+      });
 
   /// EVM: explain a [raw] transaction or a [tx] spec.
   Future<Map<String, dynamic>> evmPreview({String? raw, Map<String, dynamic>? tx, String? balance, List<String>? signatures}) =>
@@ -493,6 +501,9 @@ class KeyToolSession {
     String? rpc,
     String? balance,
     List<String>? signatures,
+    bool confirmDelegation = false,
+    bool confirmAnyChain = false,
+    Map<String, dynamic>? blobSidecar,
   }) =>
       _call('evmSign', {
         'Tx': tx,
@@ -501,6 +512,32 @@ class KeyToolSession {
         if (rpc != null) 'Rpc': rpc,
         if (balance != null) 'Balance': balance,
         if (signatures != null) 'Signatures': signatures,
+        if (confirmDelegation) 'ConfirmDelegation': true,
+        if (confirmAnyChain) 'ConfirmAnyChain': true,
+        if (blobSidecar != null) 'BlobSidecar': blobSidecar,
+      });
+
+  /// EVM: sign one EIP-7702 authorization with held [key] (id or address),
+  /// for a transaction another account sends: it delegates the key's
+  /// account to the contract [address] (the zero address revokes) on
+  /// [chainId] (0: EVERY chain) at the account's [nonce]. **A delegation
+  /// hands the account to that code**: refused unless [confirmDelegation],
+  /// and for chain id 0 [confirmAnyChain]. Returns `{Authorization (an
+  /// `authorizationList` entry), Authority, SigningHash, Revocation,
+  /// Warnings}`.
+  Future<Map<String, dynamic>> evmSignAuthorization(
+    String key, {
+    required int chainId,
+    required String address,
+    required int nonce,
+    bool confirmDelegation = false,
+    bool confirmAnyChain = false,
+  }) =>
+      _call('evmSignAuthorization', {
+        'Key': key,
+        'Authorization': {'chainId': chainId, 'address': address, 'nonce': nonce},
+        if (confirmDelegation) 'ConfirmDelegation': true,
+        if (confirmAnyChain) 'ConfirmAnyChain': true,
       });
 
   /// EVM: put an external signature on [tx] (as [evmSign] of a watch-only
@@ -515,6 +552,7 @@ class KeyToolSession {
     int? yParity,
     int? v,
     String? from,
+    Map<String, dynamic>? blobSidecar,
   }) =>
       _call('evmAttachSignature', {
         'Tx': tx,
@@ -524,6 +562,7 @@ class KeyToolSession {
         if (yParity != null) 'YParity': yParity,
         if (v != null) 'V': v,
         if (from != null) 'From': from,
+        if (blobSidecar != null) 'BlobSidecar': blobSidecar,
       });
 
   /// EVM: the unsigned transaction and signing hash, the sender taken from
