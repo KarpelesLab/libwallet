@@ -1,0 +1,425 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<meta name="color-scheme" content="dark" />
+<meta name="referrer" content="no-referrer" />
+<!-- Private keys are typed here: only our own scripts run, no inline code or style, and
+     the page can reach nothing but itself and our RPC server (used only once online
+     features exist and the user turns them on). frame-ancestors can't be set from a
+     meta tag: keytool.mjs refuses to run framed. -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; connect-src 'self' https://rpc.modchain.net; base-uri 'none'; form-action 'none'; object-src 'none'" />
+<meta name="description" content="Import, inspect, convert and sign with private keys in your browser's memory only. Nothing is saved." />
+<title>Key tool · libwallet</title>
+<link rel="stylesheet" href="../styles.css" />
+<link rel="stylesheet" href="./keytool.css" />
+
+<main class="kt" id="app">
+  <header class="kt-top">
+    <a class="kt-back" href="../">libwallet</a>
+    <div class="kt-net" id="netState" role="status" aria-live="polite">
+      <span class="kt-net-dot" aria-hidden="true"></span>
+      <span id="netLabel">Offline — nothing leaves this page</span>
+    </div>
+    <button class="btn subtle sm" id="netToggle" type="button" aria-pressed="false" aria-describedby="netHint" disabled>Go online</button>
+  </header>
+  <p class="kt-hint kt-net-hint" id="netHint">Nothing here uses the network yet. Balances and broadcasting arrive with transactions, and only when you turn them on.</p>
+
+  <section class="stack gap-12" aria-labelledby="ktTitle">
+    <h1 class="title" id="ktTitle">Key tool</h1>
+    <p class="subtitle">
+      Bring private keys from other wallets, see every address they control, convert them to
+      other formats and sign with them. Keys are held in this page's memory only.
+    </p>
+    <div class="kt-terms">
+      <p><strong>Nothing is saved.</strong> Keys stay in this tab's memory: no storage, no cookies, no server. Closing or reloading the tab forgets them.</p>
+      <p><strong>This computer can see them.</strong> Anything running here, browser extensions included, can read what you paste. Use a clean, offline machine for keys that hold real funds.</p>
+    </div>
+  </section>
+
+  <p class="err-inline" id="fatal" role="alert"></p>
+
+  <div class="tabs kt-tabs" role="tablist" aria-label="Key tool sections" id="mainTabs">
+    <button type="button" role="tab" id="tab-keys" aria-controls="panel-keys" aria-selected="true" class="on">Keys</button>
+    <button type="button" role="tab" id="tab-messages" aria-controls="panel-messages" aria-selected="false" tabindex="-1">Messages</button>
+    <button type="button" role="tab" id="tab-tx" aria-controls="panel-tx" aria-selected="false" tabindex="-1">Transactions</button>
+  </div>
+
+  <!-- ══ KEYS ══════════════════════════════════════════════════════════ -->
+  <section class="kt-panel stack gap-22" id="panel-keys" role="tabpanel" aria-labelledby="tab-keys">
+
+    <section class="kt-card stack gap-14" aria-labelledby="addTitle">
+      <h2 class="kt-h2" id="addTitle">Add keys</h2>
+      <div class="segmented kt-modes" role="group" aria-label="What to add" id="addMode">
+        <button type="button" data-mode="privateKey" class="on" aria-pressed="true">Private key</button>
+        <button type="button" data-mode="mnemonic" aria-pressed="false">Recovery phrase</button>
+        <button type="button" data-mode="xprv" aria-pressed="false">Extended key</button>
+        <button type="button" data-mode="generate" aria-pressed="false">Generate</button>
+      </div>
+
+      <!-- Private key: paste, file pick or drop -->
+      <form class="stack gap-14" id="formPrivateKey" data-mode-pane="privateKey" autocomplete="off">
+        <div class="stack gap-6">
+          <label class="field-label" for="pkKey">Private key</label>
+          <div class="input-wrap">
+            <input class="input mono kt-secret" id="pkKey" type="password" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" data-1p-ignore data-lpignore="true" aria-describedby="pkKeyHint" />
+            <button class="ghost-btn" type="button" data-reveal="pkKey" aria-controls="pkKey">Show</button>
+          </div>
+          <p class="kt-hint" id="pkKeyHint">Hex, WIF (Electrum prefixes too), base58, base64, a JSON byte array, a Solana keypair or an Ethereum keystore.</p>
+        </div>
+        <div class="kt-drop" id="pkDrop">
+          <span>Drop a key file here, or</span>
+          <button class="ghost-btn" type="button" id="pkFileBtn">choose a file</button>
+          <input type="file" id="pkFile" hidden />
+        </div>
+        <div class="kt-file-note" id="pkFileRow" hidden>
+          <span id="pkFileNote"></span>
+          <button class="ghost-btn" type="button" id="pkFileClear">Clear</button>
+        </div>
+        <div class="stack gap-6" id="pkPwRow" hidden>
+          <label class="field-label" for="pkPassword">Keystore password</label>
+          <p class="kt-hint" id="pkClaimed"></p>
+          <div class="input-wrap">
+            <input class="input mono" id="pkPassword" type="password" autocomplete="off" spellcheck="false" data-1p-ignore data-lpignore="true" />
+            <button class="ghost-btn" type="button" data-reveal="pkPassword" aria-controls="pkPassword">Show</button>
+          </div>
+        </div>
+        <div class="stack gap-6">
+          <label class="field-label" for="pkLabel">Label <span class="kt-opt">optional</span></label>
+          <input class="input" id="pkLabel" type="text" maxlength="80" autocomplete="off" spellcheck="false" />
+        </div>
+        <div class="stack gap-8" id="pkCandidates" hidden>
+          <p class="kt-note" id="pkCandidatesTitle" tabindex="-1"><strong>This key can be read more than one way.</strong> Pick the reading whose address you recognize.</p>
+          <div class="stack gap-8" id="pkCandidateList" role="list"></div>
+        </div>
+        <p class="err-inline" id="pkError" role="alert"></p>
+        <button class="btn primary block" id="pkSubmit" type="submit">Import key</button>
+      </form>
+
+      <!-- Recovery phrase -->
+      <form class="stack gap-14" id="formMnemonic" data-mode-pane="mnemonic" autocomplete="off" hidden>
+        <div class="stack gap-6">
+          <label class="field-label" for="mnPhrase">Recovery phrase</label>
+          <div class="input-wrap">
+            <input class="input mono kt-secret" id="mnPhrase" type="password" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" data-1p-ignore data-lpignore="true" aria-describedby="mnPhraseHint" />
+            <button class="ghost-btn" type="button" data-reveal="mnPhrase" aria-controls="mnPhrase">Show</button>
+          </div>
+          <p class="kt-hint" id="mnPhraseHint">12 to 24 BIP-39 words, separated by spaces.</p>
+        </div>
+        <div class="stack gap-6">
+          <label class="field-label" for="mnPassphrase">Passphrase <span class="kt-opt">optional</span></label>
+          <div class="input-wrap">
+            <input class="input mono kt-secret" id="mnPassphrase" type="password" autocomplete="off" spellcheck="false" data-1p-ignore data-lpignore="true" />
+            <button class="ghost-btn" type="button" data-reveal="mnPassphrase" aria-controls="mnPassphrase">Show</button>
+          </div>
+        </div>
+        <fieldset class="kt-fieldset stack gap-8">
+          <legend class="field-label">Derivation paths</legend>
+          <label class="kt-radio"><input type="radio" name="mnPathMode" id="mnModeStandard" value="standard" checked /> The standard set: Bitcoin (BIP-84, 86, 49, 44), EVM, Tron and Solana</label>
+          <div class="kt-inline" id="mnIndexRow">
+            <label for="mnIndex">Address index</label>
+            <input class="input mono kt-num" id="mnIndex" type="number" min="0" max="2147483647" step="1" value="0" inputmode="numeric" />
+          </div>
+          <label class="kt-radio"><input type="radio" name="mnPathMode" id="mnModeCustom" value="custom" /> Custom paths</label>
+          <div class="stack gap-6" id="mnPathsRow" hidden>
+            <label class="kt-sr" for="mnPaths">Custom paths</label>
+            <textarea class="input textarea mono" id="mnPaths" rows="3" spellcheck="false" autocomplete="off" placeholder="m/84'/0'/0'/0/0&#10;m/44'/501'/0'/0' ed25519" aria-describedby="mnPathsHint"></textarea>
+            <p class="kt-hint" id="mnPathsHint">One path per line. Paths under m/44'/501' are Ed25519 (Solana), the rest secp256k1; add “ed25519” or “secp256k1” after a path to choose.</p>
+          </div>
+        </fieldset>
+        <div class="stack gap-6">
+          <label class="field-label" for="mnLabel">Label <span class="kt-opt">optional</span></label>
+          <input class="input" id="mnLabel" type="text" maxlength="80" autocomplete="off" spellcheck="false" />
+        </div>
+        <p class="err-inline" id="mnError" role="alert"></p>
+        <button class="btn primary block" id="mnSubmit" type="submit">Derive keys</button>
+      </form>
+
+      <!-- Extended private key -->
+      <form class="stack gap-14" id="formXprv" data-mode-pane="xprv" autocomplete="off" hidden>
+        <div class="stack gap-6">
+          <label class="field-label" for="xpKey">Extended private key</label>
+          <div class="input-wrap">
+            <input class="input mono kt-secret" id="xpKey" type="password" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" data-1p-ignore data-lpignore="true" aria-describedby="xpKeyHint" />
+            <button class="ghost-btn" type="button" data-reveal="xpKey" aria-controls="xpKey">Show</button>
+          </div>
+          <p class="kt-hint" id="xpKeyHint">xprv, tprv, yprv, zprv, uprv or vprv. Extended public keys can't be held here.</p>
+        </div>
+        <div class="stack gap-6">
+          <label class="field-label" for="xpPaths">Paths below it <span class="kt-opt">optional</span></label>
+          <textarea class="input textarea mono" id="xpPaths" rows="3" spellcheck="false" autocomplete="off" placeholder="0/0&#10;0/1" aria-describedby="xpPathsHint"></textarea>
+          <p class="kt-hint" id="xpPathsHint">One per line, relative to this key. Leave empty to hold the key itself.</p>
+        </div>
+        <div class="stack gap-6">
+          <label class="field-label" for="xpLabel">Label <span class="kt-opt">optional</span></label>
+          <input class="input" id="xpLabel" type="text" maxlength="80" autocomplete="off" spellcheck="false" />
+        </div>
+        <p class="err-inline" id="xpError" role="alert"></p>
+        <button class="btn primary block" id="xpSubmit" type="submit">Derive keys</button>
+      </form>
+
+      <!-- Generate -->
+      <form class="stack gap-14" id="formGenerate" data-mode-pane="generate" autocomplete="off" hidden>
+        <div class="stack gap-6">
+          <label class="field-label" for="genCurve">Key type</label>
+          <select class="input" id="genCurve">
+            <option value="secp256k1">secp256k1 — Bitcoin, EVM, Tron and more</option>
+            <option value="ed25519">Ed25519 — Solana</option>
+          </select>
+        </div>
+        <div class="stack gap-6">
+          <label class="field-label" for="genLabel">Label <span class="kt-opt">optional</span></label>
+          <input class="input" id="genLabel" type="text" maxlength="80" autocomplete="off" spellcheck="false" />
+        </div>
+        <p class="panel warn">A generated key exists only in this page. Export it and keep the copy safe before sending funds to it, or they're lost when the tab closes.</p>
+        <p class="err-inline" id="genError" role="alert"></p>
+        <button class="btn primary block" id="genSubmit" type="submit">Generate key</button>
+      </form>
+      <p class="kt-hint good" id="addStatus" role="status" aria-live="polite"></p>
+    </section>
+
+    <section class="stack gap-12" aria-labelledby="keysTitle">
+      <div class="section-head">
+        <h2 class="kt-h2" id="keysTitle">Keys in this page</h2>
+        <span class="kt-count" id="keyCount" aria-live="polite"></span>
+      </div>
+      <form class="kt-lookup" id="formLookup" autocomplete="off" role="search">
+        <label class="kt-sr" for="lookupInput">Find the key for an address or public key</label>
+        <input class="input mono" id="lookupInput" type="text" placeholder="Find the key for an address or public key" autocomplete="off" spellcheck="false" />
+        <button class="btn ghost sm" id="lookupSubmit" type="submit">Find</button>
+      </form>
+      <p class="kt-hint" id="lookupResult" aria-live="polite"></p>
+      <p class="kt-note" id="keysEmpty">No keys yet. Add one above.</p>
+      <div class="stack gap-12" id="keyList"></div>
+    </section>
+  </section>
+
+  <!-- ══ MESSAGES ══════════════════════════════════════════════════════ -->
+  <section class="kt-panel stack gap-22" id="panel-messages" role="tabpanel" aria-labelledby="tab-messages" hidden>
+    <form class="kt-card stack gap-14" id="formSign" autocomplete="off" aria-labelledby="signTitle">
+      <h2 class="kt-h2" id="signTitle">Sign a message</h2>
+      <div class="stack gap-6">
+        <label class="field-label" for="signAddress">Sign as</label>
+        <select class="input mono" id="signAddress"></select>
+        <p class="kt-hint" id="signAddressHint"></p>
+      </div>
+      <div class="kt-row">
+        <div class="stack gap-6 grow">
+          <label class="field-label" for="signScheme">Scheme</label>
+          <select class="input" id="signScheme">
+            <option value="evm">EVM personal_sign (EIP-191)</option>
+            <option value="bitcoin">Bitcoin signed message (BIP-137)</option>
+            <option value="bip322">BIP-322 simple</option>
+            <option value="solana">Solana (Ed25519)</option>
+          </select>
+        </div>
+        <div class="stack gap-6">
+          <label class="field-label" for="signEncoding">Message is</label>
+          <select class="input" id="signEncoding">
+            <option value="utf8">Text</option>
+            <option value="hex">Hex</option>
+            <option value="base64">Base64</option>
+          </select>
+        </div>
+      </div>
+      <div class="stack gap-6">
+        <label class="field-label" for="signMessage">Message</label>
+        <textarea class="input textarea mono" id="signMessage" rows="4" spellcheck="false" autocomplete="off"></textarea>
+      </div>
+      <p class="err-inline" id="signError" role="alert"></p>
+      <button class="btn primary block" id="signSubmit" type="submit">Sign</button>
+      <div class="stack gap-8" id="signOut" hidden>
+        <div class="section-head">
+          <span class="field-label">Signature</span>
+          <button class="copy" type="button" id="signCopy">Copy</button>
+        </div>
+        <textarea class="input textarea mono" id="signSignature" rows="3" readonly aria-label="Signature"></textarea>
+        <p class="kt-hint mono kt-break" id="signMeta"></p>
+        <button class="btn ghost sm" type="button" id="signToVerify">Check it with “Verify a signature”</button>
+      </div>
+    </form>
+
+    <form class="kt-card stack gap-14" id="formVerify" autocomplete="off" aria-labelledby="verifyTitle">
+      <h2 class="kt-h2" id="verifyTitle">Verify a signature</h2>
+      <p class="kt-note">Needs no key: any address works.</p>
+      <div class="kt-row">
+        <div class="stack gap-6 grow">
+          <label class="field-label" for="verScheme">Scheme</label>
+          <select class="input" id="verScheme">
+            <option value="evm">EVM personal_sign (EIP-191)</option>
+            <option value="bitcoin">Bitcoin signed message (BIP-137)</option>
+            <option value="bip322">BIP-322 simple</option>
+            <option value="solana">Solana (Ed25519)</option>
+          </select>
+        </div>
+        <div class="stack gap-6">
+          <label class="field-label" for="verEncoding">Message is</label>
+          <select class="input" id="verEncoding">
+            <option value="utf8">Text</option>
+            <option value="hex">Hex</option>
+            <option value="base64">Base64</option>
+          </select>
+        </div>
+      </div>
+      <div class="stack gap-6">
+        <label class="field-label" for="verAddress">Address</label>
+        <input class="input mono" id="verAddress" type="text" autocomplete="off" spellcheck="false" />
+      </div>
+      <div class="stack gap-6">
+        <label class="field-label" for="verMessage">Message</label>
+        <textarea class="input textarea mono" id="verMessage" rows="4" spellcheck="false" autocomplete="off"></textarea>
+      </div>
+      <div class="stack gap-6">
+        <label class="field-label" for="verSignature">Signature</label>
+        <textarea class="input textarea mono" id="verSignature" rows="3" spellcheck="false" autocomplete="off"></textarea>
+      </div>
+      <p class="err-inline" id="verError" role="alert"></p>
+      <p class="kt-verdict" id="verResult" role="status" aria-live="polite" hidden></p>
+      <button class="btn primary block" id="verSubmit" type="submit">Verify</button>
+    </form>
+  </section>
+
+  <!-- ══ TRANSACTIONS ══════════════════════════════════════════════════
+       Phase 2 fills each chain's pane: data-slot="form" (what to build),
+       "review" (the preview the engine returns), "output" (signed result,
+       PSBT, raw tx), "online" (opt-in fill / broadcast, behind the network
+       toggle). -->
+  <section class="kt-panel stack gap-18" id="panel-tx" role="tabpanel" aria-labelledby="tab-tx" hidden>
+    <div class="segmented kt-modes" role="tablist" aria-label="Chain" id="txTabs">
+      <button type="button" role="tab" id="txtab-bitcoin" aria-controls="txBitcoin" aria-selected="true" class="on" data-chain="bitcoin">Bitcoin</button>
+      <button type="button" role="tab" id="txtab-evm" aria-controls="txEvm" aria-selected="false" tabindex="-1" data-chain="evm">EVM</button>
+      <button type="button" role="tab" id="txtab-solana" aria-controls="txSolana" aria-selected="false" tabindex="-1" data-chain="solana">Solana</button>
+    </div>
+
+    <section class="kt-card stack gap-14" id="txBitcoin" data-tx-pane="bitcoin" role="tabpanel" aria-labelledby="txtab-bitcoin">
+      <h2 class="kt-h2">Bitcoin transactions <span class="kt-soon">Coming next</span></h2>
+      <p class="kt-note">Spend coins held by any of your keys here: plan the inputs and outputs, review exactly what each key signs, then sign or export a PSBT. Looking up coins and broadcasting will be optional and need the network turned on.</p>
+      <div class="kt-slot" id="txBitcoinForm" data-slot="form"></div>
+      <div class="kt-slot" id="txBitcoinReview" data-slot="review"></div>
+      <div class="kt-slot" id="txBitcoinOutput" data-slot="output"></div>
+      <div class="kt-slot" id="txBitcoinOnline" data-slot="online"></div>
+    </section>
+
+    <section class="kt-card stack gap-14" id="txEvm" data-tx-pane="evm" role="tabpanel" aria-labelledby="txtab-evm" hidden>
+      <h2 class="kt-h2">EVM transactions <span class="kt-soon">Coming next</span></h2>
+      <p class="kt-note">Build a transfer or contract call for any EVM chain, review it, and sign it offline. Filling in the nonce and fees and broadcasting will be optional and need the network turned on.</p>
+      <div class="kt-slot" id="txEvmForm" data-slot="form"></div>
+      <div class="kt-slot" id="txEvmReview" data-slot="review"></div>
+      <div class="kt-slot" id="txEvmOutput" data-slot="output"></div>
+      <div class="kt-slot" id="txEvmOnline" data-slot="online"></div>
+    </section>
+
+    <section class="kt-card stack gap-14" id="txSolana" data-tx-pane="solana" role="tabpanel" aria-labelledby="txtab-solana" hidden>
+      <h2 class="kt-h2">Solana transactions <span class="kt-soon">Coming next</span></h2>
+      <p class="kt-note">Build a transfer, review it and sign it offline. Fetching a recent blockhash and broadcasting will be optional and need the network turned on.</p>
+      <div class="kt-slot" id="txSolanaForm" data-slot="form"></div>
+      <div class="kt-slot" id="txSolanaReview" data-slot="review"></div>
+      <div class="kt-slot" id="txSolanaOutput" data-slot="output"></div>
+      <div class="kt-slot" id="txSolanaOnline" data-slot="online"></div>
+    </section>
+  </section>
+
+  <footer class="kt-foot stack gap-8">
+    <button class="btn danger" id="forgetAll" type="button">Forget everything</button>
+    <p class="kt-hint">Wipes every key from memory and clears this page. Same as closing the tab.</p>
+  </footer>
+</main>
+
+<!-- QR code of an address -->
+<dialog class="kt-dialog" id="qrDialog" aria-labelledby="qrTitle">
+  <div class="stack gap-14">
+    <h2 class="kt-h2" id="qrTitle">Address</h2>
+    <canvas class="kt-qr" id="qrCanvas" role="img" aria-label="QR code of the address"></canvas>
+    <p class="kt-addr kt-center" id="qrAddress"></p>
+    <div class="btn-row">
+      <button class="btn subtle" type="button" id="qrClose">Close</button>
+      <button class="btn primary grow" type="button" id="qrCopy">Copy address</button>
+    </div>
+  </div>
+</dialog>
+
+<!-- Export a key -->
+<dialog class="kt-dialog" id="exportDialog" aria-labelledby="exportTitle">
+  <form class="stack gap-14" id="exportForm" autocomplete="off">
+    <h2 class="kt-h2" id="exportTitle">Export key</h2>
+    <div class="panel danger"><strong>This is the key itself.</strong> Anyone who sees it can take every coin it controls. Don't paste it into websites or chats, and don't show it on a shared screen.</div>
+    <div class="stack gap-6">
+      <label class="field-label" for="exportFormat">Format</label>
+      <select class="input" id="exportFormat"></select>
+    </div>
+    <div class="stack gap-12" id="exportWifOpts" hidden>
+      <div class="stack gap-6">
+        <label class="field-label" for="exportChain">Network</label>
+        <select class="input" id="exportChain">
+          <option value="bitcoin">Bitcoin</option>
+          <option value="bitcoin-testnet">Bitcoin testnet / signet</option>
+          <option value="litecoin">Litecoin</option>
+          <option value="dogecoin">Dogecoin</option>
+          <option value="bitcoin-cash">Bitcoin Cash</option>
+          <option value="monacoin">Monacoin</option>
+        </select>
+      </div>
+      <div class="stack gap-6">
+        <label class="field-label" for="exportScript">Electrum script prefix</label>
+        <select class="input" id="exportScript">
+          <option value="">None</option>
+          <option value="p2wpkh">p2wpkh: (native SegWit)</option>
+          <option value="p2wpkh-p2sh">p2wpkh-p2sh: (nested SegWit)</option>
+          <option value="p2pkh">p2pkh: (legacy)</option>
+        </select>
+      </div>
+      <label class="kt-check"><input type="checkbox" id="exportCompressed" checked /> Compressed</label>
+    </div>
+    <div class="stack gap-12" id="exportKsOpts" hidden>
+      <div class="stack gap-6">
+        <label class="field-label" for="exportPassword">Keystore password</label>
+        <div class="input-wrap">
+          <input class="input mono" id="exportPassword" type="password" autocomplete="new-password" spellcheck="false" data-1p-ignore data-lpignore="true" />
+          <button class="ghost-btn" type="button" data-reveal="exportPassword" aria-controls="exportPassword">Show</button>
+        </div>
+      </div>
+      <div class="stack gap-6">
+        <label class="field-label" for="exportPassword2">Password again</label>
+        <input class="input mono" id="exportPassword2" type="password" autocomplete="new-password" spellcheck="false" data-1p-ignore data-lpignore="true" />
+      </div>
+      <div class="stack gap-6">
+        <label class="field-label" for="exportScrypt">Encryption strength</label>
+        <select class="input" id="exportScrypt" aria-describedby="exportScryptHint">
+          <option value="">Standard (Geth's n = 2^18)</option>
+          <option value="16384">Light (n = 2^14)</option>
+        </select>
+        <p class="kt-hint" id="exportScryptHint">Standard takes several seconds and 256 MB of memory here. Light is quicker but easier to brute-force.</p>
+      </div>
+    </div>
+    <p class="err-inline" id="exportError" role="alert"></p>
+    <div class="stack gap-8" id="exportOut" hidden>
+      <div class="section-head">
+        <span class="field-label" id="exportOutLabel">Exported key</span>
+        <div class="btn-row">
+          <button class="copy" type="button" id="exportReveal" aria-controls="exportSecret" aria-expanded="false">Reveal</button>
+          <button class="copy" type="button" id="exportCopy">Copy</button>
+          <button class="copy" type="button" id="exportSave" hidden>Save file</button>
+        </div>
+      </div>
+      <pre class="kt-secret-out" id="exportSecret" tabindex="0" aria-labelledby="exportOutLabel">Hidden. Reveal it only where nobody can see your screen.</pre>
+    </div>
+    <div class="btn-row">
+      <button class="btn subtle" type="button" id="exportClose">Close</button>
+      <button class="btn primary grow" type="submit" id="exportRun">Export</button>
+    </div>
+  </form>
+</dialog>
+
+<!-- Confirm a destructive action -->
+<dialog class="kt-dialog" id="confirmDialog" aria-labelledby="confirmText">
+  <div class="stack gap-14">
+    <p id="confirmText"></p>
+    <div class="btn-row">
+      <button class="btn subtle" type="button" id="confirmCancel">Cancel</button>
+      <button class="btn danger grow" type="button" id="confirmOk">Confirm</button>
+    </div>
+  </div>
+</dialog>
+
+<script type="module" src="./keytool.mjs"></script>
+</html>
