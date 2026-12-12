@@ -12,7 +12,9 @@
 // Security invariants:
 //   - The plaintext mnemonic lives only in the `session.mnemonic` variable and,
 //     while the unlock screen previews a passphrase, in `peek.vaultMnemonic`
-//     (dropped the moment the wallet unlocks). Neither touches localStorage.
+//     (dropped the moment the wallet unlocks, after a minute unused, when the
+//     page is hidden or blurred, or the password is edited). Neither touches
+//     localStorage.
 //   - The password is never stored; it is used transiently for encrypt/decrypt.
 //   - localStorage holds only the encrypted vault blob and non-secret settings.
 //   - The BIP-39 passphrase is NOT in the vault, encrypted or otherwise: it is
@@ -848,18 +850,27 @@ async function importKeyWallet(doc) {
 const PEEK_DEBOUNCE_MS = 450;
 const PEEK_CHAINS = ['evm', 'bitcoin', 'solana'];
 
+// The memoised unwrap is plaintext key material while the wallet is still
+// locked, so it is short-lived: dropped after this long without being used,
+// when the page is hidden or loses focus, and as soon as the password changes.
+const PEEK_VAULT_IDLE_MS = 60 * 1000;
+
 const peek = {
   timer: null,
   seq: 0,              // stamps each attempt; a stale result is dropped
   views: new Map(),    // "chain:address" → Promise<view-account id>
   vaultPw: null,       // memoised vault unwrap: editing the passphrase must not
-  vaultMnemonic: null  // re-run the vault KDF for a password that hasn't changed
+  vaultMnemonic: null, // re-run the vault KDF for a password that hasn't changed
+  vaultUsed: 0,        // Date.now() of its last use
+  vaultTimer: null     // drops it once idle
 };
 
 // Unwrap the vault for `pw`, memoised. Returns null when the password is wrong
 // or absent — which is not an error here, just "nothing to preview yet".
 function peekVaultMnemonic(pw) {
-  if (peek.vaultPw === pw) return peek.vaultMnemonic;
+  // Checked on use too: a background tab's timers may run late.
+  if (peek.vaultPw !== null && Date.now() - peek.vaultUsed >= PEEK_VAULT_IDLE_MS) peekForgetVault();
+  if (peek.vaultPw !== null && peek.vaultPw === pw) { peekTouchVault(); return peek.vaultMnemonic; }
   const blob = localStorage.getItem(STORAGE.vault);
   let m = null;
   // Through the backoff: a wrong password here is a guess like any other.
@@ -872,11 +883,21 @@ function peekVaultMnemonic(pw) {
   if (m && m.startsWith('{')) m = null; // a key vault: no phrase to preview
   peek.vaultPw = pw;
   peek.vaultMnemonic = m;
+  peekTouchVault();
   return m;
 }
 
-// Drop the memoised plaintext (on unlock, or when the vault goes away).
+function peekTouchVault() {
+  peek.vaultUsed = Date.now();
+  clearTimeout(peek.vaultTimer);
+  peek.vaultTimer = setTimeout(peekForgetVault, PEEK_VAULT_IDLE_MS);
+}
+
+// Drop the memoised plaintext (on unlock, lock, idle, page hidden or blurred,
+// a password edit, or when the vault goes away).
 function peekForgetVault() {
+  clearTimeout(peek.vaultTimer);
+  peek.vaultTimer = null;
   peek.vaultPw = null;
   peek.vaultMnemonic = null;
 }
@@ -1955,6 +1976,12 @@ function wireStaticEvents() {
   // through the wrong-password backoff, and the prefixes of a password being
   // typed are not guesses — a pause while typing must not count as one.
   $('#pwUnlock').onchange = () => { if ($('#passphraseUnlock').value) unlockPeek(); };
+  // Any edit of the password (cleared, retyped) drops the unwrap made with the
+  // old one; so does leaving the page (hidden, switched away from, unloaded).
+  $('#pwUnlock').addEventListener('input', peekForgetVault);
+  window.addEventListener('blur', peekForgetVault);
+  window.addEventListener('pagehide', peekForgetVault);
+  document.addEventListener('visibilitychange', () => { if (document.hidden) peekForgetVault(); });
   $('#forgetFromUnlock').onclick = () => confirmRemove();
 
   // --- MPC unlock (on-device committee wallet) ---
