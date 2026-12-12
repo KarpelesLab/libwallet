@@ -1,5 +1,37 @@
 ## Unreleased
 
+- **(change) Phishing denylist; dApp origin checks.** New
+  `web3.setPhishingList(config)` loads (or, with null, clears) a phishing
+  denylist in MetaMask's `eth-phishing-detect` format (`blacklist`,
+  `whitelist`, `fuzzylist`, `tolerance`), matched as that project does:
+  allowlist first, then the blocklist (domain or any subdomain), then fuzzy
+  (Levenshtein) matching. The list is stored and survives a restart; nothing
+  is bundled. A listed origin is refused with EIP-1193 error 4100 for
+  **every** method, before any prompt, including a site that was already
+  connected. `web3.checkOrigin(url)` classifies a page before it is loaded.
+  `ConnectRequest` gains `origin` (full ASCII origin), `originUnicode`
+  (punycode decoded), `originClassification` (`trusted` / `unknown` /
+  `lookalike`), `originTrusted`, `knownName`, `lookalikeOf`,
+  `originWarnings` (`punycode`, `mixed_script`, `confusable_script`,
+  `lookalike`, `insecure_origin`, …) and `disclosure` (what connecting
+  grants: account read access, signature and transaction requests). A small
+  curated trusted-dApp list is embedded; `web3.setTrustedOrigins` extends or
+  replaces it.
+- **(change) Secure-context gating.** `Web3:request` refuses `http://`
+  origins (EIP-1193 4100) unless the host is `localhost`, `*.localhost`,
+  `127.0.0.0/8` or `::1`, and the injected provider no longer installs on a
+  page that is not a secure context. LAN development setups
+  (`http://192.168.x.y:3000`) break unless the app calls
+  `web3.setAllowInsecureOrigins(true)` and regenerates the injection script.
+- **(change) Block explorer URLs are validated.** A network's
+  `BlockExplorer`, from `Network:create` or a dApp's
+  `wallet_addEthereumChain` `blockExplorerUrls`, must be `https://` on a
+  public host (no localhost, private / link-local IPs, `.local`,
+  `.internal`, single-label names, or user names). Such a URL is refused
+  (`wallet_addEthereumChain` answers -32602 before any prompt), not
+  stripped. A stored network saved earlier with such a URL keeps working:
+  its links fall back to the chain registry's explorer, and an update
+  resets it to `auto`.
 - **EIP-55 checks on every EVM signing path.** **(change)** A recipient
   written in mixed case must be its exact EIP-55 checksum on every EVM
   signer: the Ledger, air-gap, CatCard and Bitfi flows used to sign such a

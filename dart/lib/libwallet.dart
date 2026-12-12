@@ -86,6 +86,14 @@ export 'src/models/request_event.dart'
         TypedDataToken,
         UnknownPendingRequest;
 export 'src/models/web3_connection.dart' show Web3Connection;
+export 'src/models/origin_check.dart'
+    show
+        OriginCheck,
+        OriginClassification,
+        OriginLookalike,
+        ConnectDisclosure,
+        TrustedOrigin,
+        PhishingListStatus;
 export 'src/models/name_resolution.dart' show NameResolution, ReverseName;
 export 'src/models/recipient_check.dart'
     show RecipientCheck, RecipientLookalike;

@@ -568,4 +568,74 @@ void main() {
       expect(assetWithKey('no-dots').tokenAddress, isNull);
     });
   });
+
+  group('ConnectRequest origin fields', () {
+    test('parses classification, warnings and disclosure', () {
+      final r = PendingRequest.fromJson({
+        'Id': 'req-1',
+        'Type': 'connect',
+        'Status': 'pending',
+        'Host': 'https://xn--80ak6aa92e.com',
+        'Value': {
+          'method': 'eth_requestAccounts',
+          'family': 'evm',
+          'origin': 'https://xn--80ak6aa92e.com',
+          'originUnicode': 'https://аррӏе.com',
+          'originClassification': 'lookalike',
+          'originTrusted': false,
+          'lookalikeOf': {'origin': 'https://apple.example', 'name': 'Apple'},
+          'originWarnings': [
+            {'code': 'punycode', 'severity': 'warn', 'message': 'm'},
+          ],
+          'disclosure': {
+            'accountRead': true,
+            'requestSignatures': true,
+            'requestTransactions': true,
+            'text': 'This site will be able to see ...',
+          },
+        },
+      }) as ConnectRequest;
+      expect(r.origin, 'https://xn--80ak6aa92e.com');
+      expect(r.originUnicode, 'https://аррӏе.com');
+      expect(r.originClassification, OriginClassification.lookalike);
+      expect(r.originTrusted, isFalse);
+      expect(r.knownName, isNull);
+      expect(r.lookalikeOf!.name, 'Apple');
+      expect(r.originWarnings.single.code, 'punycode');
+      expect(r.disclosure!.requestTransactions, isTrue);
+    });
+
+    test('defaults for an older core', () {
+      final r = PendingRequest.fromJson({
+        'Id': 'req-2',
+        'Type': 'connect',
+        'Host': 'https://dapp.example',
+        'Value': {'method': 'eth_requestAccounts'},
+      }) as ConnectRequest;
+      expect(r.origin, 'https://dapp.example');
+      expect(r.originClassification, OriginClassification.unknown);
+      expect(r.originWarnings, isEmpty);
+      expect(r.disclosure, isNull);
+    });
+
+    test('OriginCheck parses a phishing verdict', () {
+      final c = OriginCheck.fromJson({
+        'origin': 'https://evil.example',
+        'originUnicode': 'https://evil.example',
+        'host': 'evil.example',
+        'hostUnicode': 'evil.example',
+        'classification': 'phishing',
+        'phishing': {'type': 'blocklist', 'match': 'evil.example'},
+        'secureContext': true,
+        'allowed': false,
+        'warnings': [
+          {'code': 'phishing', 'severity': 'block', 'message': 'm'},
+        ],
+      });
+      expect(c.classification, OriginClassification.phishing);
+      expect(c.phishingMatch, 'evil.example');
+      expect(c.allowed, isFalse);
+      expect(c.warnings.single.isBlocking, isTrue);
+    });
+  });
 }

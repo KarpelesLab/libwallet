@@ -3,6 +3,7 @@ import 'dart:typed_data';
 
 import 'account.dart';
 import 'network.dart';
+import 'origin_check.dart';
 import 'transaction.dart';
 import 'wc_session.dart';
 
@@ -194,6 +195,39 @@ class ConnectRequest extends PendingRequest {
     if (list is! List) return const [];
     return list.whereType<String>().toList();
   }
+
+  /// Full ASCII origin (`scheme://host[:port]`, punycode host). Show it in
+  /// full, never truncated (WSC 4.14). Falls back to [host].
+  String get origin => _v?['origin'] as String? ?? host;
+
+  /// [origin] with `xn--` labels decoded. When it differs from [origin],
+  /// show both: the decoded form is what the user reads, the ASCII form is
+  /// what it really is.
+  String get originUnicode => _v?['originUnicode'] as String? ?? origin;
+
+  /// `trusted`, `unknown` or `lookalike` (a phishing origin is refused before
+  /// any prompt).
+  OriginClassification get originClassification =>
+      OriginClassification.parse(_v?['originClassification'] as String?);
+
+  /// Whether the origin is an exact entry of the trusted-dApp list.
+  bool get originTrusted => _v?['originTrusted'] == true;
+
+  /// Display name of a trusted origin.
+  String? get knownName => _v?['knownName'] as String?;
+
+  /// The trusted origin a lookalike resembles.
+  OriginLookalike? get lookalikeOf => OriginLookalike.fromJson(_v?['lookalikeOf']);
+
+  /// Origin advisories: `punycode`, `invalid_punycode`, `mixed_script`,
+  /// `confusable_script`, `lookalike`, `trusted_host_other_origin`,
+  /// `insecure_origin`, `loopback_origin`, `ip_address`, `origin_userinfo`.
+  List<TxSignWarning> get originWarnings =>
+      originWarningsFromJson(_v?['originWarnings']);
+
+  /// What connecting grants (account read access, signature and transaction
+  /// requests), with a ready-made sentence.
+  ConnectDisclosure? get disclosure => ConnectDisclosure.fromJson(_v?['disclosure']);
 }
 
 /// Unified on-chain transaction-signing request — covers

@@ -1,4 +1,5 @@
 import '../client/transport.dart';
+import '../models/origin_check.dart';
 
 /// Web3 JSON-RPC proxy + webview injection helper.
 class Web3Api {
@@ -95,5 +96,77 @@ class Web3Api {
       if (host != null) 'Host': host,
     });
     return (data as Map)['script'] as String;
+  }
+
+  /// Classify an origin (or URL) without a request: trusted / unknown /
+  /// lookalike / phishing, decoded host, warnings, and whether
+  /// [request] would serve it. Call it before loading a page to show a
+  /// phishing interstitial (THRE-003).
+  Future<OriginCheck> checkOrigin(String origin) async {
+    final data = await _conn.request('Web3:checkOrigin', 'POST', {
+      'Origin': origin,
+    });
+    return OriginCheck.fromJson(Map<String, dynamic>.from(data as Map));
+  }
+
+  /// Load or replace the phishing denylist with a MetaMask
+  /// `eth-phishing-detect` config (`blacklist`, `whitelist`, `fuzzylist`,
+  /// `tolerance`, `version`; e.g. the decoded
+  /// https://raw.githubusercontent.com/MetaMask/eth-phishing-detect/main/src/config.json).
+  /// Pass null to clear it. The list is stored, so it keeps applying after a
+  /// restart; refresh it periodically. A listed origin is refused (EIP-1193
+  /// 4100) for every method, before any prompt.
+  Future<PhishingListStatus> setPhishingList(Map<String, dynamic>? list) async {
+    final data = await _conn.request('Web3:setPhishingList', 'POST', {
+      'List': list,
+    });
+    return PhishingListStatus.fromJson(Map<String, dynamic>.from(data as Map));
+  }
+
+  /// Status of the loaded phishing denylist.
+  Future<PhishingListStatus> phishingListStatus() async {
+    final data = await _conn.request('Web3:phishingListStatus', 'POST', {});
+    return PhishingListStatus.fromJson(Map<String, dynamic>.from(data as Map));
+  }
+
+  /// Extend (default) or, with [replace], replace the embedded trusted-dApp
+  /// list. Origins must be https and match exactly (scheme, host, port).
+  /// An empty list without [replace] restores the embedded list.
+  Future<List<TrustedOrigin>> setTrustedOrigins(
+    List<TrustedOrigin> origins, {
+    bool replace = false,
+  }) async {
+    final data = await _conn.request('Web3:setTrustedOrigins', 'POST', {
+      'Origins': origins.map((o) => o.toJson()).toList(),
+      'Replace': replace,
+    });
+    return _trusted(data);
+  }
+
+  /// The effective trusted-dApp list.
+  Future<List<TrustedOrigin>> trustedOrigins() async {
+    return _trusted(await _conn.request('Web3:trustedOrigins', 'POST', {}));
+  }
+
+  static List<TrustedOrigin> _trusted(dynamic data) => (data as List)
+      .whereType<Map>()
+      .map((e) => TrustedOrigin.fromJson(Map<String, dynamic>.from(e)))
+      .toList();
+
+  /// Allow non-loopback `http://` origins (default false). By default
+  /// [request] refuses them with EIP-1193 4100 and the injected provider
+  /// does not install on a non-secure page; `localhost` / `127.0.0.1` /
+  /// `::1` are always allowed. Enable only for LAN development. Re-generate
+  /// the [injectionScript] after changing it.
+  Future<void> setAllowInsecureOrigins(bool allow) async {
+    await _conn.request('Web3:setConfig', 'POST', {
+      'AllowInsecureOrigins': allow,
+    });
+  }
+
+  /// Whether non-loopback `http://` origins are allowed.
+  Future<bool> allowInsecureOrigins() async {
+    final data = await _conn.request('Web3:getConfig', 'POST', {});
+    return (data as Map)['AllowInsecureOrigins'] == true;
   }
 }
