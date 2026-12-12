@@ -1,4 +1,12 @@
-## Unreleased
+## 0.5.17
+
+KeyTool, private-key wallets and Wallet Security Framework release.
+Highlights: the memory-only KeyTool (advanced Bitcoin / EVM / Solana
+transactions, watch-only keys, EIP-7702 and EIP-4844), private-key
+wallets in many formats, the gaps of Coinspect's Wallet Security
+Framework closed (see `docs/wallet-security-framework.md`), per-chain
+Litecoin / Dogecoin / Bitcoin Cash accounts, and WalletConnect over the
+public relay. Behaviour changes apps may notice are marked **(change)**.
 
 - **(new) KeyTool EVM: EIP-7702 (set code) and EIP-4844 (blob)
   transactions.** A spec takes `type: 'eip7702'` with an
