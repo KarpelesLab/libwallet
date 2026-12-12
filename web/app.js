@@ -1262,13 +1262,59 @@ function confirmSend(p) {
     <div class="card-pad stack" style="--gap:18px">
       <div class="eyebrow">${p.hw ? 'Confirm · signed on your hardware wallet' : 'Confirm · signed on this device'}</div>
       <h2 class="title">Review transaction</h2>
+      <div id="confirmRecipient" class="stack" style="--gap:10px"></div>
       <div class="panel" style="padding:4px 16px">${rows}</div>
       <div class="err-inline" id="confirmErr"></div>
       <div class="btn-row">
         <button class="btn subtle" type="button" data-close>Cancel</button>
-        <button class="btn primary grow" type="button" id="confirmBroadcast">${p.hw ? 'Continue on device' : 'Sign &amp; broadcast'}</button>
+        <button class="btn primary grow" type="button" id="confirmBroadcast" disabled>${p.hw ? 'Continue on device' : 'Sign &amp; broadcast'}</button>
       </div>
     </div>`);
+
+  // Recipient checks (Recipient:check): denylisted blocks the send; a
+  // lookalike of a known address (address poisoning) must be acknowledged;
+  // a first-time recipient gets a notice. The button stays disabled until
+  // the check answers (enabled anyway if it fails: it is advisory).
+  const recipientBox = (color, title, body) =>
+    `<div class="panel" style="padding:12px 16px;border:2px solid ${color};color:var(--text)">
+       <div style="font-weight:700;color:${color}">${title}</div><div style="margin-top:4px">${body}</div></div>`;
+  const recipientReady = (ok) => { const b = $('#confirmBroadcast'); if (b) b.disabled = !ok; };
+  backendRequest('Recipient:check', 'POST', { Address: p.to, Chain: p.chain }).then((r) => {
+    const box = $('#confirmRecipient');
+    if (!box) return;
+    if (r.denylisted) {
+      box.innerHTML = recipientBox('var(--danger)', 'Known malicious address',
+        `This recipient is on the list of known scam addresses${r.denylistLabel ? ` (${esc(r.denylistLabel)})` : ''}. Sending is blocked.`);
+      recipientReady(false);
+      return;
+    }
+    let html = '';
+    for (const l of r.lookalikes || []) {
+      const what = l.source === 'contact' ? `your contact ${esc(l.name || '')}`
+        : l.source === 'account' ? 'one of your own accounts' : 'an address you sent to before';
+      html += recipientBox('var(--danger)', 'Possible address poisoning',
+        `This address looks like ${what} but is <b>different</b>:<br>
+         <code style="word-break:break-all">${esc(r.address)}</code> (this one)<br>
+         <code style="word-break:break-all">${esc(l.address)}</code> (known)<br>
+         Scammers send dust from lookalike addresses so they show up in your history. Compare every character.`);
+    }
+    if (html) {
+      html += `<label style="display:flex;gap:8px;align-items:center"><input type="checkbox" id="confirmLookalikeOk" /> I compared the whole address and want to send to it</label>`;
+    }
+    if (r.firstTime) {
+      html += recipientBox('var(--warn)', 'First-time recipient',
+        r.historyCovered ? 'You have not sent to this address before and it is not a saved contact. Check it carefully.'
+          : 'This address is not a saved contact, and this browser keeps no send history. Check it carefully.');
+    }
+    box.innerHTML = html;
+    const ack = $('#confirmLookalikeOk');
+    if (ack) {
+      recipientReady(false);
+      ack.onchange = () => recipientReady(ack.checked);
+    } else {
+      recipientReady(true);
+    }
+  }).catch(() => recipientReady(true));
 
   $('#confirmBroadcast').onclick = async () => {
     const btn = $('#confirmBroadcast');
