@@ -830,11 +830,20 @@ async function keytoolScenario(page, check, origin) {
   check(wide.length === 0, 'signed EVM and Solana results fit a 375 px screen', wide);
   await page.send('Emulation.clearDeviceMetricsOverride');
 
+  // A custom node for the EVM pane: a host off the CSP is refused, a local
+  // one accepted and named in the go-online confirmation below.
+  await page.ev(`$('#txtab-evm').click(); const f = $('#txEvm');
+    const box = [...f.querySelectorAll('label')].find(l => /Use another node/.test(l.textContent)).querySelector('input');
+    box.click(); set(byLabel(f, 'RPC URL'), 'https://rpc.example.org/'); return 1`);
+  check(await page.ev(`return /security policy blocks/.test($('#txEvm .kt-rpc').textContent)`), 'custom RPC off the CSP refused');
+  await page.ev(`set(byLabel($('#txEvm'), 'RPC URL'), 'http://127.0.0.1:8545/'); return 1`);
+
   // Go online: the confirmation names the hosts; Cancel keeps the page offline.
   await page.ev(`$('#netToggle').click(); return 1`);
   await page.until(`return $('#confirmDialog').open`, 'go-online confirmation');
   const text = await page.ev(`return $('#confirmText').textContent`);
   check(/rpc\.modchain\.net/.test(text) && /api\.mycryptoapi\.com/.test(text), 'go-online dialog names rpc.modchain.net and the EVM node', text);
+  check(/custom node you set: 127\.0\.0\.1:8545/.test(text), 'go-online dialog names the custom node', text);
   await page.ev(`$('#confirmCancel').click(); return 1`);
   check(await page.ev(`return !$('#confirmDialog').open && /Offline/.test($('#netLabel').textContent)`), 'Cancel keeps the page offline');
   await page.ev(`$('#netToggle').click(); return 1`);
