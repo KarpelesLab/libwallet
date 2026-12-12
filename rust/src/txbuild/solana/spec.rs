@@ -376,7 +376,7 @@ pub(crate) fn decode_data(data: &str, encoding: Option<&str>) -> Result<Vec<u8>,
     match encoding.unwrap_or("hex") {
         "hex" => {
             let h = d.strip_prefix("0x").unwrap_or(d);
-            if h.len() % 2 != 0 {
+            if !h.len().is_multiple_of(2) {
                 return Err("odd-length hex".into());
             }
             (0..h.len()).step_by(2).map(|i| u8::from_str_radix(&h[i..i + 2], 16).map_err(|_| "bad hex".to_string())).collect()
