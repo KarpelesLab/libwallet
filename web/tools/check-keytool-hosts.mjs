@@ -48,10 +48,11 @@ for (const c of EVM_CHAINS) {
 const expectedHosts = [MODCHAIN_HOST, ...new Set(EVM_CHAINS.map(c => registryHost.get(c.id) || c.host))];
 const expectedSrc = ["'self'", ...expectedHosts.map(h => `https://${h}`), ...LOOPBACK];
 const html = readFileSync(htmlPath, 'utf8');
-const m = /connect-src ([^;"]*)/.exec(html);
+// The CSP meta tag's connect-src (not the comment above it that names it).
+const m = /(http-equiv="Content-Security-Policy"\s+content="[^"]*?connect-src )([^;"]*)/.exec(html);
 if (!m) problems.push('index.html: no connect-src in the Content-Security-Policy');
 else {
-  const have = m[1].trim().split(/\s+/);
+  const have = m[2].trim().split(/\s+/);
   const missing = expectedSrc.filter(s => !have.includes(s));
   const extra = have.filter(s => !expectedSrc.includes(s));
   if (missing.length) problems.push(`index.html connect-src lacks ${missing.join(' ')}`);
@@ -64,7 +65,7 @@ if (write && problems.length) {
     common = common.replace(new RegExp(`(\\{ id: ${id}, [^\\n]*host: ')[^']*(')`), `$1${host}$2`);
   }
   writeFileSync(commonPath, common);
-  if (m) writeFileSync(htmlPath, html.replace(m[0], `connect-src ${expectedSrc.join(' ')}`));
+  if (m) writeFileSync(htmlPath, html.replace(m[0], `${m[1]}${expectedSrc.join(' ')}`));
   console.log(`rewrote ${commonPath} and ${htmlPath}:\n  ${problems.join('\n  ')}\nreview the diff, then run again without --write`);
   process.exit(0);
 }
