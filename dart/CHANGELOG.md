@@ -10,6 +10,32 @@
   A Bitcoin plan may spend coins of a watch-only P2WPKH, P2PKH or P2TR
   *address* (no public key): its input's `pubkey` is empty and its PSBT
   input carries no key; a P2SH address is still refused.
+- **(new) Per-chain Bitcoin-family accounts: `Account.chain`,
+  `AccountApi.list(chain:)`.** A hardware / air-gapped signer's account is
+  for one chain (its coin type: Litecoin 2, Dogecoin 3, Bitcoin Cash 145,
+  Bitcoin 0); `Account.chain` names it (`Chain` in the JSON, also on the
+  accounts `AirgapApi` / `LedgerApi` / `CatCardApi` imports return) and is
+  null for an account serving every chain. `list(chain: 'litecoin')` (or
+  `'bitcoin.litecoin'`) lists only the accounts usable there; `list(wallet:)`
+  now really filters by wallet.
+- **(change) A signer's Litecoin/Dogecoin account is read on its own chain.**
+  Balance, UTXOs, addresses, `prepareTransaction`, sends and air-gapped
+  requests of such an account use its chain's node whatever network is
+  current (it used to be the Bitcoin node's view of a Litecoin xpub), and a
+  `network` / `ChainId` of another chain is refused (400). A
+  `prepareTransaction` / `signAndSendTransaction` with a `ChainId` asks
+  that chain's node, not the current network's; without one, the
+  network's chain is used (no longer always `bitcoin`). A Bitcoin-family
+  chain no node serves is refused (`no node for the bitcoin-family chain`)
+  unless its network has its own RPC.
+- **(change) An imported Litecoin/Dogecoin account shows its own address.**
+  `Account.address` is the first address in its chain's format (`ltc1…` /
+  `M…`, `D…`) and `uri` names the chain (`litecoin:`, `dogecoin:`), no
+  longer a Bitcoin-format address or the current network's. A signer key
+  with no address on its chain (P2WPKH at coin type 3) is skipped at import.
+  Accounts imported before keep their stored address. The air-gapped
+  signer's accepted Bitcoin-family transaction carries `chainId` and is
+  broadcast to that chain's node.
 
 - **(new) KeyTool Solana: v0 messages with address lookup tables.** A
   `solBuild` / `solPrepare` spec takes `version: 'v0'` and

@@ -36,6 +36,14 @@ class Account {
   /// Timestamp when the account was last updated.
   final DateTime updated;
 
+  /// The one Bitcoin-family chain this account's keys are for, when there is
+  /// one: a hardware / air-gapped signer's Litecoin account (coin type 2) is
+  /// `litecoin`, its Dogecoin account (3) `dogecoin`, its Bitcoin account
+  /// `bitcoin`. Its balance, coins and addresses are of that chain only, and
+  /// requests naming another chain are refused. Null for every other account
+  /// (a wallet's own Bitcoin account serves every Bitcoin-family chain).
+  final String? chain;
+
   const Account({
     required this.id,
     required this.wallet,
@@ -49,6 +57,7 @@ class Account {
     required this.chaincode,
     required this.created,
     required this.updated,
+    this.chain,
   });
 
   factory Account.fromJson(Map<String, dynamic> json) {
@@ -65,6 +74,7 @@ class Account {
       chaincode: json['Chaincode'] as String? ?? '',
       created: DateTime.parse(json['Created'] as String),
       updated: DateTime.parse(json['Updated'] as String),
+      chain: json['Chain'] as String?,
     );
   }
 
@@ -81,6 +91,7 @@ class Account {
         'Chaincode': chaincode,
         'Created': created.toIso8601String(),
         'Updated': updated.toIso8601String(),
+        if (chain != null) 'Chain': chain,
       };
 
   /// True when this account has no backing wallet (created via

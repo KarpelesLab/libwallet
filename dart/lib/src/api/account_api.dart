@@ -14,10 +14,16 @@ class AccountApi {
 
   AccountApi(this._conn);
 
-  /// List all accounts. Optionally filter by wallet ID.
-  Future<List<Account>> list({String? wallet}) async {
+  /// List all accounts. Optionally filter by [wallet] ID, and by [chain]:
+  /// a Bitcoin-family chain id (`litecoin`) or network key
+  /// (`bitcoin.litecoin`) lists only the Bitcoin accounts whose coins can be
+  /// on that chain — a signer's account of that chain ([Account.chain]), or
+  /// one serving every chain — never a signer's account of another chain.
+  /// Use it to pick the account to show or send Litecoin / Dogecoin with.
+  Future<List<Account>> list({String? wallet, String? chain}) async {
     final params = <String, dynamic>{};
     if (wallet != null) params['Wallet'] = wallet;
+    if (chain != null) params['Chain'] = chain;
     final data = await _conn.request('Account', 'GET', params.isNotEmpty ? params : null);
     if (data == null) return [];
     return (data as List)
