@@ -3,8 +3,8 @@
 KeyTool is a workbench for keys the user holds outside any libwallet wallet:
 import them in whatever format another wallet exported, see every address
 they control, export them in another format, sign and verify messages, and
-(through the transaction builders in `rust/src/txbuild/`) build and sign
-transactions with them.
+build and sign Bitcoin-family, EVM and Solana transactions with them (see
+[Transactions](#transactions)).
 
 It works the same natively (Dart, through the FFI) and in the browser (the
 wasm build): every call is a `KeyTool:<action>` request.
@@ -165,8 +165,12 @@ Sign with a held key, named by `Key` or by one of its addresses (which also
 sets `Chain` and `Kind`). `Message` is text, or hex / base64 per
 `MessageEncoding` (`utf8` default, `hex`, `base64`). `Scheme`:
 
-- `evm`: EIP-191 `personal_sign`. `Signature` is 0x-hex `r ‖ s ‖ v` (v
-  27/28).
+- `evm`: EIP-191 `personal_sign` (the prefix is added here; `Message` is
+  the raw bytes per `MessageEncoding`). `Signature` is 0x-hex `r ‖ s ‖ v`
+  (v 27/28).
+- `eip712`: EIP-712 typed data (`eth_signTypedData_v4`). `Message` is the
+  typed-data JSON document. Same signature form as `evm`; the reply adds
+  `Digest`, `DomainHash` and `MessageHash`.
 - `bitcoin`: the legacy signed message (`signmessage`) with a BIP-137 header
   for the address type: `p2pkh` (default), `p2pukh`, `p2wpkh`, `p2sh:p2wpkh`,
   under the chain's magic (`Bitcoin Signed Message:\n`, Litecoin's, …).
@@ -181,11 +185,203 @@ Returns `{Scheme, Signature, Address, Key, Chain?, Kind?}`.
 ### `KeyTool:verifyMessage` {Scheme, Message, MessageEncoding?, Signature, Address, Chain?}
 
 No session needed. Returns `{Scheme, Valid, Address, Signer?}` (`Signer`: the
-EVM address the signature recovers to). BIP-322 verification runs Bitcoin
+EVM address the signature recovers to, for `evm` and `eip712`). BIP-322 verification runs Bitcoin
 Core's script rules, so any witness-only address (P2WPKH, P2TR, P2WSH)
 verifies. The Bitcoin-family chain is inferred from the address when `Chain`
 is omitted. A malformed signature or address is an error; a valid-looking
 signature by another key is `Valid: false`.
+
+## Transactions
+
+Bitcoin-family, EVM and Solana transactions are built and signed from held
+keys by the engines in `rust/src/txbuild/` (each module's documentation gives
+the full JSON shapes). Keys are named by KeyTool id (`k1`) or by one of their
+addresses. Replies carry public data only, and errors name keys by id or
+address, never by their secret.
+
+### Offline by default; the network only when asked
+
+Every request below is offline unless it is marked **online**, or one of its
+online flags (`Online`, `Fill`, `Prepare`, `Simulate`, `Send`, `Broadcast`)
+is set. Online work goes to `Rpc` when given (an `http(s)` URL; loopback is
+allowed for development), otherwise to the documented default:
+
+| Chain | Default endpoint |
+|---|---|
+| Bitcoin family | the wallet's modchain endpoint for the chain |
+| EVM | the chain registry's first public `https` RPC that needs no API key |
+| Solana | the wallet's modchain mainnet endpoint |
+
+The reply's `Rpc` says which was used. **An RPC call shows the node your
+addresses and your IP address**, and a node asked about several addresses in
+one session can link them as one owner. Use a node you trust (your own), or
+stay offline: give the coins, nonce, fees and blockhash yourself and
+broadcast elsewhere.
+
+Signing never happens while the network is in use: a request reads what it
+needs (addresses, public keys) from the session, releases it, talks to the
+node, then takes the session again only for the signing call.
+
+### Bitcoin family (`btc*`)
+
+Chains: `bitcoin`, `bitcoin-testnet` (testnet, signet, regtest), `litecoin`,
+`monacoin`, `dogecoin`, `bitcoin-cash`. One transaction may spend coins of
+several held keys, each input signed by the key that owns it (P2PKH,
+uncompressed P2PKH, P2WPKH, P2SH-P2WPKH, P2TR key path).
+
+#### `KeyTool:btcPlan` {Session, Tx, Order?, AntiFeeSniping?, Height?, Online?, From?, Priority?, SpacingMs?, Rpc?}
+
+Choose the coins, lay out the outputs and the fee; nothing is signed. `Tx` is
+the engine's `PlanRequest` (`txbuild/bitcoin/plan.rs`): `{ChainId, UTXOs,
+Inputs?, Exclude?, ConfirmedOnly?, Outputs, Change, FeeRate | Fee, Version?,
+Locktime?, RBF?, PrevTxs?}`. A coin's `key` is a key id or address, or may be
+left out when its `address` / `script_pubkey` is a held key's.
+Returns `{Plan, Preview, Height?, Rpc?}`.
+
+Privacy defaults, applied here rather than in the engine:
+
+- **`Change` is required** (unless an output takes the `"max"`): a held key's
+  address `{"key": id | address, "script": "p2wpkh" | "p2tr" | …}`, any
+  address of the chain, or `"none"` (what is left goes to the fee). KeyTool
+  never sends change back to an input's address on its own.
+- **`Order`**: `random` (default: outputs, and inputs unless `Tx.Inputs` pins
+  them, shuffled with the OS RNG), `bip69` (BIP-69 sort), or `as-given`. An
+  input signing with `SINGLE` requires `as-given`.
+- **Anti-fee-sniping**: without an explicit `Tx.Locktime`, the locktime is
+  set to the tip height (one time in ten up to 99 blocks earlier, as Bitcoin
+  Core does) when the height is known: `Height` offline, or read from the
+  node with `Online`. The inputs' default sequence then lets it apply.
+  `AntiFeeSniping: false` turns it off; `true` makes a missing height an
+  error. An explicit `Tx.Locktime` always wins.
+
+`Online` (opt-in) fills what `Tx` leaves out: the coins of `From` (key ids:
+every address of the key on that chain; or held addresses) when `UTXOs` is
+empty, a fee rate (`Priority` `low` / `medium` / `high`) when neither
+`FeeRate` nor `Fee` is given, the tip height, and the previous transactions
+of legacy inputs.
+
+#### `KeyTool:btcSign` {Session, Plan, Online?, Broadcast?, Rpc?}
+
+Sign the plan as it stands (checked again first: fee = inputs − outputs, each
+input locked to the key it names, legacy amounts against their previous
+transactions). Every key must be held; to sign only some inputs use a PSBT.
+`Online` fetches legacy inputs' previous transactions; `Broadcast` sends the
+result (the node must report its txid). Returns `{Signed: {Raw, Txid, Wtxid,
+VSize, Weight, Fee, FeeRate}, Preview, Plan, Txid?, Rpc?}`.
+
+#### PSBT (BIP-174)
+
+- `KeyTool:btcPsbt` {Plan, Online?, Rpc?}: the unsigned plan as a PSBT
+  (`Online`: with every input's previous transaction). `{Psbt (base64),
+  PsbtHex}`.
+- `KeyTool:btcPsbtSign` {Session, Psbt, Keys?, AllowSighash?, ChainId?}: sign
+  every input a held key can, in any PSBT (`Keys`: ids or addresses; default
+  every held secp256k1 key). Only sighash types committing to the whole
+  transaction, unless `AllowSighash` (names: `NONE`, `SINGLE|ANYONECANPAY`,
+  …) adds some. `{Psbt, PsbtHex, Signed: [{input, key}], Preview?}`
+  (`Preview` with `ChainId`).
+- `KeyTool:btcPsbtCombine` {Psbts}: `{Psbt, PsbtHex}`.
+- `KeyTool:btcPsbtFinalize` {Psbt, Extract?}: `{Psbt, PsbtHex, Finalized,
+  Signed?}`.
+- `KeyTool:btcPsbtExtract` {Psbt}: the network transaction, checked by the
+  script interpreter. `{Signed}`.
+
+`Psbt` is base64 or hex.
+
+#### `KeyTool:btcPreview` {ChainId, Plan | Raw | Psbt, Session?, PrevTxs?}
+
+What a plan (needs the session), a raw transaction (with `PrevTxs`
+`{txid: raw hex}` to know amounts) or a PSBT does: inputs with the held key
+that signs each, outputs, fee and rate, size, RBF, and warnings
+(`common_ownership`, `change_not_held`, `address_reuse`, `high_fee_rate`, …;
+see `txbuild/bitcoin/preview.rs`). `{Preview}`.
+
+#### Online: `btcUtxos`, `btcFeeRate`, `btcBroadcast`
+
+- `KeyTool:btcUtxos` {Session, ChainId, From, SpacingMs?, Rpc?}: the unspent
+  coins of `From` as `Tx.UTXOs` entries. `{UTXOs, Rpc}`. **All the addresses
+  are asked of one node, which can link them.** `SpacingMs` (up to 600000)
+  asks each address on its own, in a random order, a random 0 to 2 ×
+  `SpacingMs` apart: the node still sees one IP, but not one burst of
+  addresses. (`btcPlan` takes `SpacingMs` too.)
+- `KeyTool:btcFeeRate` {ChainId, Priority?, Rpc?}: `{FeeRate (sat/vB),
+  Target (blocks), Rpc}`.
+- `KeyTool:btcBroadcast` {ChainId, Raw, Rpc?}: `{Txid, Rpc}`; refused if the
+  node reports another txid.
+
+### EVM (`evm*`)
+
+`Tx` is the engine's spec (`txbuild/evm.rs`), camelCase: `{key, from?,
+chainId, type?, nonce, gas, gasPrice | maxFeePerGas + maxPriorityFeePerGas,
+to, value?, data? | call?, accessList?}`; `call` builds calldata from an ABI
+signature, or an ERC-20 transfer / approve. Legacy (EIP-155), EIP-2930 and
+EIP-1559. `Tx.key` is a key id or one of its addresses; with a session, `from`
+is set to the key's address. `Signatures` (function signatures) helps the
+preview decode calldata; `Balance` (wei) enables its balance check.
+
+- `KeyTool:evmSign` {Session, Tx, Fill?, Broadcast?, Rpc?, Balance?,
+  Signatures?}: build and sign. `Fill` (online) first completes the spec from
+  the node; `Broadcast` (online) sends it after checking the node's chain id.
+  `{Signed: {type, chainId, from, raw, hash, unsigned, signingHash}, Preview,
+  Tx, Filled?, Balance?, Rpc?, Hash?}`.
+- `KeyTool:evmPrepare` {Tx, Session?, Fill?, Rpc?}: for an external signer,
+  `{Unsigned: {type, chainId, unsigned, signingHash}, Preview, Tx, …}`.
+  `Tx.key` may be left out (then `Fill` needs `Tx.from`).
+- `KeyTool:evmAttachSignature` {Tx, Signature, From?, Session?}: put an
+  external 65-byte `r ‖ s ‖ v` (or 64-byte `r ‖ s`) hex signature on the
+  transaction; it must recover to `From` / `Tx.from` / the key when one is
+  given. `{Signed, Preview}`.
+- `KeyTool:evmPreview` {Raw | Tx, Session?, Balance?, Signatures?}: explain
+  a raw transaction (signed or unsigned) or a spec: fees, decoded calldata,
+  warnings (`unlimitedApproval`, `contractCreation`, `insufficientBalance`,
+  …). `{Preview}`.
+- `KeyTool:evmFill` {Tx, Session?, Rpc?} — **online**: check the node's chain
+  id, then fill the nonce (pending), fees (EIP-1559 where the chain has a base
+  fee), gas (estimate + 20%) and ERC-20 decimals, never overriding what `Tx`
+  sets. `{Tx, From, Balance, Filled, Rpc, Preview}`.
+- `KeyTool:evmBroadcast` {Raw, ChainId?, Rpc?} — **online**: checks the
+  node's chain id, sends, and refuses a node answering another hash. `{Hash,
+  ChainId, Rpc}`.
+- `KeyTool:evmBalance` {ChainId, Address | (Session, Key), Rpc?} —
+  **online**: `{Address, ChainId, Balance (wei), Formatted, Symbol?, Rpc}`.
+
+Messages: `KeyTool:signMessage` with `Scheme: "evm"` (EIP-191) or
+`"eip712"` (typed data).
+
+### Solana (`sol*`)
+
+`Tx` is the engine's message spec (`txbuild/solana.rs`): `{feePayer,
+recentBlockhash | nonce, instructions, signers?}` with `transfer`,
+`tokenTransfer`, `createAta`, nonce-account, compute-budget, `memo` and `raw`
+instructions. `signers` / `Signers` name held keys (ids or Solana addresses);
+when neither is given, every held key the message needs signs; `[]` signs
+nothing. A transaction or message (`Transaction`) is base64 or base58. The
+output is `{transaction, transactionBase58, message, messageBase58,
+signature, complete, missingSigners, signedBy, unusedKeys, warnings,
+preview}`; a partly signed `transaction` keeps zero signatures in the missing
+slots.
+
+- `KeyTool:solBuild` {Tx, Session?, Signers?, Prepare?, Simulate?, Send?,
+  Rpc?}: compile and sign (no session: unsigned). `Prepare` (online) first
+  fills the blockhash or nonce value, rents and token decimals; `Simulate`
+  (online) simulates it; `Send` (online) sends it, once complete.
+  `{Transaction: output, Tx, Notes?, Simulation?, Signature?, Rpc?}`.
+- `KeyTool:solSign` {Session, Transaction, Signers?}: sign an existing
+  transaction or message with held keys. `{Transaction: output}`.
+- `KeyTool:solAddSignatures` {Transaction, Signatures: [{Pubkey,
+  Signature}]}: splice in signatures made elsewhere (base58, base64 or hex);
+  each must verify. `{Transaction: output}`.
+- `KeyTool:solInspect` {Transaction}: decode for review. `{Transaction:
+  output}`.
+- `KeyTool:solPrepare` {Tx, Rpc?} — **online**: `{Tx, Notes, Rpc}`. Refuses
+  a token recipient that is a token account, and Token-2022 mints with a
+  transfer fee.
+- `KeyTool:solSimulate` {Transaction, SigVerify?, Rpc?} — **online**:
+  `{Simulation: {ok, err, logs, unitsConsumed}, Fee, Rpc}`.
+- `KeyTool:solSend` {Transaction, Rpc?} — **online**: only a fully signed
+  transaction. `{Signature, Rpc}`.
+
+A Solana off-chain message is `KeyTool:signMessage` with `Scheme: "solana"`.
 
 ## For transaction builders (crate-internal)
 
@@ -210,7 +406,9 @@ signature by another key is `Valid: false`.
 
 New `KeyTool:*` actions are one line each in
 `rust/src/handlers/keytool.rs`'s `route`, which is `async` and wired for both
-native and wasm.
+native and wasm; the transaction requests live in `keytool_btc.rs`,
+`keytool_evm.rs` and `keytool_sol.rs` beside it. An async arm is boxed
+(`Box::pin`) so that `route`'s own future stays small.
 
 ## The web page
 
