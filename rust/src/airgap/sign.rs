@@ -325,6 +325,58 @@ fn frames(ur_type: &str, cbor: &[u8], bbqr_type: outscript::bbqr::FileType, raw_
 
 // ── Bitcoin: PSBT ────────────────────────────────────────────────────────────
 
+/// The Bitcoin-family chains an air-gapped PSBT is built for: `(name, SLIP-44
+/// coin type of the account that signs it, whether the chain has segwit)`.
+/// A multi-chain signer (Keystone, Passport…) exports one account per coin —
+/// Litecoin under coin type 2, Dogecoin under 3 — and signs a chain only with
+/// that chain's keys.
+fn bitcoin_chain(chain_id: &str) -> Option<(&'static str, u32, bool)> {
+    match chain_id {
+        "bitcoin" => Some(("Bitcoin", 0, true)),
+        "litecoin" => Some(("Litecoin", 2, true)),
+        "dogecoin" => Some(("Dogecoin", 3, false)),
+        "bitcoin-cash" => Some(("Bitcoin Cash", 145, false)),
+        _ => None,
+    }
+}
+
+/// The SLIP-44 coin type in an account's origin path (`m/<purpose>'/<coin>'/…`).
+fn path_coin_type(path: &str) -> Option<u32> {
+    KeyPath::parse(path).ok()?.components.get(1).map(|c| c & !registry::HARDENED)
+}
+
+/// Refuse to sign `chain_id` with an account that is not the signer's account
+/// for that chain (a Litecoin request with the Bitcoin `m/84'/0'/…` key, say),
+/// naming the wallet's account for it when there is one. A chain without
+/// segwit (Dogecoin, Bitcoin Cash) is signed with a P2PKH account only.
+fn check_chain_account(env: &Env, account: &Account, info: &AccountKeyInfo, chain_id: &str, script: &str) -> Result<()> {
+    let (name, want, segwit) = bitcoin_chain(chain_id).ok_or_else(|| Error::Env(format!("air-gapped signing on {chain_id:?} is not supported (bitcoin, litecoin, dogecoin, bitcoin-cash)")))?;
+    let have = path_coin_type(&info.path);
+    // An origin with no coin type cannot be checked: kept for Bitcoin only.
+    if have != Some(want) && !(have.is_none() && want == 0) {
+        let held = match have {
+            Some(0) => format!("the signer's Bitcoin key ({})", info.path),
+            Some(1) => format!("the signer's testnet key ({})", info.path),
+            Some(2) => format!("the signer's Litecoin key ({})", info.path),
+            Some(3) => format!("the signer's Dogecoin key ({})", info.path),
+            Some(145) => format!("the signer's Bitcoin Cash key ({})", info.path),
+            _ => format!("the key at {:?}", info.path),
+        };
+        let sibling = crate::models::account::list(env)?
+            .into_iter()
+            .filter(|a| a.wallet == account.wallet && a.kind == "bitcoin" && a.id != account.id)
+            .find_map(|a| account_key_info(env, &a.id).ok().flatten().filter(|i| path_coin_type(&i.path) == Some(want)).map(|i| (a.id, i.path)));
+        return Err(Error::Env(match sibling {
+            Some((id, path)) => format!("account {} holds {held}, not a {name} one: sign {name} with account {id} ({path})", account.id),
+            None => format!("account {} holds {held}, not a {name} one, and this signer has no {name} account (coin type {want}): import the device's {name} account", account.id),
+        }));
+    }
+    if !segwit && script != "p2pkh" {
+        return Err(Error::Env(format!("{name} has no segwit: account {} is {script} ({}); sign {name} with a P2PKH (m/44'/{want}'/…) account", account.id, info.path)));
+    }
+    Ok(())
+}
+
 fn build_bitcoin(env: &Env, account: &Account, info: &AccountKeyInfo, tx: &Json, framing: &Framing, rpc: Option<&str>, rid: &str) -> Result<Built> {
     use crate::bitcoin::DiscoveredUtxo;
     use outscript::btcraw::{RawTx, RawTxIn, RawTxOut};
@@ -361,6 +413,8 @@ fn build_bitcoin(env: &Env, account: &Account, info: &AccountKeyInfo, tx: &Json,
     let fee_rate = tx.get("FeeRate").and_then(Json::as_u64).unwrap_or(10);
     let chain_id = tx.get("ChainId").and_then(Json::as_str).unwrap_or("bitcoin");
     let script = if info.script.is_empty() { "p2wpkh" } else { info.script.as_str() };
+    check_chain_account(env, account, info, chain_id, script)?;
+    let segwit = bitcoin_chain(chain_id).is_some_and(|(_, _, segwit)| segwit);
 
     let account_pub: [u8; 33] = b64url_decode(&account.pubkey)?.try_into().map_err(|_| Error::Env("account pubkey not 33 bytes".into()))?;
     let account_cc: [u8; 32] = b64url_decode(&account.chaincode)?.try_into().map_err(|_| Error::Env("account chaincode not 32 bytes".into()))?;
@@ -428,6 +482,9 @@ fn build_bitcoin(env: &Env, account: &Account, info: &AccountKeyInfo, tx: &Json,
         let (txid, vout) = crate::bitcoin::parse_txo_ref(&u.txo)?;
         let (child_pub, _) = crate::hdderive::derive_pub_tweak(&account_pub, &account_cc, &[u.chain(), u.child_index()]).map_err(|e| Error::Env(e.to_string()))?;
         let scheme = if u.script.is_empty() { script.to_owned() } else { u.script.clone() };
+        if !segwit && scheme != "p2pkh" {
+            return Err(Error::Env(format!("input {}: {scheme} on {chain_id}, which has no segwit", u.txo)));
+        }
         let pk = outscript::crypto::secp256k1::SecpPublicKey::from_sec1(&child_pub).map_err(|e| Error::Env(format!("{e:?}")))?;
         let s = outscript::script::Script::new(pk);
         let script_pubkey = s.out(&scheme).map_err(|e| Error::Env(format!("script {scheme}: {e}")))?.bytes().to_vec();
@@ -446,7 +503,9 @@ fn build_bitcoin(env: &Env, account: &Account, info: &AccountKeyInfo, tx: &Json,
     let tag = if chain_id == "bitcoin-cash" { "bitcoincash" } else { chain_id };
     if let Some(outs) = &explicit {
         for (n, (address, amount, path)) in outs.iter().enumerate() {
-            btx.add_output(address, *amount).map_err(|e| Error::Env(format!("output {n}: {e}")))?;
+            // An address of this chain only: `add_output` alone takes any
+            // network's (a `bc1…` on a Litecoin request, a testnet one…).
+            crate::bitcoin::add_chain_output(&mut btx, chain_id, address, *amount).map_err(|e| Error::Env(format!("output {n}: {e}")))?;
             amounts.push(*amount);
             // `path` ("m/1/5") names the account key an output pays to; it is
             // only taken as the account's when that key really gives the address.
@@ -465,7 +524,7 @@ fn build_bitcoin(env: &Env, account: &Account, info: &AccountKeyInfo, tx: &Json,
             }
         }
     } else {
-        btx.add_output(to, want_sats).map_err(|e| Error::Env(format!("recipient: {e}")))?;
+        crate::bitcoin::add_chain_output(&mut btx, chain_id, to, want_sats).map_err(|e| Error::Env(format!("recipient: {e}")))?;
         amounts.push(want_sats);
     }
     // A change of at most the chain's floor (Bitcoin 546, Litecoin 5460,

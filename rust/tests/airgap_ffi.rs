@@ -918,24 +918,91 @@ fn bitcoin_explicit_inputs_and_outputs() {
     LibwalletDestroy(h);
 }
 
+/// A multi-coin signer's export: the account xpub at each of `paths`.
+fn import_accounts(h: usize, paths: &[&str]) -> serde_json::Value {
+    let seed = seed();
+    let keys = paths
+        .iter()
+        .map(|p| {
+            let (_, cc) = libwallet::hdderive::derive_secp_privkey_and_chaincode(&seed, p).unwrap();
+            let key = libwallet::hdderive::derive_pubkey_for_path(&seed, "secp256k1", p).unwrap();
+            HdKey { key_data: key, chain_code: Some(cc), origin: Some(KeyPath { components: KeyPath::parse(p).unwrap().components, source_fingerprint: Some(XFP), depth: None }), ..Default::default() }
+        })
+        .collect();
+    let m = MultiAccounts { master_fingerprint: XFP, keys, device: Some("Keystone 3 Pro".into()), device_id: Some("TEST-2".into()), version: Some("1.0".into()) };
+    let frames = ur_parts(registry::UR_MULTI_ACCOUNTS, &cbor::to_bytes(&m.to_cbor()).unwrap(), None, None).unwrap();
+    let imported = request(h, &serde_json::json!({ "path": "Airgap:importKeys", "params": { "Parts": frames } }).to_string());
+    assert_eq!(imported["result"], "success", "{imported}");
+    assert_eq!(imported["data"]["accounts"].as_array().unwrap().len(), paths.len(), "{imported}");
+    imported["data"].clone()
+}
+
+/// The id of the imported account whose origin is `path`.
+fn account_at(imported: &serde_json::Value, path: &str) -> String {
+    imported["accounts"].as_array().unwrap().iter().find(|a| a["Path"] == path).unwrap_or_else(|| panic!("no account at {path}: {imported}"))["Id"].as_str().unwrap().to_owned()
+}
+
+/// Keystone's Bitcoin, Litecoin and Dogecoin accounts.
+const BTC_ACCOUNT: &str = "m/84'/0'/0'";
+const LTC_ACCOUNT: &str = "m/49'/2'/0'";
+const DOGE_ACCOUNT: &str = "m/44'/3'/0'";
+
+/// The planned fee of one input of `script` and two outputs at 1 sat/vB.
+fn one_input_fee(script: &str) -> u64 {
+    11 + 2 * 31
+        + match script {
+            "p2wpkh" => 68,
+            "p2sh:p2wpkh" => 91,
+            _ => 148,
+        }
+}
+
+/// The air-gapped signer's `{To, Amount}` request on `chain`, signed with the
+/// signer's account at `account` (of `script`): one `input`, to `to`, leaving
+/// `change` once the planned fee is paid. The full reply.
+fn change_floor_request(chain: &str, account: &str, script: &str, to: &str, input: u64, change: u64) -> serde_json::Value {
+    let h = new_env();
+    let imported = import_accounts(h, &[BTC_ACCOUNT, LTC_ACCOUNT, DOGE_ACCOUNT]);
+    let id = account_at(&imported, account);
+    let r = request(h, &serde_json::json!({ "path": "Airgap:signRequest", "params": { "Account": id, "Offline": true, "Transaction": {
+        "ChainId": chain, "To": to, "Amount": input - one_input_fee(script) - change, "FeeRate": 1,
+        "UTXOs": [{ "txo": format!("{}:1", "11".repeat(32)), "amount_sats": input, "path": "m/0/0" }],
+    } } }).to_string());
+    LibwalletDestroy(h);
+    r
+}
+
 /// The change floor of the air-gapped signer's `{To, Amount}` shape, per
 /// chain: a change of at most `bitcoin::change_floor` (Bitcoin 546, Litecoin
 /// 5460, Dogecoin 0.01 DOGE) is left to the fee, one satoshi more is made
 /// an output. One 100k (Dogecoin 10M) P2WPKH input at 1 sat/vB, so the
-/// planned fee is 11 + 2 × 31 + 68 = 141.
+/// planned fee is 11 + 2 × 31 + 68 = 141. Returns the output count and the
+/// PSBT; checks the summary says what the PSBT does.
 fn change_floor_psbt(chain: &str, to: &str, input: u64, change: u64) -> (usize, String) {
-    let h = new_env();
-    let imported = import_device(h);
-    let btc = account_of(&imported, "bitcoin")["Id"].as_str().unwrap().to_owned();
-    let req = sign_request(h, &btc, serde_json::json!({ "Transaction": {
-        "ChainId": chain, "To": to, "Amount": input - 141 - change, "FeeRate": 1,
-        "UTXOs": [{ "txo": format!("{}:1", "11".repeat(32)), "amount_sats": input, "path": "m/0/0" }],
-    } }));
+    let (account, script) = match chain {
+        "litecoin" => (LTC_ACCOUNT, "p2sh:p2wpkh"),
+        "dogecoin" => (DOGE_ACCOUNT, "p2pkh"),
+        _ => (BTC_ACCOUNT, "p2wpkh"),
+    };
+    let r = change_floor_request(chain, account, script, to, input, change);
+    assert_eq!(r["result"], "success", "{r}");
+    let req = &r["data"];
     let psbt_b64 = req["payload"]["psbt"].as_str().unwrap().to_owned();
     let psbt = base64::engine::general_purpose::STANDARD.decode(&psbt_b64).unwrap();
-    let outs = outscript::psbt::Psbt::parse(&psbt).unwrap().unsigned_tx().output_count();
-    assert_eq!(req["payload"]["summary"]["outputs"], outs as u64, "{req}");
-    LibwalletDestroy(h);
+    let tx = outscript::psbt::Psbt::parse(&psbt).unwrap().unsigned_tx();
+    let outs = tx.output_count();
+    let summary = &req["payload"]["summary"];
+    assert_eq!(summary["outputs"], outs as u64, "{req}");
+    // Dropped change is fee; the summary's change is the change output's.
+    let fee = one_input_fee(script);
+    if outs == 1 {
+        assert_eq!(summary["change_sats"], 0, "{summary}");
+        assert_eq!(summary["fee_sats"], fee + change, "{summary}");
+    } else {
+        assert_eq!(summary["change_sats"], change, "{summary}");
+        assert_eq!(summary["fee_sats"], fee, "{summary}");
+    }
+    assert_eq!(summary["amount_sats"].as_u64().unwrap() + summary["fee_sats"].as_u64().unwrap() + summary["change_sats"].as_u64().unwrap(), input);
     (outs, psbt_b64)
 }
 
@@ -957,6 +1024,26 @@ fn addr_on(script: &str, network: &str) -> String {
     outscript::script::Script::new(pk).address(script, &[network]).unwrap()
 }
 
+/// An address of the abandon…about seed's key at `path` on `network`.
+fn addr_at(path: &str, script: &str, network: &str) -> String {
+    outscript::script::Script::new(secp(path).public_key()).address(script, &[network]).unwrap()
+}
+
+/// The PSBT's `bip32_derivation` records' paths (inputs and outputs), as
+/// origin strings.
+fn psbt_paths(psbt_b64: &str) -> Vec<String> {
+    let psbt = base64::engine::general_purpose::STANDARD.decode(psbt_b64).unwrap();
+    let fp = XFP.to_be_bytes();
+    // Every record value is fingerprint ‖ 5 LE u32s here (account + chain/index).
+    psbt.windows(24)
+        .filter(|w| w[..4] == fp)
+        .map(|w| {
+            let c: Vec<u32> = w[4..].chunks(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect();
+            KeyPath { components: c, source_fingerprint: None, depth: None }.to_string()
+        })
+        .collect()
+}
+
 /// Litecoin and Dogecoin draw the dust line higher than Bitcoin: a change
 /// their nodes would not relay goes to the fee, not to an output.
 #[test]
@@ -972,17 +1059,135 @@ fn litecoin_and_dogecoin_change_below_the_floor_goes_to_the_fee() {
     assert!(doge.starts_with('D'), "{doge}");
     assert_eq!(change_floor_psbt("dogecoin", &doge, 10_000_000, 547).0, 1);
     assert_eq!(change_floor_psbt("dogecoin", &doge, 10_000_000, 1_000_000).0, 1);
-    // One satoshi more is change. This account's change address is P2WPKH,
-    // which Dogecoin has no address for, so the request is refused there:
-    // the floor was crossed and it tried to make a change output.
+    // One satoshi more is change, to the Dogecoin account's P2PKH change
+    // address (it used to fail: the Bitcoin account's change is P2WPKH).
+    assert_eq!(change_floor_psbt("dogecoin", &doge, 10_000_000, 1_000_001).0, 2);
+}
+
+/// Each chain is signed with the signer's account for it: the PSBT names the
+/// Litecoin (coin type 2) or Dogecoin (coin type 3) key, and its change is
+/// that account's own address in its script type.
+#[test]
+fn litecoin_and_dogecoin_are_signed_with_their_own_accounts() {
+    let ltc_to = addr_on("p2wpkh", "litecoin");
+    let (outs, psbt) = change_floor_psbt("litecoin", &ltc_to, 100_000, 10_000);
+    assert_eq!(outs, 2);
+    assert_eq!(psbt_paths(&psbt), ["m/49'/2'/0'/0/0", "m/49'/2'/0'/1/0"]);
+    let p = base64::engine::general_purpose::STANDARD.decode(&psbt).unwrap();
+    let tx = outscript::psbt::Psbt::parse(&p).unwrap().unsigned_tx();
+    // The change pays the Litecoin account's m/1/0 key, P2SH-P2WPKH (M…).
+    let change = addr_at("m/49'/2'/0'/1/0", "p2sh:p2wpkh", "litecoin");
+    assert!(change.starts_with('M'), "{change}");
+    let want = outscript::script::Script::new(secp("m/49'/2'/0'/1/0").public_key()).out("p2sh:p2wpkh").unwrap().bytes().to_vec();
+    assert_eq!(tx.outputs().nth(1).unwrap().script, want.as_slice());
+
+    let doge_to = addr_on("p2pkh", "dogecoin");
+    let (outs, psbt) = change_floor_psbt("dogecoin", &doge_to, 10_000_000, 2_000_000);
+    assert_eq!(outs, 2);
+    assert_eq!(psbt_paths(&psbt), ["m/44'/3'/0'/0/0", "m/44'/3'/0'/1/0"]);
+    let p = base64::engine::general_purpose::STANDARD.decode(&psbt).unwrap();
+    let tx = outscript::psbt::Psbt::parse(&p).unwrap().unsigned_tx();
+    let want = outscript::script::Script::new(secp("m/44'/3'/0'/1/0").public_key()).out("p2pkh").unwrap().bytes().to_vec();
+    assert_eq!(tx.outputs().nth(1).unwrap().script, want.as_slice());
+}
+
+/// A chain is never signed with another chain's account: the Bitcoin account
+/// asked for Litecoin or Dogecoin (or the reverse) is refused, naming the
+/// account to use; a signer with no account for the chain is refused too.
+#[test]
+fn a_chain_is_not_signed_with_another_chains_account() {
+    let ltc_to = addr_on("p2wpkh", "litecoin");
+    let doge_to = addr_on("p2pkh", "dogecoin");
+    let btc_to = "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4";
+    for (chain, account, script, to) in [
+        ("litecoin", BTC_ACCOUNT, "p2wpkh", ltc_to.as_str()),
+        ("dogecoin", BTC_ACCOUNT, "p2wpkh", doge_to.as_str()),
+        ("bitcoin", LTC_ACCOUNT, "p2sh:p2wpkh", btc_to),
+        ("dogecoin", LTC_ACCOUNT, "p2sh:p2wpkh", doge_to.as_str()),
+    ] {
+        let r = change_floor_request(chain, account, script, to, 10_000_000, 2_000_000);
+        assert_eq!(r["result"], "error", "{chain} with {account}: {r}");
+        let e = r["error"].as_str().unwrap();
+        assert!(e.contains("not a ") && e.contains("sign "), "{e}");
+    }
+
+    // A Bitcoin-only signer (the Keystone export above) has no Litecoin or
+    // Dogecoin account: refused, not signed with the m/84'/0' key.
     let h = new_env();
     let imported = import_device(h);
     let btc = account_of(&imported, "bitcoin")["Id"].as_str().unwrap().to_owned();
+    for (chain, to) in [("litecoin", ltc_to.as_str()), ("dogecoin", doge_to.as_str()), ("bitcoin-cash", btc_to)] {
+        let r = request(h, &serde_json::json!({ "path": "Airgap:signRequest", "params": { "Account": btc, "Offline": true, "Transaction": {
+            "ChainId": chain, "To": to, "Amount": 50_000, "FeeRate": 1,
+            "UTXOs": [{ "txo": format!("{}:1", "11".repeat(32)), "amount_sats": 100_000, "path": "m/0/0" }],
+        } } }).to_string());
+        assert_eq!(r["result"], "error", "{r}");
+        assert!(r["error"].as_str().unwrap().contains("has no "), "{r}");
+    }
+    // An unknown chain is refused rather than built as Bitcoin.
     let r = request(h, &serde_json::json!({ "path": "Airgap:signRequest", "params": { "Account": btc, "Offline": true, "Transaction": {
-        "ChainId": "dogecoin", "To": doge, "Amount": 10_000_000 - 141 - 1_000_001, "FeeRate": 1,
-        "UTXOs": [{ "txo": format!("{}:1", "11".repeat(32)), "amount_sats": 10_000_000, "path": "m/0/0" }],
+        "ChainId": "zcash", "To": btc_to, "Amount": 50_000, "FeeRate": 1,
+        "UTXOs": [{ "txo": format!("{}:1", "11".repeat(32)), "amount_sats": 100_000, "path": "m/0/0" }],
     } } }).to_string());
     assert_eq!(r["result"], "error", "{r}");
-    assert!(r["error"].as_str().unwrap().contains("address encode"), "{r}");
+    LibwalletDestroy(h);
+}
+
+/// Dogecoin has no segwit: a segwit account of coin type 3, or a segwit input
+/// on the Dogecoin account, is refused.
+#[test]
+fn dogecoin_is_signed_with_p2pkh_only() {
+    let doge_to = addr_on("p2pkh", "dogecoin");
+    let r = {
+        let h = new_env();
+        let imported = import_accounts(h, &["m/84'/3'/0'"]);
+        let id = account_at(&imported, "m/84'/3'/0'");
+        let r = request(h, &serde_json::json!({ "path": "Airgap:signRequest", "params": { "Account": id, "Offline": true, "Transaction": {
+            "ChainId": "dogecoin", "To": doge_to, "Amount": 5_000_000, "FeeRate": 1,
+            "UTXOs": [{ "txo": format!("{}:1", "11".repeat(32)), "amount_sats": 10_000_000, "path": "m/0/0" }],
+        } } }).to_string());
+        LibwalletDestroy(h);
+        r
+    };
+    assert_eq!(r["result"], "error", "{r}");
+    assert!(r["error"].as_str().unwrap().contains("no segwit"), "{r}");
+
+    let h = new_env();
+    let imported = import_accounts(h, &[DOGE_ACCOUNT]);
+    let id = account_at(&imported, DOGE_ACCOUNT);
+    let r = request(h, &serde_json::json!({ "path": "Airgap:signRequest", "params": { "Account": id, "Offline": true, "Transaction": {
+        "ChainId": "dogecoin", "To": doge_to, "Amount": 5_000_000, "FeeRate": 1,
+        "UTXOs": [{ "txo": format!("{}:1", "11".repeat(32)), "amount_sats": 10_000_000, "path": "m/0/0", "script": "p2wpkh" }],
+    } } }).to_string());
+    assert_eq!(r["result"], "error", "{r}");
+    assert!(r["error"].as_str().unwrap().contains("no segwit"), "{r}");
+    LibwalletDestroy(h);
+}
+
+/// A recipient must be an address of the request's chain: a Litecoin or
+/// testnet address on a Bitcoin request (and a Bitcoin one on Litecoin), or
+/// a malformed one, is refused before any request is made.
+#[test]
+fn bitcoin_family_recipient_must_be_of_the_chain() {
+    let testnet = addr_on("p2wpkh", "bitcoin-testnet");
+    for (chain, to) in [
+        ("bitcoin", addr_on("p2wpkh", "litecoin")),
+        ("bitcoin", testnet.clone()),
+        ("bitcoin", "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t5".to_owned()), // bad checksum
+        ("litecoin", "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4".to_owned()),
+    ] {
+        let (account, script) = if chain == "litecoin" { (LTC_ACCOUNT, "p2sh:p2wpkh") } else { (BTC_ACCOUNT, "p2wpkh") };
+        let r = change_floor_request(chain, account, script, &to, 100_000, 10_000);
+        assert_eq!(r["result"], "error", "{chain} to {to}: {r}");
+    }
+    // The explicit {UTXOs, Outputs} shape too.
+    let h = new_env();
+    let imported = import_accounts(h, &[BTC_ACCOUNT]);
+    let id = account_at(&imported, BTC_ACCOUNT);
+    let r = request(h, &serde_json::json!({ "path": "Airgap:signRequest", "params": { "Account": id, "Offline": true, "Transaction": {
+        "UTXOs": [{ "txo": format!("{}:1", "11".repeat(32)), "amount_sats": 100_000, "path": "m/0/0" }],
+        "Outputs": [{ "address": testnet, "amount": 90_000 }],
+    } } }).to_string());
+    assert_eq!(r["result"], "error", "{r}");
     LibwalletDestroy(h);
 }
