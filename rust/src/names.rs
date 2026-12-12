@@ -198,6 +198,72 @@ pub fn resolve_ens(rpc_url: &str, name: &str) -> Result<String> {
     Ok(format!("0x{}", hex(&addr)))
 }
 
+/// `name(bytes32)` selector (the ENS reverse resolver's name record).
+const SEL_NAME: [u8; 4] = [0x69, 0x1f, 0x34, 0x31];
+
+/// The outcome of a reverse lookup: the primary name, only once it was
+/// verified by resolving it forward to the same address.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Reverse {
+    /// A primary name that resolves back to the address.
+    Verified(String),
+    /// No primary name is set.
+    None,
+    /// A primary name is set but does not resolve back to the address (or
+    /// cannot be resolved, or is not a name we would hash as displayed): it
+    /// is not returned, since anyone can claim any name in a reverse record.
+    Unverified,
+}
+
+/// ENS primary name of `address` (0x-hex): the reverse record
+/// `<addr>.addr.reverse` → `name(node)`, then that name forward-resolved with
+/// [`resolve_ens`] — only a name that resolves back to `address` is returned
+/// ([`Reverse::Verified`]). Anybody can write any name into their own
+/// reverse record; the forward check is what ties the name to the address.
+pub fn reverse_ens(rpc_url: &str, address: &str) -> Result<Reverse> {
+    let a = address.trim();
+    let hex_part = a.strip_prefix("0x").or_else(|| a.strip_prefix("0X")).unwrap_or("");
+    if hex_part.len() != 40 || !hex_part.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(Error::Env(format!("not an EVM address: {a:?}")));
+    }
+    let addr = format!("0x{}", hex_part.to_ascii_lowercase());
+    let node = namehash(&format!("{}.addr.reverse", &addr[2..]));
+
+    let resolver_ret = eth_call(rpc_url, ENS_REGISTRY, &SEL_RESOLVER, &node)?;
+    let resolver = addr_from_word(&resolver_ret)?;
+    if resolver.iter().all(|&b| b == 0) {
+        return Ok(Reverse::None);
+    }
+    let name_ret = eth_call(rpc_url, &format!("0x{}", hex(&resolver)), &SEL_NAME, &node)?;
+    let name = match abi_string(&name_ret) {
+        Some(n) if !n.is_empty() => n,
+        Some(_) => return Ok(Reverse::None),
+        None => return Ok(Reverse::Unverified),
+    };
+    let Ok(name) = normalize_ens_name(&name) else { return Ok(Reverse::Unverified) };
+    match resolve_ens(rpc_url, &name) {
+        Ok(fwd) if fwd.eq_ignore_ascii_case(&addr) => Ok(Reverse::Verified(name)),
+        _ => Ok(Reverse::Unverified),
+    }
+}
+
+/// Decode an ABI-encoded `string` return value (offset, length, bytes);
+/// None when malformed or not UTF-8.
+fn abi_string(ret: &[u8]) -> Option<String> {
+    let word = |i: usize| -> Option<usize> {
+        let w = ret.get(i..i + 32)?;
+        if w[..24].iter().any(|&b| b != 0) {
+            return None;
+        }
+        Some(u64::from_be_bytes(w[24..].try_into().ok()?) as usize)
+    };
+    let off = word(0)?;
+    let len = word(off)?;
+    let start = off.checked_add(32)?;
+    let bytes = ret.get(start..start.checked_add(len)?)?;
+    String::from_utf8(bytes.to_vec()).ok()
+}
+
 fn eth_call(url: &str, to: &str, selector: &[u8; 4], node: &[u8; 32]) -> Result<Vec<u8>> {
     let mut data = selector.to_vec();
     data.extend_from_slice(node);
@@ -321,6 +387,84 @@ pub fn resolve_sns(rpc_url: &str, name: &str) -> Result<String> {
     Ok(bs58::encode(owner).into_string())
 }
 
+/// The program holding wallets' SNS primary ("favourite") domain choice.
+const SNS_NAME_OFFERS: &str = "85iDfUvr3HJyLM2zcq5BXSiDvUWfw6cSE1FfNBo8Ap29";
+/// The class of SNS reverse-lookup records (domain account → name).
+const SNS_REVERSE_CLASS: &str = "33m47vH6Eav6jr5Ry86XjhRft2jRBLDnDgPSHoquXi2Z";
+
+/// Solana findProgramAddress over arbitrary seeds: bumps 255..0, the first
+/// off-curve candidate.
+fn find_pda(seeds: &[&[u8]], program: &[u8; 32]) -> Result<[u8; 32]> {
+    for bump in (0u16..=255).rev() {
+        let mut h = Vec::with_capacity(160);
+        for s in seeds {
+            h.extend_from_slice(s);
+        }
+        h.push(bump as u8);
+        h.extend_from_slice(program);
+        h.extend_from_slice(b"ProgramDerivedAddress");
+        let pda = sha256(&h);
+        if !is_on_curve(&pda) {
+            return Ok(pda);
+        }
+    }
+    Err(Error::Env("unable to derive PDA".into()))
+}
+
+/// An account's data, None when the account does not exist. When the node
+/// names the owning program it must be `program` (another program could write
+/// anything into its own accounts).
+fn sns_account_data(rpc_url: &str, key: &[u8; 32], program: &str) -> Result<Option<Vec<u8>>> {
+    let res = crate::rpc::call(rpc_url, "getAccountInfo", json!([bs58::encode(key).into_string(), { "encoding": "base64" }]))?;
+    let Some(value) = res.get("value").filter(|v| !v.is_null()) else { return Ok(None) };
+    if let Some(owner) = value.get("owner").filter(|o| !o.is_null()) {
+        if owner.as_str() != Some(program) {
+            return Err(Error::Env("SNS account is not owned by the expected program".into()));
+        }
+    }
+    let Some(data_b64) = value.get("data").and_then(|d| d.get(0)).and_then(|s| s.as_str()) else { return Ok(None) };
+    use base64::Engine;
+    base64::engine::general_purpose::STANDARD
+        .decode(data_b64)
+        .map(Some)
+        .map_err(|e| Error::Env(format!("bad account data: {e}")))
+}
+
+/// SNS primary domain of a Solana wallet (as the SNS SDK's `getPrimaryDomain`
+/// finds it): the name-offers program's `["favourite_domain", owner]` account
+/// names a domain account, whose reverse-lookup record holds the label. The
+/// resulting `label.sol` is then forward-resolved with [`resolve_sns`] and
+/// returned only when it resolves to `address` — which also drops a stale
+/// primary (the domain has changed hands since) and a tokenized domain.
+/// Sub-domains are not supported (as in [`resolve_sns`]).
+pub fn reverse_sns(rpc_url: &str, address: &str) -> Result<Reverse> {
+    let owner = b58_32(address.trim()).map_err(|_| Error::Env(format!("not a Solana address: {address:?}")))?;
+    let offers = b58_32(SNS_NAME_OFFERS)?;
+    let fav = find_pda(&[b"favourite_domain", &owner], &offers)?;
+    let Some(fav_data) = sns_account_data(rpc_url, &fav, SNS_NAME_OFFERS)? else { return Ok(Reverse::None) };
+    // PrimaryDomain: tag u8 | nameAccount [32].
+    let Some(domain) = fav_data.get(1..33) else { return Ok(Reverse::Unverified) };
+
+    let program = b58_32(SNS_PROGRAM)?;
+    let class = b58_32(SNS_REVERSE_CLASS)?;
+    let hashed = sha256(format!("{SNS_PREFIX}{}", bs58::encode(domain).into_string()).as_bytes());
+    let reverse_key = find_pda(&[&hashed, &class, &[0u8; 32]], &program)?;
+    let Some(rev) = sns_account_data(rpc_url, &reverse_key, SNS_PROGRAM)? else { return Ok(Reverse::Unverified) };
+    // NameRecordHeader (96 bytes), then a borsh string: u32 LE length + bytes.
+    let label = rev
+        .get(96..100)
+        .and_then(|l| l.try_into().ok())
+        .map(|l: [u8; 4]| u32::from_le_bytes(l) as usize)
+        .and_then(|len| rev.get(100..100usize.checked_add(len)?))
+        .and_then(|b| std::str::from_utf8(b).ok());
+    let Some(label) = label.filter(|l| !l.is_empty()) else { return Ok(Reverse::Unverified) };
+    let Ok(name) = normalize_sns_name(&format!("{label}.sol")) else { return Ok(Reverse::Unverified) };
+    match resolve_sns(rpc_url, &name) {
+        Ok(fwd) if fwd == address.trim() => Ok(Reverse::Verified(name)),
+        _ => Ok(Reverse::Unverified),
+    }
+}
+
 fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
@@ -419,6 +563,84 @@ mod sns_tests {
         assert!(hex_decode("éé").is_err());
         assert!(hex_decode("+1").is_err());
         assert!(hex_decode("abc").is_err());
+    }
+
+    /// A mock node answering one request per reply, in order.
+    fn mock_seq(bodies: Vec<String>) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for body in bodies {
+                if let Ok((mut s, _)) = listener.accept() {
+                    let mut buf = [0u8; 8192];
+                    let _ = s.read(&mut buf);
+                    let resp = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
+                    let _ = s.write_all(resp.as_bytes());
+                }
+            }
+        });
+        format!("http://{addr}/")
+    }
+
+    fn account_reply(data: &[u8], program: &str) -> String {
+        let b64 = base64::engine::general_purpose::STANDARD.encode(data);
+        format!(r#"{{"jsonrpc":"2.0","id":1,"result":{{"value":{{"data":["{b64}","base64"],"owner":"{program}"}}}}}}"#)
+    }
+
+    fn sns_reverse_replies(wallet: &[u8; 32], label: &str, forward_owner: &[u8; 32]) -> Vec<String> {
+        let domain = [7u8; 32];
+        let mut fav = vec![1u8];
+        fav.extend_from_slice(&domain);
+        let mut rev = vec![0u8; 96];
+        rev.extend_from_slice(&(label.len() as u32).to_le_bytes());
+        rev.extend_from_slice(label.as_bytes());
+        let mut fwd = b58_32(SNS_PARENT).unwrap().to_vec();
+        fwd.extend_from_slice(forward_owner);
+        fwd.extend_from_slice(&[0u8; 32]);
+        let _ = wallet;
+        vec![account_reply(&fav, SNS_NAME_OFFERS), account_reply(&rev, SNS_PROGRAM), account_reply(&fwd, SNS_PROGRAM)]
+    }
+
+    #[test]
+    fn reverse_sns_returns_a_forward_verified_primary() {
+        let wallet = key_with_curve(true);
+        let addr = bs58::encode(wallet).into_string();
+        let url = mock_seq(sns_reverse_replies(&wallet, "Bonfida", &wallet));
+        assert_eq!(reverse_sns(&url, &addr).unwrap(), Reverse::Verified("bonfida.sol".into()));
+    }
+
+    #[test]
+    fn reverse_sns_rejects_a_stale_or_spoofed_primary() {
+        let wallet = key_with_curve(true);
+        let other = (0u8..=255).map(|i| sha256(&[i, 1])).find(|k| is_on_curve(k)).unwrap();
+        let addr = bs58::encode(wallet).into_string();
+        // The domain resolves to someone else now.
+        let url = mock_seq(sns_reverse_replies(&wallet, "bonfida", &other));
+        assert_eq!(reverse_sns(&url, &addr).unwrap(), Reverse::Unverified);
+        // A favourite-domain account written by another program is refused.
+        let url = mock_seq(vec![account_reply(&[1u8; 33], "11111111111111111111111111111111")]);
+        assert!(reverse_sns(&url, &addr).is_err());
+        // No favourite domain set.
+        let url = mock_seq(vec![r#"{"jsonrpc":"2.0","id":1,"result":{"value":null}}"#.to_owned()]);
+        assert_eq!(reverse_sns(&url, &addr).unwrap(), Reverse::None);
+        assert!(reverse_sns("http://127.0.0.1:1/", "0xdead").is_err());
+    }
+
+    #[test]
+    fn ens_reverse_helpers() {
+        assert_eq!(keccak256(b"name(bytes32)")[..4], SEL_NAME);
+        let mut ret = vec![0u8; 31];
+        ret.push(32);
+        ret.extend_from_slice(&[0u8; 31]);
+        ret.push(3);
+        ret.extend_from_slice(b"abc");
+        ret.resize(96, 0);
+        assert_eq!(abi_string(&ret).as_deref(), Some("abc"));
+        assert_eq!(abi_string(&ret[..64]), None); // truncated
+        let mut huge = ret.clone();
+        huge[40] = 1; // length word with high bytes set
+        assert_eq!(abi_string(&huge), None);
+        assert_eq!(abi_string(&[]), None);
     }
 
     #[test]

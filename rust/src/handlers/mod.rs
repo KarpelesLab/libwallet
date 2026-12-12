@@ -338,6 +338,8 @@ pub fn route(handle: &Handle, path: &str, verb: &str, params: &Value) -> ApiResu
         // Canonical Go names are plural; keep the singular as a compat alias.
         #[cfg(not(target_arch = "wasm32"))]
         "Names:resolve" | "Name:resolve" => names::resolve(&handle.env, params),
+        #[cfg(not(target_arch = "wasm32"))]
+        "Names:reverse" | "Name:reverse" => names::reverse(&handle.env, params),
         "Recipient:check" => recipient::check(&handle.env, params),
         "Recipient:setDenylist" => recipient::set_denylist(&handle.env, params),
         "Recipient:denylist" => recipient::denylist(&handle.env),
