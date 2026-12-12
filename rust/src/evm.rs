@@ -52,6 +52,8 @@ pub fn sign_tx(
     if acct.kind != "ethereum" {
         return Err(Error::Env("EVM transaction signing is ethereum-account-only".into()));
     }
+    // (build_unsigned checks the recipient; an empty `to` is refused here,
+    // as it always was on this path.)
     validate_to(&req.to, &req.data)?;
     let tweak = il_to_tweak(&acct.il)?;
 
@@ -73,38 +75,89 @@ pub fn sign_tx(
     Ok(raw)
 }
 
-/// Check a transaction's `to`: a `0x`-prefixed 20-byte hex address whose EIP-55
-/// checksum must hold when it is written in mixed case (all-lowercase and
-/// all-uppercase carry no checksum). A bare `0x` — contract creation — is only
-/// accepted together with init code in `data`; without it the transaction would
-/// send its value to nobody.
+/// An EVM address that passed [`check_address`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CheckedAddress {
+    /// The 20 address bytes.
+    pub bytes: [u8; 20],
+    /// The EIP-55 checksummed spelling.
+    pub checksummed: String,
+    /// Whether the input carried an EIP-55 checksum (mixed case). An
+    /// all-lowercase or all-uppercase address is accepted, but nothing about
+    /// it was verified: a mistyped digit goes unnoticed.
+    pub has_checksum: bool,
+}
+
+/// The warning code for an address written without an EIP-55 checksum.
+pub const NO_CHECKSUM_WARNING: &str = "recipient_no_checksum";
+
+/// The one EIP-55 rule every EVM signing path applies: `s` must be `0x` + 40
+/// hex digits; a mixed-case spelling must be the exact EIP-55 checksum of
+/// those bytes (else it is refused: a typo or a tampered address); an
+/// all-lowercase or all-uppercase spelling carries no checksum and is
+/// accepted with `has_checksum == false`, for callers to warn about.
+pub fn check_address(s: &str) -> Result<CheckedAddress> {
+    check_address_str(s).map_err(Error::Env)
+}
+
+/// [`check_address`] with the reason as a plain string (for callers with
+/// their own error types).
+pub fn check_address_str(s: &str) -> std::result::Result<CheckedAddress, String> {
+    let digits = s.strip_prefix("0x").ok_or_else(|| format!("address {s:?} must be 0x-prefixed"))?;
+    if digits.len() != 40 || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!("address {s:?} is not a 20-byte hex address"));
+    }
+    let mut bytes = [0u8; 20];
+    for (i, pair) in digits.as_bytes().chunks(2).enumerate() {
+        // Both are ASCII hex digits (checked above).
+        let hi = (pair[0] as char).to_digit(16).unwrap_or(0) as u8;
+        let lo = (pair[1] as char).to_digit(16).unwrap_or(0) as u8;
+        bytes[i] = (hi << 4) | lo;
+    }
+    let checksummed = outscript::address::eip55(&bytes);
+    let has_upper = digits.bytes().any(|b| b.is_ascii_uppercase());
+    let has_lower = digits.bytes().any(|b| b.is_ascii_lowercase());
+    let has_checksum = has_upper && has_lower;
+    if has_checksum && checksummed != s {
+        return Err(format!("address {s:?} has a bad EIP-55 checksum (mistyped or altered); check it against the source"));
+    }
+    Ok(CheckedAddress { bytes, checksummed, has_checksum })
+}
+
+/// The `recipient_no_checksum` warning for `s`, when it is a valid address
+/// written without a checksum (all-lowercase or all-uppercase), as the
+/// `{code, severity, message, field}` object previews carry. `None` for a
+/// checksummed address, and for anything [`check_address`] refuses (that is
+/// an error, not a warning).
+pub fn no_checksum_warning(s: &str, field: &str) -> Option<serde_json::Value> {
+    let c = check_address_str(s).ok().filter(|c| !c.has_checksum)?;
+    // Letters only matter when there are some: an address of digits only has
+    // no case to carry a checksum, so there is nothing to warn about.
+    if !s[2..].bytes().any(|b| b.is_ascii_alphabetic()) {
+        return None;
+    }
+    Some(serde_json::json!({
+        "code": NO_CHECKSUM_WARNING,
+        "severity": "info",
+        "message": format!("{s} carries no EIP-55 checksum, so a typo in it cannot be detected; double-check it (checksummed: {})", c.checksummed),
+        "field": field,
+    }))
+}
+
+/// Check a transaction's `to` with [`check_address`]. A bare `0x` — contract
+/// creation — is only accepted together with init code in `data`; without it
+/// the transaction would send its value to nobody.
 pub fn validate_to(to: &str, data: &[u8]) -> Result<()> {
-    let digits = to
-        .strip_prefix("0x")
-        .ok_or_else(|| Error::Env("transaction `to` must be a 0x-prefixed address".into()))?;
-    if digits.is_empty() {
+    if to == "0x" {
         if data.is_empty() {
             return Err(Error::Env("transaction `to` is required (contract creation needs data)".into()));
         }
         return Ok(());
     }
-    if digits.len() != 40 || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(Error::Env(format!("transaction `to` {to:?} is not a 20-byte hex address")));
+    if !to.starts_with("0x") {
+        return Err(Error::Env("transaction `to` must be a 0x-prefixed address".into()));
     }
-    let has_upper = digits.bytes().any(|b| b.is_ascii_uppercase());
-    let has_lower = digits.bytes().any(|b| b.is_ascii_lowercase());
-    if has_upper && has_lower {
-        let mut addr = [0u8; 20];
-        for (i, pair) in digits.as_bytes().chunks(2).enumerate() {
-            // Both are ASCII hex digits (checked above).
-            let hi = (pair[0] as char).to_digit(16).unwrap_or(0) as u8;
-            let lo = (pair[1] as char).to_digit(16).unwrap_or(0) as u8;
-            addr[i] = (hi << 4) | lo;
-        }
-        if outscript::address::eip55(&addr) != to {
-            return Err(Error::Env(format!("transaction `to` {to:?} has a bad EIP-55 checksum")));
-        }
-    }
+    check_address_str(to).map_err(|e| Error::Env(format!("transaction `to`: {e}")))?;
     Ok(())
 }
 
@@ -116,8 +169,13 @@ pub fn validate_to(to: &str, data: &[u8]) -> Result<()> {
 /// A zero chain id is refused: a legacy tx signed with it carries a pre-EIP-155
 /// signature, valid on every chain. So is one too large for the legacy
 /// `v = chain_id*2 + 35 + parity` to fit a u64.
+///
+/// Every EVM signer (MPC, Ledger, air-gap, CatCard, Bitfi) builds through
+/// here, so the recipient is checked here too ([`validate_to`]: a bad EIP-55
+/// checksum is refused). An empty `to` counts as contract creation (`0x`).
 pub fn build_unsigned(req: &EvmTxRequest) -> Result<EvmTx> {
     check_chain_id(req.chain_id)?;
+    validate_to(if req.to.is_empty() { "0x" } else { &req.to }, &req.data)?;
     // EvmTx is #[non_exhaustive]: start from the default and set the fields.
     let mut tx = EvmTx::default();
     tx.nonce = req.nonce;
@@ -423,5 +481,102 @@ mod attach_signature_tests {
         let raw = attach_signature(tx, &[1; 32], &[2; 32], 1).unwrap();
         let back = EvmTx::from_bytes(&raw).unwrap();
         assert_eq!(back.y, U256::from(1u8));
+    }
+}
+
+#[cfg(test)]
+mod eip55_tests {
+    use super::*;
+
+    // The EIP-55 specification's test vectors.
+    const VECTORS: [&str; 8] = [
+        // all caps
+        "0x52908400098527886E0F7030069857D2E4169EE7",
+        "0x8617E340B3D01FA5F11F306F4090FD50E238070D",
+        // all lower
+        "0xde709f2102306220921060314715629080e2fb77",
+        "0x27b1fdb04752bbc536007a920d24acb045561c26",
+        // normal
+        "0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed",
+        "0xfB6916095ca1df60bB79Ce92cE3Ea74c37c5d359",
+        "0xdbF03B407c01E7cD3CBea99509d93f8DDDC8C6FB",
+        "0xD1220A0cf47c7B9Be7A2E6BA89F429762e7b9aDb",
+    ];
+
+    #[test]
+    fn spec_vectors_are_their_own_checksum() {
+        for v in VECTORS {
+            let c = check_address(v).unwrap_or_else(|e| panic!("{v}: {e}"));
+            assert_eq!(c.checksummed, v, "{v}");
+            assert_eq!(c.checksummed, outscript::address::eip55(&c.bytes));
+        }
+    }
+
+    #[test]
+    fn every_single_case_flip_is_refused() {
+        for v in &VECTORS[4..] {
+            for (i, ch) in v.char_indices().skip(2).filter(|(_, c)| c.is_ascii_alphabetic()) {
+                let flipped: char = if ch.is_ascii_uppercase() { ch.to_ascii_lowercase() } else { ch.to_ascii_uppercase() };
+                let mut bad = v.to_string();
+                bad.replace_range(i..i + 1, &flipped.to_string());
+                if bad[2..].bytes().any(|b| b.is_ascii_uppercase()) && bad[2..].bytes().any(|b| b.is_ascii_lowercase()) {
+                    let err = check_address(&bad).unwrap_err().to_string();
+                    assert!(err.contains("bad EIP-55 checksum"), "{bad}: {err}");
+                    assert!(validate_to(&bad, &[]).is_err(), "{bad}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn lowercase_and_uppercase_pass_with_a_warning() {
+        let good = "0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed";
+        let lower = good.to_lowercase();
+        let upper = format!("0x{}", good[2..].to_uppercase());
+        for s in [&lower, &upper] {
+            let c = check_address(s).unwrap();
+            assert!(!c.has_checksum);
+            assert_eq!(c.checksummed, good);
+            let w = no_checksum_warning(s, "to").expect("warning");
+            assert_eq!(w["code"], NO_CHECKSUM_WARNING);
+            assert_eq!(w["field"], "to");
+        }
+        assert!(check_address(good).unwrap().has_checksum);
+        assert!(no_checksum_warning(good, "to").is_none());
+        // Digits only: no letters, so nothing a checksum could have carried.
+        assert!(no_checksum_warning("0x0000000000000000000000000000000000000001", "to").is_none());
+        // Refused addresses are errors, not warnings.
+        assert!(no_checksum_warning("0x5AAeb6053F3E94C9b9A09f33669435E7Ef1BeAed", "to").is_none());
+    }
+
+    fn req(to: &str, data: Vec<u8>) -> EvmTxRequest {
+        EvmTxRequest {
+            nonce: 0,
+            gas: 21000,
+            max_fee: "1".into(),
+            max_priority: "0".into(),
+            to: to.into(),
+            value: "1".into(),
+            data,
+            chain_id: 1,
+            eip1559: false,
+        }
+    }
+
+    /// `build_unsigned` is what the hardware, air-gap and Bitfi signers build
+    /// with: it refuses a bad checksum itself.
+    #[test]
+    fn build_unsigned_checks_the_recipient() {
+        let good = "0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed";
+        assert!(build_unsigned(&req(good, vec![])).is_ok());
+        assert!(build_unsigned(&req(&good.to_lowercase(), vec![])).is_ok());
+        let err = build_unsigned(&req("0x5AAeb6053F3E94C9b9A09f33669435E7Ef1BeAed", vec![])).unwrap_err().to_string();
+        assert!(err.contains("bad EIP-55 checksum"), "{err}");
+        assert!(build_unsigned(&req("0x1234", vec![])).is_err());
+        // Contract creation: `0x` or empty, with init code only.
+        assert!(build_unsigned(&req("0x", vec![0x60])).is_ok());
+        assert!(build_unsigned(&req("", vec![0x60])).is_ok());
+        assert!(build_unsigned(&req("", vec![])).is_err());
+        assert!(build_unsigned(&req("0x", vec![])).is_err());
     }
 }

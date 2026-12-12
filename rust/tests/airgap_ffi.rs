@@ -244,6 +244,30 @@ fn import_then_sign_ethereum_via_eth_signature() {
     LibwalletDestroy(h);
 }
 
+/// G4 / VERI-001: the air-gap request builder refuses a recipient with a bad
+/// EIP-55 checksum before any request (QR) is produced; lowercase is accepted.
+#[test]
+fn sign_request_refuses_a_bad_checksum() {
+    let h = new_env();
+    let imported = import_device(h);
+    let eth = account_of(&imported, "ethereum");
+    let acct_id = eth["Id"].as_str().unwrap();
+    let sign = |to: &str| {
+        request(
+            h,
+            &format!(
+                r#"{{"path":"Airgap:signRequest","params":{{"Account":"{acct_id}","Offline":true,"Transaction":{{"nonce":7,"gas":21000,"gasPrice":"20000000000","to":"{to}","value":"1","chainId":1}}}}}}"#
+            ),
+        )
+    };
+    let bad = sign("0x000000000000000000000000000000000000DeaD");
+    assert_ne!(bad["result"], "success", "{bad}");
+    assert!(bad.to_string().contains("bad EIP-55 checksum"), "{bad}");
+    let ok = sign("0x000000000000000000000000000000000000dead");
+    assert_eq!(ok["result"], "success", "{ok}");
+    LibwalletDestroy(h);
+}
+
 extern "C" fn capture_event(json: *const c_char, user_data: usize) {
     let s = unsafe { CStr::from_ptr(json) }.to_str().unwrap().to_owned();
     LibwalletFree(json as *mut c_char);

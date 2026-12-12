@@ -371,6 +371,12 @@ fn ethereum_sends_native_and_tokens() {
     assert_eq!(request(h, "Bitfi:prepareSend", json!({
         "Session": session, "Coin": "eth", "Position": 1, "To": "bc1q89ajfm8vw9j0lwjmjng9sp92yay3fx8xahdvn4", "Amount": "max", "RPC": url,
     }))["result"], "error", "not an Ethereum address");
+    // G4 / VERI-001: a bad EIP-55 checksum is refused; lowercase is accepted.
+    let with_to = |to: &str| request(h, "Bitfi:prepareSend", json!({
+        "Session": session, "Coin": "eth", "Position": 1, "To": to, "Amount": "1000", "RPC": url,
+    }));
+    assert_eq!(with_to("0x000000000000000000000000000000000000DeaD")["result"], "error", "bad checksum");
+    assert_eq!(with_to("0x000000000000000000000000000000000000dead")["result"], "success", "lowercase");
     assert!(!log.lock().unwrap().iter().any(|m| m == "eth_sendRawTransaction"), "prepareSend must not broadcast");
 
     let sent = request(h, "Bitfi:broadcast", json!({ "Coin": "eth", "Raw": max["data"]["Raw"], "RPC": url }));

@@ -360,6 +360,27 @@ fn evm_transaction_is_signed_and_bound_to_the_account() {
     assert_eq!(err.code, 400, "{}", err.message);
 }
 
+/// G4 / VERI-001: a recipient with a bad EIP-55 checksum is refused before
+/// the device is asked anything; a lowercase one signs.
+#[test]
+fn evm_bad_checksum_is_refused_before_the_device() {
+    let env = env();
+    let account = import_app(&env, "Ethereum", None).accounts.remove(0);
+    let (account, info) = load_account(&env, &account.id).unwrap();
+    let with_to = |to: &str| {
+        let mut tx = evm_tx();
+        tx["to"] = json!(to);
+        json!({ "Transaction": tx, "Offline": true })
+    };
+    let untouched = Device::new(FakeLedger::new("Ethereum", MNEMONIC));
+    let err = run(sign_transaction(&env, &untouched, &account, &info, &with_to("0x000000000000000000000000000000000000DeaD"))).unwrap_err();
+    assert_eq!(err.code, 400, "{}", err.message);
+    assert!(err.message.contains("bad EIP-55 checksum"), "{}", err.message);
+    assert!(untouched.transport().sent.borrow().is_empty(), "the device was asked to sign a bad recipient");
+    let device = Device::new(FakeLedger::new("Ethereum", MNEMONIC));
+    run(sign_transaction(&env, &device, &account, &info, &with_to("0x000000000000000000000000000000000000dead"))).unwrap();
+}
+
 #[test]
 fn evm_message_signature_and_address_display() {
     let env = env();

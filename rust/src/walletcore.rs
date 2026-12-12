@@ -23,7 +23,6 @@ use crate::{bip39, hdderive, solana};
 
 use outscript::btctx::{BtcTx, BtcTxInput, BtcTxSign};
 use outscript::crypto::secp256k1::{SecpPrivateKey, SecpPublicKey};
-use outscript::evmtx::{EvmTx, EvmTxType};
 use outscript::script::Script;
 use purecrypto::cipher::XChaCha20Poly1305;
 use purecrypto::ec::ed25519::Ed25519PrivateKey;
@@ -266,24 +265,24 @@ pub fn sign_evm_tx(mnemonic: &str, passphrase: &str, tx_json: &str) -> R<String>
     let key = secp_key(&seed[..], EVM_PATH)?;
 
     let eip1559 = p.max_fee.is_some();
-    let gas_fee_cap = dec_u256(p.max_fee.as_deref().or(p.gas_price.as_deref()).unwrap_or("0"))?;
-    let gas_tip_cap = if eip1559 {
-        dec_u256(p.max_priority.as_deref().unwrap_or("0"))?
-    } else {
-        outscript::U256::ZERO
+    let fee = |s: Option<&str>| -> R<String> { Ok(dec_u256(s.unwrap_or("0"))?.to_string()) };
+    let req = crate::evm::EvmTxRequest {
+        nonce: p.nonce,
+        gas: p.gas,
+        max_fee: fee(p.max_fee.as_deref().or(p.gas_price.as_deref()))?,
+        max_priority: if eip1559 { fee(p.max_priority.as_deref())? } else { "0".into() },
+        to: p.to,
+        value: dec_u256(&p.value)?.to_string(),
+        data: if p.data.is_empty() { Vec::new() } else { from_hex(&p.data)? },
+        chain_id: p.chain_id,
+        eip1559,
     };
-
-    // EvmTx is #[non_exhaustive]: start from the default and set the fields.
-    let mut tx = EvmTx::default();
-    tx.nonce = p.nonce;
-    tx.gas = p.gas;
-    tx.gas_fee_cap = gas_fee_cap;
-    tx.gas_tip_cap = gas_tip_cap;
-    tx.to = p.to;
-    tx.value = dec_u256(&p.value)?;
-    tx.data = if p.data.is_empty() { Vec::new() } else { from_hex(&p.data)? };
-    tx.chain_id = p.chain_id;
-    tx.tx_type = if eip1559 { EvmTxType::Eip1559 } else { EvmTxType::Legacy };
+    // The shared builder every EVM signer uses: it refuses a zero chain id
+    // and a recipient with a bad EIP-55 checksum.
+    let mut tx = crate::evm::build_unsigned(&req).map_err(|e| match e {
+        crate::Error::Env(m) => m,
+        e => e.to_string(),
+    })?;
     tx.sign(&key).map_err(|e| e.to_string())?;
     Ok(format!("0x{}", to_hex(&tx.to_bytes().map_err(|e| e.to_string())?)))
 }
@@ -485,6 +484,20 @@ mod tests {
         let raw_bytes = from_hex(&raw).unwrap();
         let sender = crate::evm::recover_sender(&raw_bytes).unwrap();
         assert_eq!(sender, a.evm);
+    }
+
+    /// The web wallet's signer applies the same EIP-55 rule as every other
+    /// EVM signer, and refuses a zero chain id.
+    #[test]
+    fn evm_tx_checks_recipient_checksum_and_chain_id() {
+        let tx = |to: &str, chain: u64| format!(r#"{{"chainId":{chain},"nonce":0,"maxFeePerGas":"30000000000","maxPriorityFeePerGas":"1000000000","gas":21000,"to":"{to}","value":"1","data":"0x"}}"#);
+        let good = "0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed";
+        sign_evm_tx(M, "", &tx(good, 1)).unwrap();
+        sign_evm_tx(M, "", &tx(&good.to_lowercase(), 1)).unwrap();
+        let err = sign_evm_tx(M, "", &tx("0x5AAeb6053F3E94C9b9A09f33669435E7Ef1BeAed", 1)).unwrap_err();
+        assert!(err.contains("bad EIP-55 checksum"), "{err}");
+        let err = sign_evm_tx(M, "", &tx(good, 0)).unwrap_err();
+        assert!(err.contains("chain id"), "{err}");
     }
 
     #[test]

@@ -437,3 +437,30 @@ pub fn sign_ethereum(key: &PrivateKey, request: &crate::evm::EvmTxRequest) -> Re
 pub fn fee_rate_from_per_kb(per_kb: u64) -> u64 {
     per_kb.div_ceil(1000).max(1)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// G4 / VERI-001: the Bitfi signer builds through `evm::build_unsigned`,
+    /// so a recipient with a bad EIP-55 checksum is refused.
+    #[test]
+    fn sign_ethereum_checks_the_recipient_checksum() {
+        let key = PrivateKey([0x46; 32]);
+        let req = |to: &str| crate::evm::EvmTxRequest {
+            nonce: 0,
+            gas: 21000,
+            max_fee: "1".into(),
+            max_priority: "0".into(),
+            to: to.into(),
+            value: "1".into(),
+            data: vec![],
+            chain_id: 1,
+            eip1559: false,
+        };
+        let err = sign_ethereum(&key, &req("0x000000000000000000000000000000000000DeaD")).unwrap_err();
+        assert!(err.contains("bad EIP-55 checksum"), "{err}");
+        sign_ethereum(&key, &req("0x000000000000000000000000000000000000dEaD")).unwrap();
+        sign_ethereum(&key, &req("0x000000000000000000000000000000000000dead")).unwrap();
+    }
+}

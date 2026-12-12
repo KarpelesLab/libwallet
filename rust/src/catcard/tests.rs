@@ -1574,6 +1574,27 @@ fn evm_tx() -> Value {
     })
 }
 
+/// G4 / VERI-001: a recipient with a bad EIP-55 checksum is refused before
+/// the card is asked to sign; a lowercase one signs.
+#[test]
+fn evm_bad_checksum_is_refused_before_the_card() {
+    let env = env();
+    let device = FakeCatCard::new(MNEMONIC);
+    let imported = import_from(&env, &device);
+    let (account, info) = account_of(&env, &imported, "ethereum", "");
+    let with_to = |to: &str| {
+        let mut tx = evm_tx();
+        tx["to"] = json!(to);
+        json!({ "Transaction": tx, "Offline": true })
+    };
+    let err = run(sign_transaction(&env, &device, &account, &info, &with_to("0x000000000000000000000000000000000000DeaD"))).unwrap_err();
+    assert_eq!(err.code, 400, "{}", err.message);
+    assert!(err.message.contains("bad EIP-55 checksum"), "{}", err.message);
+    assert_eq!(device.count(&device.sealed_ops, op::HOST_SIGN_BEGIN), 0);
+    assert_eq!(device.count(&device.sealed_ops, op::HOST_SIGN_COMMIT), 0);
+    run(sign_transaction(&env, &device, &account, &info, &with_to("0x000000000000000000000000000000000000dead"))).unwrap();
+}
+
 #[test]
 fn evm_transaction_is_signed_and_bound_to_the_account() {
     let env = env();
