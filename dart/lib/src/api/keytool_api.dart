@@ -98,15 +98,35 @@ class KeyToolApi {
       _tx('evmBalance', {'Address': address, 'ChainId': chainId, if (rpc != null) 'Rpc': rpc});
 
   /// Solana: splice signatures made elsewhere (`{'Pubkey', 'Signature'}`)
-  /// into [transaction] (base64 or base58).
-  Future<Map<String, dynamic>> solAddSignatures(String transaction, List<Map<String, String>> signatures) =>
-      _tx('solAddSignatures', {'Transaction': transaction, 'Signatures': signatures});
+  /// into [transaction] (base64 or base58). [addressLookupTables]
+  /// (`[{account, addresses}]`) resolve a v0 message's looked-up accounts
+  /// in the preview.
+  Future<Map<String, dynamic>> solAddSignatures(String transaction, List<Map<String, String>> signatures,
+          {List<Map<String, dynamic>>? addressLookupTables}) =>
+      _tx('solAddSignatures', {
+        'Transaction': transaction,
+        'Signatures': signatures,
+        if (addressLookupTables != null) 'AddressLookupTables': addressLookupTables,
+      });
 
   /// Solana: decode a transaction or message for review.
-  Future<Map<String, dynamic>> solInspect(String transaction) => _tx('solInspect', {'Transaction': transaction});
+  /// [addressLookupTables] (`[{account, addresses}]`, e.g. [solLookupTable]'s
+  /// `Table`) resolve a v0 message's looked-up accounts.
+  Future<Map<String, dynamic>> solInspect(String transaction, {List<Map<String, dynamic>>? addressLookupTables}) =>
+      _tx('solInspect', {
+        'Transaction': transaction,
+        if (addressLookupTables != null) 'AddressLookupTables': addressLookupTables,
+      });
 
-  /// Solana, online: fill in the blockhash / nonce value, rents and token
-  /// decimals of [tx]. Returns `{Tx, Notes, Rpc}`.
+  /// Solana, online: fetch the address lookup table at [account]. Returns
+  /// `{Table: {account, addresses, authority, active, deactivationSlot,
+  /// lastExtendedSlot, lastExtendedSlotStartIndex}, Rpc}`.
+  Future<Map<String, dynamic>> solLookupTable(String account, {String? rpc}) =>
+      _tx('solLookupTable', {'Account': account, if (rpc != null) 'Rpc': rpc});
+
+  /// Solana, online: fill in the blockhash / nonce value, rents, token
+  /// decimals and missing lookup table addresses of [tx]. Returns
+  /// `{Tx, Notes, Rpc}`.
   Future<Map<String, dynamic>> solPrepare(Map<String, dynamic> tx, {String? rpc}) =>
       _tx('solPrepare', {'Tx': tx, if (rpc != null) 'Rpc': rpc});
 
@@ -442,7 +462,8 @@ class KeyToolSession {
       _call('evmBalance', {'Key': key, 'ChainId': chainId, if (rpc != null) 'Rpc': rpc});
 
   /// Solana: compile [tx] and sign it with [signers] (ids or addresses;
-  /// null: every held key the message needs; empty: none). [prepare],
+  /// null: every held key the message needs; empty: none). [tx] may be a
+  /// v0 message (`version: 'v0'`, `addressLookupTables`). [prepare],
   /// [simulate] and [send] are online. Returns `{Transaction, Tx, …}`.
   Future<Map<String, dynamic>> solBuild(
     Map<String, dynamic> tx, {
@@ -462,9 +483,16 @@ class KeyToolSession {
       });
 
   /// Solana: sign an existing [transaction] or message (base64 / base58)
-  /// with held keys. Returns `{Transaction}`.
-  Future<Map<String, dynamic>> solSign(String transaction, {List<String>? signers}) =>
-      _call('solSign', {'Transaction': transaction, if (signers != null) 'Signers': signers});
+  /// with held keys. [addressLookupTables] (`[{account, addresses}]`)
+  /// resolve a v0 message's looked-up accounts in the preview. Returns
+  /// `{Transaction}`.
+  Future<Map<String, dynamic>> solSign(String transaction,
+          {List<String>? signers, List<Map<String, dynamic>>? addressLookupTables}) =>
+      _call('solSign', {
+        'Transaction': transaction,
+        if (signers != null) 'Signers': signers,
+        if (addressLookupTables != null) 'AddressLookupTables': addressLookupTables,
+      });
 
   /// Close the session: every key's secret is wiped.
   Future<bool> close() async =>

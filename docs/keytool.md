@@ -453,9 +453,9 @@ Messages: `KeyTool:signMessage` with `Scheme: "evm"` (EIP-191) or
 ### Solana (`sol*`)
 
 `Tx` is the engine's message spec (`txbuild/solana.rs`): `{feePayer,
-recentBlockhash | nonce, instructions, signers?}` with `transfer`,
-`tokenTransfer`, `createAta`, nonce-account, compute-budget, `memo` and `raw`
-instructions. `signers` / `Signers` name held keys (ids or Solana addresses);
+recentBlockhash | nonce, version?, addressLookupTables?, instructions,
+signers?}` with `transfer`, `tokenTransfer`, `createAta`, nonce-account,
+compute-budget, `memo` and `raw` instructions. `signers` / `Signers` name held keys (ids or Solana addresses);
 when neither is given, every held key the message needs signs; `[]` signs
 nothing. A transaction or message (`Transaction`) is base64 or base58. The
 output is `{transaction, transactionBase58, message, messageBase58,
@@ -463,21 +463,48 @@ signature, complete, missingSigners, signedBy, unusedKeys, warnings,
 preview}`; a partly signed `transaction` keeps zero signatures in the missing
 slots.
 
+Messages are legacy unless `version` is `"v0"`. A v0 message can load
+accounts from address lookup tables: `addressLookupTables: [{account,
+addresses: [...]}]`, each table's full contents in order (index 0 first).
+Offline the addresses must be given; `solPrepare` / `Prepare` fetch the
+missing ones (`solLookupTable` fetches one table). Compilation matches
+`@solana/web3.js` `MessageV0.compile` byte for byte: signers (the fee payer
+among them) and invoked programs always stay static keys; every other
+account goes to the first listed table holding it (at its first index),
+writable ones first, then read-only, in the order the instructions first
+mention them; a table holding none of them is left out, with a warning. At
+most 256 accounts in all, static and looked up. The preview resolves
+looked-up accounts (`accounts[]` with `lookup`, `lookupTable`,
+`lookupIndex`; instruction fields by address) when the tables are known:
+always for `solBuild`, and for `solSign` / `solAddSignatures` /
+`solInspect` given `AddressLookupTables` (then with a warning that the
+contents were not checked against the chain). Otherwise a looked-up account
+shows as `lookup:<table>#<index>`, with a warning. Addresses appended to a
+table in the current slot are not usable until the next one.
+
 - `KeyTool:solBuild` {Tx, Session?, Signers?, Prepare?, Simulate?, Send?,
   Rpc?}: compile and sign (no session: unsigned). `Prepare` (online) first
-  fills the blockhash or nonce value, rents and token decimals; `Simulate`
+  fills the blockhash or nonce value, rents, token decimals and lookup table
+  addresses; `Simulate`
   (online) simulates it; `Send` (online) sends it, once complete.
   `{Transaction: output, Tx, Notes?, Simulation?, Signature?, Rpc?}`.
-- `KeyTool:solSign` {Session, Transaction, Signers?}: sign an existing
-  transaction or message with held keys. `{Transaction: output}`.
-- `KeyTool:solAddSignatures` {Transaction, Signatures: [{Pubkey,
-  Signature}]}: splice in signatures made elsewhere (base58, base64 or hex);
-  each must verify. `{Transaction: output}`.
-- `KeyTool:solInspect` {Transaction}: decode for review. `{Transaction:
+- `KeyTool:solSign` {Session, Transaction, Signers?, AddressLookupTables?}:
+  sign an existing transaction or message with held keys. `{Transaction:
   output}`.
+- `KeyTool:solAddSignatures` {Transaction, Signatures: [{Pubkey,
+  Signature}], AddressLookupTables?}: splice in signatures made elsewhere
+  (base58, base64 or hex); each must verify. `{Transaction: output}`.
+- `KeyTool:solInspect` {Transaction, AddressLookupTables?}: decode for
+  review. `{Transaction: output}`.
 - `KeyTool:solPrepare` {Tx, Rpc?} — **online**: `{Tx, Notes, Rpc}`. Refuses
   a token recipient that is a token account, and Token-2022 mints with a
-  transfer fee.
+  transfer fee. Fills the addresses of each lookup table given without them
+  (noting a table being deactivated).
+- `KeyTool:solLookupTable` {Account, Rpc?} — **online**: fetch an address
+  lookup table (`getAccountInfo`; owner and layout checked). `{Table:
+  {account, addresses, authority (null once frozen), active,
+  deactivationSlot, lastExtendedSlot, lastExtendedSlotStartIndex}, Rpc}`;
+  `Table` can be passed as is in `AddressLookupTables`.
 - `KeyTool:solSimulate` {Transaction, SigVerify?, Rpc?} — **online**:
   `{Simulation: {ok, err, logs, unitsConsumed}, Fee, Rpc}`.
 - `KeyTool:solSend` {Transaction, Rpc?} — **online**: only a fully signed
@@ -588,14 +615,19 @@ transaction) has a copy button and wraps in monospace.
   result is partly signed), instructions added, removed and reordered (SOL
   transfer, token transfer with optional recipient ATA creation, memo,
   compute unit limit, compute unit price, raw instruction with `pubkey
-  [signer] [writable]` account lines), a recent blockhash or a durable nonce
+  [signer] [writable]` account lines), the message format (legacy, or v0
+  with address lookup tables: each table's address and its addresses, one
+  per line, pasted or fetched online with `solLookupTable`), a recent
+  blockhash or a durable nonce
   (account, authority, value; `AdvanceNonceAccount` goes first), signers
   (every held key the message needs, the ones ticked, or none). Build
   (`solBuild`) shows complete or partly signed, the missing signers, the
   decoded preview and fee; an existing transaction can be inspected, signed
   with held keys or completed with external signatures; *Fetch* (online,
-  `solPrepare`) fills the blockhash or nonce value and token details;
-  simulate and send are online.
+  `solPrepare`) fills the blockhash or nonce value, token details and empty
+  lookup tables; with v0 chosen, the tables listed resolve the looked-up
+  accounts of an inspected or signed transaction; simulate and send are
+  online.
 
 ### The network
 

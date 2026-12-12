@@ -3,8 +3,9 @@
 //!
 //! Offline unless asked: `solBuild`, `solSign`, `solAddSignatures` and
 //! `solInspect` never touch the network; `solPrepare`, `solSimulate`,
-//! `solSend`, `solSlot` and `solBuild`'s `Prepare` / `Simulate` / `Send` flags do, at
-//! the caller's `Rpc` or the default Solana mainnet endpoint. The KeyTool
+//! `solSend`, `solSlot`, `solLookupTable` and `solBuild`'s `Prepare` /
+//! `Simulate` / `Send` flags do, at the caller's `Rpc` or the default Solana
+//! mainnet endpoint. The KeyTool
 //! lock is held for compiling and signing only, never across a network call.
 
 use serde_json::{json, Value};

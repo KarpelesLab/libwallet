@@ -1,5 +1,14 @@
 ## Unreleased
 
+- **(new) KeyTool Solana: v0 messages with address lookup tables.** A
+  `solBuild` / `solPrepare` spec takes `version: 'v0'` and
+  `addressLookupTables: [{account, addresses}]`; compiled like
+  `@solana/web3.js` `MessageV0.compile`. `solPrepare` fetches the addresses
+  of a table given without them; `KeyToolApi.solLookupTable(account)`
+  (online) fetches one table. `solInspect`, `solSign` and
+  `solAddSignatures` take an optional `addressLookupTables` to resolve a v0
+  message's looked-up accounts in the preview.
+
 - **(new) KeyTool: offline txid, tip height, block number, slot.**
   `KeyToolApi.btcTxid(raw)` computes a Bitcoin-family txid / wtxid from raw
   hex, signed or not, without the network. Online, opt-in:
