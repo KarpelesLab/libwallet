@@ -25,6 +25,10 @@ const HELIUS_DEVNET: &str = "https://trudie-xvrnf4-fast-devnet.helius-rpc.com";
 /// modchain's JSON-RPC endpoint for `chain`, which is addressed by NAME —
 /// `/api/<key>/<chain>/rpc`, e.g. `ethereum`, `bitcoin`, `solana`. Never a
 /// numeric chain id: `/api/<key>/1/rpc` answers 404 "file does not exist".
+/// The Bitcoin-family chains modchain has a node and indexer for, by the
+/// chain id a `bitcoin` Network carries (also modchain's name for it).
+pub(crate) const MODCHAIN_UTXO_CHAINS: [&str; 6] = ["bitcoin", "bitcoin-cash", "litecoin", "dogecoin", "monacoin", crate::zcash::CHAIN_ID];
+
 pub(crate) fn modchain_rpc(chain: &str) -> String {
     format!("https://rpc.modchain.net/api/{MODCHAIN_API_KEY}/{chain}/rpc")
 }
@@ -134,7 +138,10 @@ impl Network {
     /// The RPC URL to dial for this network (port of the static cases of Go
     /// `Network.getRPC`):
     /// - an explicit, non-"auto" `rpc` is used as-is (all types);
-    /// - Bitcoin family always routes through modchain (URL + API key + chain);
+    /// - Bitcoin family routes through modchain (URL + API key + chain) on the
+    ///   chains it serves ([`MODCHAIN_UTXO_CHAINS`]); another chain needs the
+    ///   network's own explicit `rpc`, else it is refused (never another
+    ///   chain's node);
     /// - Ethereum mainnet (evm chain 1) routes through modchain (our node);
     /// - other EVM chains resolve via the chain registry / an explicit RPC (the
     ///   Go getRPC live picker), which is not yet ported — returns an error so
@@ -149,7 +156,16 @@ impl Network {
         match self.kind.as_str() {
             // Bitcoin-family chain ids ("bitcoin", "litecoin", …) are already
             // the name modchain wants.
-            "bitcoin" => Ok(modchain_rpc(&self.chain_id)),
+            "bitcoin" if MODCHAIN_UTXO_CHAINS.contains(&self.chain_id.as_str()) => Ok(modchain_rpc(&self.chain_id)),
+            // A chain modchain does not serve: the network's own node, else
+            // refused. Asked of another chain's node, a lookup would read the
+            // wrong ledger (a testnet xpub's coins on mainnet, say).
+            "bitcoin" if explicit => Ok(self.rpc.clone()),
+            "bitcoin" => Err(crate::Error::Env(format!(
+                "no node for the bitcoin-family chain {:?}: libwallet's own serve {}; supply an RPC",
+                self.chain_id,
+                MODCHAIN_UTXO_CHAINS.join(", ")
+            ))),
             "solana" if explicit => Ok(self.rpc.clone()),
             "solana" => Ok(match self.chain_id.as_str() {
                 "devnet" => HELIUS_DEVNET.to_owned(),
