@@ -355,6 +355,142 @@ fn bitcoin_signed_message_known_vector() {
     ok("close", json!({ "Session": s }));
 }
 
+/// Whether a base64 compact signature recovers to `public_hex` over
+/// `double_sha256(len(magic) ‖ magic ‖ len(message) ‖ message)`, the digest
+/// written out here (single-byte lengths: short messages only).
+fn recovers_under(signature: &Value, magic: &str, message: &str, public_hex: &Value) -> bool {
+    let mut full = vec![magic.len() as u8];
+    full.extend_from_slice(magic.as_bytes());
+    full.push(message.len() as u8);
+    full.extend_from_slice(message.as_bytes());
+    let digest = purecrypto::hash::sha256(&purecrypto::hash::sha256(&full));
+    let sig = outscript::btcmessage::MessageSignature::from_base64(signature.as_str().unwrap()).unwrap();
+    let Ok(key) = sig.recover_hash(&digest) else { return false };
+    super::hex(&key.sec1()) == public_hex.as_str().unwrap()
+}
+
+/// Each chain signs under its own magic. Known answers: Bitcoin Core's and
+/// Litecoin Core's `signmessagewithprivkey` case (test/functional/
+/// rpc_signmessage.py in each repository: same key and message, Bitcoin's
+/// `INbV…`, Litecoin's `IGve…`). Dogecoin, Monacoin and Zcash have no such
+/// vector here: their digests are checked against the magic strings in
+/// dogecoin/dogecoin src/validation.cpp, monacoinproject/monacoin
+/// src/util/message.cpp and zcash/zcash src/main.cpp (`strMessageMagic` /
+/// `MESSAGE_MAGIC`), which Trezor's coin definitions also list.
+#[test]
+fn signed_message_magic_per_chain() {
+    let s = open();
+    let r = import(&s, json!({ "Key": "cUeKHd5orzT3mz8P9pxyREHfsWtVfgsfDjiZZBcjUBAaGk1BTj7N" }));
+    let (id, public) = (r["Keys"][0]["Id"].clone(), r["Keys"][0]["PublicKey"].clone());
+    const MSG: &str = "This is just a test message";
+    let sign = |chain: &str| ok("signMessage", json!({ "Session": s, "Key": id, "Scheme": "bitcoin", "Message": MSG, "Chain": chain }));
+    let btc = sign("bitcoin-testnet");
+    assert_eq!(btc["Address"], "mpLQjfK79b7CCV4VMJWEWAj5Mpx8Up5zxB");
+    assert_eq!(btc["Signature"], "INbVnW4e6PeRmsv2Qgu8NuopvrVjkcxob+sX8OcZG0SALhWybUjzMLPdAsXI46YZGb0KQTRii+wWIQzRpG/U+S0=");
+    assert_eq!(sign("bitcoin")["Signature"], btc["Signature"]);
+    assert_eq!(sign("bitcoin-cash")["Signature"], btc["Signature"]);
+    assert_eq!(sign("litecoin")["Signature"], "IGve8AOjIcu+a/nYW1PABSfmp2oQlEqLIOwPgNW5/Y5teggr8S0vy4SMdjL2Viv3iuBZjJbhvyBo0tv5m3H63b8=");
+    for (chain, magic) in [
+        ("bitcoin", "Bitcoin Signed Message:\n"),
+        ("litecoin", "Litecoin Signed Message:\n"),
+        ("dogecoin", "Dogecoin Signed Message:\n"),
+        ("monacoin", "Monacoin Signed Message:\n"),
+        ("zcash", "Zcash Signed Message:\n"),
+    ] {
+        let r = sign(chain);
+        assert!(recovers_under(&r["Signature"], magic, MSG, &public), "{chain}");
+        assert!(chain == "bitcoin" || !recovers_under(&r["Signature"], "Bitcoin Signed Message:\n", MSG, &public), "{chain}");
+        let v = ok("verifyMessage", json!({ "Scheme": "bitcoin", "Message": MSG, "Signature": r["Signature"], "Address": r["Address"] }));
+        assert_eq!(v["Valid"], true, "{chain} {}", r["Address"]);
+    }
+    ok("close", json!({ "Session": s }));
+}
+
+/// Zcash transparent addresses (two-byte version) sign and verify like
+/// zcashd's `signmessage` / `verifymessage`. Known answer: Zallet's
+/// `verifymessage` test (zcash/zallet zallet-core/src/components/json_rpc/
+/// methods/verify_message.rs, "a real signed message found on the Zcash
+/// Community Forum").
+#[test]
+fn zcash_transparent_messages() {
+    const ADDRESS: &str = "t1VydNnkjBzfL1iAMyUbwGKJAF7PgvuCfMY";
+    const SIG: &str = "H3RY+6ZfWUbzaaXxK8I42thf+f3tOrwKP2elphxAxq8tKypwJG4+V7EGR+sTWMZ5MFyvTQW8ZIV0yGU+93JTioA=";
+    const MSG: &str = "20251117: 1 Yay; 2 Yay; 3 Yay; 4 Yay; 5 Nay; 6 Nay; 7 Yay; 8 Yay; 9 Nay";
+    let v = ok("verifyMessage", json!({ "Scheme": "bitcoin", "Message": MSG, "Signature": SIG, "Address": ADDRESS }));
+    assert_eq!(v["Valid"], true);
+    assert_eq!(v["Chain"], "zcash");
+    assert_eq!(v["Chains"], json!(["zcash"]));
+    assert_eq!(ok("verifyMessage", json!({ "Scheme": "bitcoin", "Message": MSG, "Signature": SIG, "Address": ADDRESS, "Chain": "zcash" }))["Valid"], true);
+    assert_eq!(ok("verifyMessage", json!({ "Scheme": "bitcoin", "Message": "wrongmessage", "Signature": SIG, "Address": ADDRESS }))["Valid"], false);
+    // An explicit Chain is strict: a t1 address is no Bitcoin address.
+    assert!(call("verifyMessage", json!({ "Scheme": "bitcoin", "Message": MSG, "Signature": SIG, "Address": ADDRESS, "Chain": "bitcoin" })).unwrap_err().contains("not a bitcoin address"));
+
+    // Signing by the t1 address of a held key.
+    let s = open();
+    let id = import(&s, json!({ "Key": "d97f5108f11cda6eeebaaa420fef0726b1f898060b98489fa3098463c0032866", "Curve": "secp256k1" }))["Keys"][0]["Id"].clone();
+    let t1 = find(&addresses_of(&s, id.as_str().unwrap()), "zcash", "p2pkh").unwrap().to_string();
+    let r = ok("signMessage", json!({ "Session": s, "Address": t1, "Scheme": "bitcoin", "Message": "hello" }));
+    assert_eq!(r["Address"], t1);
+    assert_eq!(r["Chain"], "zcash");
+    let v = ok("verifyMessage", json!({ "Scheme": "bitcoin", "Message": "hello", "Signature": r["Signature"], "Address": t1 }));
+    assert_eq!((v["Valid"].clone(), v["Chain"].clone()), (json!(true), json!("zcash")));
+    // Not Bitcoin's magic: the same key's Bitcoin signature doesn't verify for the t1 address.
+    let b = ok("signMessage", json!({ "Session": s, "Key": id, "Scheme": "bitcoin", "Message": "hello" }));
+    assert_ne!(b["Signature"], r["Signature"]);
+    assert_eq!(ok("verifyMessage", json!({ "Scheme": "bitcoin", "Message": "hello", "Signature": b["Signature"], "Address": t1 }))["Valid"], false);
+    ok("close", json!({ "Session": s }));
+}
+
+/// A base58 version byte shared by several chains: with no Chain, every
+/// reading is tried and the ones that verify are reported; an explicit
+/// Chain is strict. `0x32` is Monacoin P2PKH and Litecoin P2SH (both `M…`;
+/// Monacoin's chainparams `base58Prefixes[PUBKEY_ADDRESS] = 50`, Litecoin's
+/// `SCRIPT_ADDRESS2 = 50`); `0x00` is Bitcoin's and Bitcoin Cash's legacy
+/// P2PKH.
+#[test]
+fn shared_version_bytes_try_every_chain() {
+    let s = open();
+    let id = import(&s, json!({ "Key": "d97f5108f11cda6eeebaaa420fef0726b1f898060b98489fa3098463c0032866", "Curve": "secp256k1" }))["Keys"][0]["Id"].clone();
+    let list = addresses_of(&s, id.as_str().unwrap());
+    let verify = |address: &str, sig: &Value, chain: Option<&str>| {
+        let mut p = json!({ "Scheme": "bitcoin", "Message": "hello", "Signature": sig, "Address": address });
+        if let Some(c) = chain {
+            p["Chain"] = c.into();
+        }
+        call("verifyMessage", p)
+    };
+
+    // Monacoin P2PKH, M….
+    let mona = find(&list, "monacoin", "p2pkh").unwrap();
+    assert!(mona.starts_with('M'), "{mona}");
+    let sig = ok("signMessage", json!({ "Session": s, "Address": mona, "Scheme": "bitcoin", "Message": "hello" }))["Signature"].clone();
+    let v = verify(mona, &sig, None).unwrap();
+    assert_eq!((v["Valid"].clone(), v["Chain"].clone(), v["Chains"].clone()), (json!(true), json!("monacoin"), json!(["monacoin"])));
+    assert_eq!(verify(mona, &sig, Some("monacoin")).unwrap()["Valid"], true);
+    // Read as Litecoin it is a P2SH address of another script: strict, so false.
+    let v = verify(mona, &sig, Some("litecoin")).unwrap();
+    assert_eq!((v["Valid"].clone(), v["Chains"].clone()), (json!(false), json!([])));
+    assert!(verify(mona, &sig, Some("bitcoin")).is_err());
+
+    // Litecoin P2SH-P2WPKH, also M….
+    let ltc = find(&list, "litecoin", "p2sh:p2wpkh").unwrap();
+    assert!(ltc.starts_with('M'), "{ltc}");
+    let sig = ok("signMessage", json!({ "Session": s, "Address": ltc, "Scheme": "bitcoin", "Message": "hello" }))["Signature"].clone();
+    let v = verify(ltc, &sig, None).unwrap();
+    assert_eq!((v["Valid"].clone(), v["Chain"].clone(), v["Chains"].clone()), (json!(true), json!("litecoin"), json!(["litecoin"])));
+    assert_eq!(verify(ltc, &sig, Some("monacoin")).unwrap()["Valid"], false);
+
+    // A wrong signature tries both readings and matches neither.
+    let v = verify(ltc, &json!("IPojfrX2dfPnH26UegfbGQQLrdK844DlHq5157/P6h57WyuS/Qsl+h/WSVGDF4MUi4rWSswW38oimDYfNNUBUOk="), None).unwrap();
+    assert_eq!((v["Valid"].clone(), v["Chains"].clone()), (json!(false), json!([])));
+
+    // Bitcoin legacy: Bitcoin Cash reads it too, under the same magic.
+    let sig = "IPojfrX2dfPnH26UegfbGQQLrdK844DlHq5157/P6h57WyuS/Qsl+h/WSVGDF4MUi4rWSswW38oimDYfNNUBUOk=";
+    let v = ok("verifyMessage", json!({ "Scheme": "bitcoin", "Message": "Trust no one", "Signature": sig, "Address": "15CRxFdyRpGZLW9w8HnHvVduizdL5jKNbs" }));
+    assert_eq!((v["Valid"].clone(), v["Chain"].clone(), v["Chains"].clone()), (json!(true), json!("bitcoin"), json!(["bitcoin", "bitcoin-cash"])));
+    ok("close", json!({ "Session": s }));
+}
+
 /// BIP-322's test vectors.
 #[test]
 fn bip322_vectors() {

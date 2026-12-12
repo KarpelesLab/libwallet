@@ -169,21 +169,49 @@ pub fn verify(scheme: Scheme, message: &[u8], signature: &str, address: &str, ch
             Ok(json!({ "Scheme": "eip712", "Valid": signer.eq_ignore_ascii_case(address), "Address": address, "Signer": signer }))
         }
         Scheme::Bitcoin => {
-            let net = match chain.filter(|c| !c.is_empty()) {
-                Some(c) => network(Some(c))?,
-                None => infer_network(address)?,
-            };
             let sig = MessageSignature::from_base64(signature).map_err(|e| format!("bad signature: {e}"))?;
-            let script = address_script(net, address)?;
-            let ok = btcmessage::verify_script(&script, &sig, &magic(net)?, message).map_err(|e| format!("can't verify: {e}"))?;
-            Ok(json!({ "Scheme": "bitcoin", "Valid": ok, "Address": address, "Chain": net.chain }))
+            let readings = match chain.filter(|c| !c.is_empty()) {
+                Some(c) => {
+                    let net = network(Some(c))?;
+                    vec![(net, address_script(net, address)?)]
+                }
+                None => address_readings(address)?,
+            };
+            // Every reading is tried: an address can be valid on several
+            // chains (Monacoin P2PKH and Litecoin P2SH share version 0x32;
+            // Bitcoin and Bitcoin Cash share their legacy versions), each
+            // with its own script and magic.
+            let mut matched = Vec::new();
+            let mut first_err = None;
+            let mut checked = false;
+            for (net, script) in &readings {
+                match btcmessage::verify_script(script, &sig, &magic(net)?, message) {
+                    Ok(ok) => {
+                        checked = true;
+                        if ok {
+                            matched.push(net.chain);
+                        }
+                    }
+                    Err(e) => {
+                        first_err.get_or_insert_with(|| format!("can't verify: {e}"));
+                    }
+                }
+            }
+            if !checked {
+                return Err(first_err.unwrap_or_else(|| "can't verify".into()));
+            }
+            let chain = matched.first().copied().unwrap_or(readings[0].0.chain);
+            Ok(json!({ "Scheme": "bitcoin", "Valid": !matched.is_empty(), "Address": address, "Chain": chain, "Chains": matched }))
         }
         Scheme::Bip322 => {
-            let net = match chain.filter(|c| !c.is_empty()) {
-                Some(c) => network(Some(c))?,
-                None => infer_network(address)?,
+            // BIP-322 has no per-chain magic: the first reading names the chain.
+            let (net, script) = match chain.filter(|c| !c.is_empty()) {
+                Some(c) => {
+                    let net = network(Some(c))?;
+                    (net, address_script(net, address)?)
+                }
+                None => address_readings(address)?.swap_remove(0),
             };
-            let script = address_script(net, address)?;
             let raw = b64().decode(signature).map_err(|_| "Signature must be base64")?;
             let witness = decode_witness(&raw).ok_or("not a BIP-322 simple signature (a serialized witness)")?;
             Ok(json!({ "Scheme": "bip322", "Valid": bip322_verify(&script, message, &witness), "Address": address, "Chain": net.chain }))
@@ -232,13 +260,40 @@ fn infer_network(address: &str) -> Result<&'static BtcNetwork, String> {
     Ok(network(None)?)
 }
 
-/// The scriptPubKey of `address` on `net`.
+/// The scriptPubKey of `address` read as an address of `net` only (Zcash
+/// transparent addresses have a two-byte version; Bitcoin's testnet also
+/// takes regtest's `bcrt1…`).
+fn decode_on(net: &BtcNetwork, address: &str) -> Result<Vec<u8>, outscript::address::Error> {
+    use outscript::address::decode_bitcoin_based_address as decode;
+    let decoded = match net.chain {
+        "zcash" => outscript::zcash::decode_zcash_address("zcash", address)?,
+        "bitcoin-cash" => decode("bitcoin-cash", address)?,
+        "bitcoin-testnet" => decode("bitcoin-testnet", address).or_else(|_| decode("bitcoin-regtest", address))?,
+        _ => decode(net.tag, address)?,
+    };
+    Ok(decoded.script.to_vec())
+}
+
+/// The scriptPubKey of `address` on `net`, which must be one of its
+/// addresses.
 fn address_script(net: &BtcNetwork, address: &str) -> Result<Vec<u8>, String> {
-    let tag = if net.chain == "bitcoin-cash" { "bitcoin-cash" } else { net.tag };
-    outscript::address::decode_bitcoin_based_address(tag, address)
-        .or_else(|_| outscript::address::decode_bitcoin_based_address("auto", address))
-        .map(|d| d.script.to_vec())
-        .map_err(|e| format!("not a {} address: {e}", net.chain))
+    decode_on(net, address).map_err(|e| format!("not a {} address: {e}", net.chain))
+}
+
+/// Every chain `address` is a valid address of, with its script there, in
+/// [`addr::BTC_NETWORKS`] order. A base58 version byte can be shared:
+/// `0x32` is Monacoin P2PKH and Litecoin P2SH, `0x00` / `0x05` are Bitcoin's
+/// and Bitcoin Cash's legacy P2PKH / P2SH. An address of a network KeyTool
+/// doesn't list (regtest `bcrt1…`, Namecoin, Dash) is read by outscript's
+/// network detection and checked under Bitcoin's magic, as before.
+fn address_readings(address: &str) -> Result<Vec<(&'static BtcNetwork, Vec<u8>)>, String> {
+    let found: Vec<_> = addr::BTC_NETWORKS.iter().filter_map(|net| decode_on(net, address).ok().map(|s| (net, s))).collect();
+    if !found.is_empty() {
+        return Ok(found);
+    }
+    let net = infer_network(address)?;
+    let script = outscript::address::decode_bitcoin_based_address("auto", address).map_err(|e| format!("not a Bitcoin-family address: {e}"))?.script.to_vec();
+    Ok(vec![(net, script)])
 }
 
 // ── BIP-322 ───────────────────────────────────────────────────────────────
