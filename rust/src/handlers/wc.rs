@@ -10,7 +10,8 @@ use crate::Env;
 
 use super::{ApiError, ApiResult};
 
-/// `WalletConnect:start` {ProjectId?, RelayUrl?, RotateClientId?} — connect to
+/// `WalletConnect:start` {ProjectId?, RelayUrl?, RotateClientId?,
+/// PingIntervalSecs?, PingTimeoutSecs?} — connect to
 /// the relay and start the reader thread. Errors if already started. When the
 /// relay drops the connection it is re-established (fresh auth token, topics
 /// resubscribed) with backoff until `WalletConnect:stop`; `wc:connection`
@@ -25,6 +26,12 @@ use super::{ApiError, ApiResult};
 ///   dialled bare, for relays that do not authenticate.
 /// - `RotateClientId`: replace the relay client key first, so the relay sees
 ///   a new client id (see [`crate::wcmanager::relay_client_key`]).
+/// - `PingIntervalSecs` (default 30): send a WebSocket ping this often; 0
+///   turns keepalive and idle detection off. At most 3600.
+/// - `PingTimeoutSecs` (default twice the interval): a connection that
+///   receives nothing at all (no pong, no frame) for this long is treated
+///   as dropped and reconnected, which catches a half-open connection that
+///   never reports an error. Must be above the interval, at most 7200.
 ///
 /// Returns `{started, relayUrl, clientId}`; `clientId` (the relay `did:key`)
 /// is null for an unauthenticated connection.
@@ -40,6 +47,7 @@ pub fn start(env: &Arc<Env>, params: &Value) -> ApiResult {
     let project_id = str_param("ProjectId", "ProjectID")?;
     let relay_url = str_param("RelayUrl", "RelayURL")?;
     let rotate = params.get("RotateClientId").and_then(Value::as_bool).unwrap_or(false);
+    let keepalive = keepalive_param(params)?;
     if relay_url.is_none() && project_id.is_none() {
         return Err(ApiError::new(400, "ProjectId required for the public relay (or give a RelayUrl)"));
     }
@@ -76,7 +84,7 @@ pub fn start(env: &Arc<Env>, params: &Value) -> ApiResult {
     let transport = dialer().map_err(ApiError::internal)?;
     // Sessions that expired while the app was closed lose their connection.
     crate::wcmanager::prune_wc_connections(env).map_err(ApiError::internal)?;
-    env.wc_start_with_dialer(transport, Some(dialer)).map_err(ApiError::internal)?;
+    env.wc_start_with_keepalive(transport, Some(dialer), keepalive).map_err(ApiError::internal)?;
     // Sessions approved earlier (before a restart, or on a previous
     // connection) need their topics subscribed on this connection.
     let resubscribed = match env.wc_manager() {
@@ -88,6 +96,41 @@ pub fn start(env: &Arc<Env>, params: &Value) -> ApiResult {
         return Err(ApiError::internal(e));
     }
     Ok(serde_json::json!({ "started": true, "relayUrl": base, "clientId": client_id }))
+}
+
+/// Longest accepted `PingIntervalSecs`.
+const MAX_PING_INTERVAL_SECS: u64 = 3600;
+
+/// `PingIntervalSecs` / `PingTimeoutSecs` of `WalletConnect:start`.
+fn keepalive_param(params: &Value) -> Result<crate::walletconnect::KeepaliveConfig, ApiError> {
+    use crate::walletconnect::{KeepaliveConfig, DEFAULT_PING_INTERVAL};
+    let secs = |name: &str| -> Result<Option<u64>, ApiError> {
+        match params.get(name) {
+            None | Some(Value::Null) => Ok(None),
+            Some(v) => v
+                .as_u64()
+                .map(Some)
+                .ok_or_else(|| ApiError::new(400, format!("{name} must be a non-negative integer"))),
+        }
+    };
+    let interval = secs("PingIntervalSecs")?.unwrap_or(DEFAULT_PING_INTERVAL.as_secs());
+    let timeout = secs("PingTimeoutSecs")?;
+    if interval == 0 {
+        return Ok(KeepaliveConfig::disabled());
+    }
+    if interval > MAX_PING_INTERVAL_SECS {
+        return Err(ApiError::new(400, format!("PingIntervalSecs must be at most {MAX_PING_INTERVAL_SECS}")));
+    }
+    if let Some(t) = timeout {
+        if t <= interval || t > 2 * MAX_PING_INTERVAL_SECS {
+            return Err(ApiError::new(
+                400,
+                format!("PingTimeoutSecs must be above PingIntervalSecs and at most {}", 2 * MAX_PING_INTERVAL_SECS),
+            ));
+        }
+    }
+    let d = std::time::Duration::from_secs;
+    Ok(KeepaliveConfig::new(d(interval), timeout.map(d)))
 }
 
 /// `WalletConnect:stop` — disconnect the relay and stop the reader, cancelling

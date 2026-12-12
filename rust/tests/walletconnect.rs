@@ -866,14 +866,14 @@ mod reconnect {
 
     use super::{query_param, verify_relay_jwt};
 
-    extern "C" fn capture(resp: *const c_char, user_data: usize) {
+    pub(super) extern "C" fn capture(resp: *const c_char, user_data: usize) {
         let json = unsafe { CStr::from_ptr(resp) }.to_str().unwrap().to_owned();
         LibwalletFree(resp as *mut c_char);
         let tx = unsafe { &*(user_data as *const Sender<String>) };
         let _ = tx.send(json);
     }
 
-    fn request(h: usize, body: &str) -> serde_json::Value {
+    pub(super) fn request(h: usize, body: &str) -> serde_json::Value {
         let (tx, rx) = channel::<String>();
         let ud = Box::into_raw(Box::new(tx));
         let req = CString::new(body).unwrap();
@@ -942,7 +942,7 @@ mod reconnect {
         (format!("ws://{addr}"), rx)
     }
 
-    extern "C" fn capture_event(json: *const c_char, user_data: usize) {
+    pub(super) extern "C" fn capture_event(json: *const c_char, user_data: usize) {
         let s = unsafe { CStr::from_ptr(json) }.to_str().unwrap().to_owned();
         LibwalletFree(json as *mut c_char);
         let tx = unsafe { &*(user_data as *const Sender<String>) };
@@ -950,7 +950,7 @@ mod reconnect {
     }
 
     /// The next `wc:connection` event's data.
-    fn next_connection_event(erx: &Receiver<String>) -> serde_json::Value {
+    pub(super) fn next_connection_event(erx: &Receiver<String>) -> serde_json::Value {
         let deadline = Instant::now() + Duration::from_secs(15);
         while Instant::now() < deadline {
             let ev = erx.recv_timeout(Duration::from_secs(15)).expect("a wc:connection event");
@@ -1062,6 +1062,361 @@ mod reconnect {
 
         LibwalletDestroy(h);
         drop(unsafe { Box::from_raw(eud) });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+// ── Keepalive and idle detection ────────────────────────────────────────────
+
+/// A transport whose inbound clock the test sets, counting the pings sent.
+#[derive(Default)]
+struct PingCounter {
+    pings: usize,
+    heard: Option<std::time::Instant>,
+    tracks: bool,
+}
+impl wc::RelayTransport for PingCounter {
+    fn send_text(&mut self, _text: &str) -> libwallet::Result<()> {
+        Ok(())
+    }
+    fn recv_text(&mut self) -> libwallet::Result<Option<String>> {
+        Ok(None)
+    }
+    fn send_ping(&mut self) -> libwallet::Result<()> {
+        self.pings += 1;
+        Ok(())
+    }
+    fn last_inbound(&self) -> Option<std::time::Instant> {
+        self.heard
+    }
+    fn tracks_inbound(&self) -> bool {
+        self.tracks
+    }
+}
+
+#[test]
+fn keepalive_config_defaults_and_bounds() {
+    use std::time::Duration;
+    let d = wc::KeepaliveConfig::default();
+    assert_eq!((d.interval, d.timeout), (Duration::from_secs(30), Duration::from_secs(60)));
+    assert!(d.enabled());
+    let c = wc::KeepaliveConfig::new(Duration::from_secs(10), Some(Duration::from_secs(25)));
+    assert_eq!(c.timeout, Duration::from_secs(25));
+    // A timeout not above the interval would fire before a pong could come back.
+    let c = wc::KeepaliveConfig::new(Duration::from_secs(10), Some(Duration::from_secs(10)));
+    assert_eq!(c.timeout, Duration::from_secs(20));
+    assert!(!wc::KeepaliveConfig::new(Duration::ZERO, None).enabled());
+    assert!(!wc::KeepaliveConfig::disabled().enabled());
+}
+
+#[test]
+fn keepalive_pings_on_schedule_and_drops_a_silent_connection() {
+    use std::time::Duration;
+    let ms = Duration::from_millis;
+    let cfg = wc::KeepaliveConfig::new(ms(1000), Some(ms(2000)));
+    let t0 = std::time::Instant::now();
+    let mut c = wc::RelayClient::new(PingCounter { tracks: true, ..Default::default() });
+    assert!(!c.keepalive(&cfg, t0));
+    assert!(!c.keepalive(&cfg, t0 + ms(999)));
+    assert!(!c.keepalive(&cfg, t0 + ms(1000))); // first ping
+    // The pong (any inbound frame) restarts the silence clock.
+    let mut t = c.into_transport();
+    assert_eq!(t.pings, 1);
+    t.heard = Some(t0 + ms(1500));
+    let mut c = wc::RelayClient::new(t);
+    // A new client is a new connection: its clock starts at its first tick.
+    assert!(!c.keepalive(&cfg, t0 + ms(1000)));
+    assert!(!c.keepalive(&cfg, t0 + ms(2000))); // ping
+    assert!(!c.keepalive(&cfg, t0 + ms(3499)), "1999 ms since the pong"); // ping
+    assert!(!c.is_closed());
+    assert!(c.keepalive(&cfg, t0 + ms(3500)), "2 s without anything");
+    assert!(c.is_closed() && c.idle_timed_out());
+    // A dropped connection is not used again.
+    assert!(c.subscribe("t").is_err());
+    assert!(c.publish("t", "m", 1, 0).is_err());
+    assert!(c.poll().is_err());
+    assert!(c.keepalive(&cfg, t0 + ms(9000)));
+    assert_eq!(c.into_transport().pings, 3);
+}
+
+#[test]
+fn keepalive_disabled_or_untracked_never_drops() {
+    use std::time::Duration;
+    let t0 = std::time::Instant::now();
+    let mut c = wc::RelayClient::new(PingCounter { tracks: true, ..Default::default() });
+    for s in 0..100 {
+        assert!(!c.keepalive(&wc::KeepaliveConfig::disabled(), t0 + Duration::from_secs(s)));
+    }
+    assert_eq!(c.into_transport().pings, 0);
+    // A transport that cannot tell when it last heard anything still gets
+    // its pings, but is never declared silent.
+    let cfg = wc::KeepaliveConfig::new(Duration::from_secs(1), None);
+    let mut c = wc::RelayClient::new(PingCounter::default());
+    for s in 0..100 {
+        assert!(!c.keepalive(&cfg, t0 + Duration::from_secs(s)));
+    }
+    assert_eq!(c.into_transport().pings, 99);
+}
+
+/// The relay's own pings are answered, and the pong leaves at once (not only
+/// on the wallet's next read). Pings and pongs count as inbound traffic.
+#[test]
+fn relay_pings_are_answered_and_count_as_traffic() {
+    use wc::RelayTransport;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let server = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut ws = tungstenite::accept(stream).unwrap();
+        ws.send(tungstenite::Message::Ping(b"relay-1".to_vec().into())).unwrap();
+        // Our ping must come back as a pong; the wallet's own ping may come too.
+        loop {
+            match ws.read().unwrap() {
+                tungstenite::Message::Pong(p) => {
+                    tx.send(p.to_vec()).unwrap();
+                    break;
+                }
+                tungstenite::Message::Ping(_) => {}
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        while ws.read().is_ok() {}
+    });
+    let mut t = wc::connect_ws(&format!("ws://{addr}")).unwrap();
+    assert!(t.tracks_inbound());
+    assert_eq!(t.last_inbound(), None);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let pong = loop {
+        assert!(std::time::Instant::now() < deadline, "no pong");
+        assert_eq!(t.recv_text().unwrap(), None);
+        if let Ok(p) = rx.try_recv() {
+            break p;
+        }
+    };
+    assert_eq!(pong, b"relay-1");
+    assert!(t.last_inbound().is_some());
+    // The wallet's own ping: answered by the relay, seen as inbound.
+    let before = t.last_inbound().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    t.send_ping().unwrap();
+    while t.last_inbound() == Some(before) {
+        assert!(std::time::Instant::now() < deadline, "no pong from the relay");
+        assert_eq!(t.recv_text().unwrap(), None);
+    }
+    assert!(!t.is_closed());
+    drop(t);
+    server.join().unwrap();
+}
+
+/// End to end through the FFI with short keepalive intervals against a local
+/// relay: one that stops answering without closing is reconnected within
+/// the timeout; one that answers pings but sends nothing else stays up.
+mod keepalive {
+    use std::ffi::CString;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::mpsc::{channel, Receiver, Sender};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    use libwallet::{EventCallback, LibwalletDestroy, LibwalletInit, LibwalletSetEventCallback};
+
+    use super::reconnect::{capture_event, next_connection_event, request};
+
+    #[derive(Debug)]
+    enum Seen {
+        Connect(usize),
+        Subscribe(usize, Instant),
+        Ping(usize),
+    }
+
+    /// A local relay. On a connection `silent(n)` picks, the relay goes
+    /// quiet after the first subscribe: it stops reading (so it answers no
+    /// ping) and sends nothing, but keeps the socket open until `release`.
+    fn relay(silent: fn(usize) -> bool, release: Arc<AtomicBool>) -> (String, Receiver<Seen>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            for (i, stream) in listener.incoming().flatten().enumerate() {
+                let n = i + 1;
+                let (tx, release): (Sender<Seen>, _) = (tx.clone(), release.clone());
+                std::thread::spawn(move || {
+                    let Ok(mut ws) = tungstenite::accept(stream) else { return };
+                    let _ = tx.send(Seen::Connect(n));
+                    // `read` answers the wallet's pings itself.
+                    while let Ok(msg) = ws.read() {
+                        match msg {
+                            tungstenite::Message::Ping(_) => {
+                                let _ = tx.send(Seen::Ping(n));
+                            }
+                            tungstenite::Message::Text(t) if t.contains("irn_subscribe") => {
+                                let _ = tx.send(Seen::Subscribe(n, Instant::now()));
+                                if silent(n) {
+                                    while !release.load(Ordering::SeqCst) {
+                                        std::thread::sleep(Duration::from_millis(20));
+                                    }
+                                    return;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                });
+            }
+        });
+        (format!("ws://{addr}"), rx)
+    }
+
+    struct Wallet {
+        h: usize,
+        erx: Receiver<String>,
+        eud: *mut Sender<String>,
+        dir: std::path::PathBuf,
+    }
+
+    impl Wallet {
+        /// A wallet with one stored active session, started on `relay`.
+        fn start(relay: &str, keepalive: &str) -> Wallet {
+            static SEQ: AtomicU64 = AtomicU64::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "libwallet-wc-keepalive-{}-{}",
+                std::process::id(),
+                SEQ.fetch_add(1, Ordering::SeqCst)
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            {
+                let env = libwallet::Env::init(dir.to_str().unwrap()).unwrap();
+                libwallet::models::wc_session::init(&env).unwrap();
+                let far = (chrono::Utc::now() + chrono::Duration::days(1)).to_rfc3339();
+                libwallet::models::wc_session::create_active(&env, &"cd".repeat(32), "p", "", "", "", "", "", "{}", &far)
+                    .unwrap();
+            }
+            let c_dir = CString::new(dir.to_str().unwrap()).unwrap();
+            let h = LibwalletInit(c_dir.as_ptr());
+            assert!(h > 0);
+            let (etx, erx) = channel::<String>();
+            let eud = Box::into_raw(Box::new(etx));
+            LibwalletSetEventCallback(h, Some(capture_event as EventCallback), eud as usize);
+            let started = request(
+                h,
+                &format!(r#"{{"path":"WalletConnect:start","params":{{"RelayUrl":"{relay}",{keepalive}}}}}"#),
+            );
+            assert_eq!(started["result"], "success", "{started}");
+            assert_eq!(next_connection_event(&erx), serde_json::json!({ "state": "connected", "attempt": 0 }));
+            Wallet { h, erx, eud, dir }
+        }
+
+        /// `stop()` returns promptly and reports `stopped`.
+        fn stop(self) {
+            let t = Instant::now();
+            let stopped = request(self.h, r#"{"path":"WalletConnect:stop"}"#);
+            assert_eq!(stopped["result"], "success", "{stopped}");
+            assert!(t.elapsed() < Duration::from_secs(1), "stop took {:?}", t.elapsed());
+            assert_eq!(next_connection_event(&self.erx), serde_json::json!({ "state": "stopped", "attempt": 0 }));
+            LibwalletDestroy(self.h);
+            drop(unsafe { Box::from_raw(self.eud) });
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn subscribed(seen: &Receiver<Seen>, want: usize) -> Instant {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match seen.recv_timeout(left).expect("a subscribe") {
+                Seen::Subscribe(n, at) if n == want => return at,
+                Seen::Connect(n) | Seen::Subscribe(n, _) => assert!(n <= want, "unexpected connection {n}"),
+                Seen::Ping(_) => {}
+            }
+        }
+    }
+
+    #[test]
+    fn silent_relay_is_reconnected_within_the_timeout() {
+        let release = Arc::new(AtomicBool::new(false));
+        let (url, seen) = relay(|n| n == 1, release.clone());
+        let w = Wallet::start(&url, r#""PingIntervalSecs":1,"PingTimeoutSecs":2"#);
+        let quiet_from = subscribed(&seen, 1);
+        // The relay keeps the socket open but goes silent: no Close, no error.
+        let ev = next_connection_event(&w.erx);
+        let after = quiet_from.elapsed();
+        assert_eq!(ev["state"], "reconnecting", "{ev}");
+        assert_eq!(ev["attempt"], 1, "{ev}");
+        // 2 s of silence, measured from about when the subscribe went out.
+        assert!(after >= Duration::from_millis(1500), "dropped too early: {after:?}");
+        assert!(after < Duration::from_millis(3500), "dropped too late: {after:?}");
+        // The reconnect path runs as for a closed connection: a new
+        // connection, the stored session resubscribed, `connected`.
+        subscribed(&seen, 2);
+        assert_eq!(next_connection_event(&w.erx), serde_json::json!({ "state": "connected", "attempt": 1 }));
+        w.stop();
+        release.store(true, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn pongs_keep_a_quiet_connection_up() {
+        let release = Arc::new(AtomicBool::new(true));
+        let (url, seen) = relay(|_| false, release);
+        let w = Wallet::start(&url, r#""PingIntervalSecs":1,"PingTimeoutSecs":2"#);
+        subscribed(&seen, 1);
+        // Five intervals, two and a half timeouts, with nothing but pongs
+        // from the relay.
+        std::thread::sleep(Duration::from_secs(5));
+        let mut pings = 0;
+        while let Ok(s) = seen.try_recv() {
+            match s {
+                Seen::Ping(1) => pings += 1,
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        assert!((4..=6).contains(&pings), "{pings} pings in 5 s");
+        while let Ok(ev) = w.erx.try_recv() {
+            assert!(!ev.contains("wc:connection"), "{ev}");
+        }
+        w.stop();
+    }
+
+    #[test]
+    fn stop_is_prompt_while_the_relay_is_silent() {
+        let release = Arc::new(AtomicBool::new(false));
+        let (url, seen) = relay(|_| true, release.clone());
+        let w = Wallet::start(&url, r#""PingIntervalSecs":1,"PingTimeoutSecs":4"#);
+        subscribed(&seen, 1);
+        std::thread::sleep(Duration::from_millis(1500));
+        w.stop();
+        release.store(true, Ordering::SeqCst);
+        // Stopped means stopped: no reconnect after the timeout would have run.
+        std::thread::sleep(Duration::from_secs(4));
+        while let Ok(s) = seen.try_recv() {
+            assert!(!matches!(s, Seen::Connect(..)), "dialled after stop: {s:?}");
+        }
+    }
+
+    #[test]
+    fn start_validates_the_keepalive_params() {
+        let (url, _seen) = relay(|_| false, Arc::new(AtomicBool::new(true)));
+        let dir = std::env::temp_dir().join(format!("libwallet-wc-keepalive-params-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let c_dir = CString::new(dir.to_str().unwrap()).unwrap();
+        let h = LibwalletInit(c_dir.as_ptr());
+        for bad in [
+            r#""PingIntervalSecs":-1"#,
+            r#""PingIntervalSecs":"30""#,
+            r#""PingIntervalSecs":1.5"#,
+            r#""PingIntervalSecs":3601"#,
+            r#""PingIntervalSecs":10,"PingTimeoutSecs":10"#,
+            r#""PingTimeoutSecs":20"#,
+            r#""PingTimeoutSecs":7201"#,
+        ] {
+            let r = request(h, &format!(r#"{{"path":"WalletConnect:start","params":{{"RelayUrl":"{url}",{bad}}}}}"#));
+            assert_ne!(r["result"], "success", "{bad}: {r}");
+        }
+        // 0 disables keepalive; the start succeeds.
+        let r = request(h, &format!(r#"{{"path":"WalletConnect:start","params":{{"RelayUrl":"{url}","PingIntervalSecs":0}}}}"#));
+        assert_eq!(r["result"], "success", "{r}");
+        request(h, r#"{"path":"WalletConnect:stop"}"#);
+        LibwalletDestroy(h);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
