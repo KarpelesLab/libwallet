@@ -1,5 +1,24 @@
 ## Unreleased
 
+- **(new) KeyTool: offline txid, tip height, block number, slot.**
+  `KeyToolApi.btcTxid(raw)` computes a Bitcoin-family txid / wtxid from raw
+  hex, signed or not, without the network. Online, opt-in:
+  `btcTipHeight(chainId)`, `evmBlockNumber(chainId)`, `solSlot()`.
+  `evmDefaultRpc(chainIds)` (offline) gives the endpoint each EVM chain
+  defaults to.
+- **(change) KeyTool Bitcoin coins: confirmation is given or unknown.** A
+  `btcPlan` coin may carry `height`, `confirmations` or `confirmed`; one
+  that carries none is unknown (no longer unconfirmed by default):
+  `ConfirmedOnly` skips it, its plan input has no `height` / `confirmed`,
+  and the preview warns `confirmation_unknown`. Plan inputs gain
+  `confirmed`; `height` is left out when unknown.
+- **(change) Bitcoin-family dust per chain.** Change (and a "max" output)
+  under the chain's dust limit is left to the fee: still 546 satoshi on
+  Bitcoin, Bitcoin Cash, Monacoin and Zcash, but 5460 on Litecoin (2940 to
+  5460 by script in the KeyTool) and 0.01 DOGE on Dogecoin, for the
+  wallet's sends and the KeyTool alike. A Dogecoin or Litecoin send that
+  used to make a small change output now pays it as fee.
+
 - **(change) Phishing denylist; dApp origin checks.** New
   `web3.setPhishingList(config)` loads (or, with null, clears) a phishing
   denylist in MetaMask's `eth-phishing-detect` format (`blacklist`,

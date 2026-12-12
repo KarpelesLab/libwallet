@@ -148,6 +148,33 @@ class KeyToolApi {
   Future<Map<String, dynamic>> btcFeeRate(String chainId, {String? priority, String? rpc}) =>
       _tx('btcFeeRate', {'ChainId': chainId, if (priority != null) 'Priority': priority, if (rpc != null) 'Rpc': rpc});
 
+  /// Bitcoin, offline: the txid and wtxid of a [raw] transaction, signed
+  /// or not (what `PrevTxs` is keyed by). Returns `{Txid, Wtxid, Size,
+  /// VSize, Weight, Segwit, Inputs, Outputs, UnsignedInputs}`.
+  Future<Map<String, dynamic>> btcTxid(String raw, {String? chainId}) =>
+      _tx('btcTxid', {'Raw': raw, if (chainId != null) 'ChainId': chainId});
+
+  /// Bitcoin, online: the node's best block height (for anti-fee-sniping
+  /// and confirmations). Returns `{ChainId, Height, Rpc}`.
+  Future<Map<String, dynamic>> btcTipHeight(String chainId, {String? rpc}) =>
+      _tx('btcTipHeight', {'ChainId': chainId, if (rpc != null) 'Rpc': rpc});
+
+  /// EVM, online: the latest block number, after checking the node serves
+  /// [chainId]. Returns `{ChainId, BlockNumber, Rpc}`.
+  Future<Map<String, dynamic>> evmBlockNumber(int chainId, {String? rpc}) =>
+      _tx('evmBlockNumber', {'ChainId': chainId, if (rpc != null) 'Rpc': rpc});
+
+  /// EVM, offline: the RPC endpoint each of [chainIds] uses when no `rpc`
+  /// is given (the chain registry's). Returns `{Rpcs: [{ChainId, Rpc,
+  /// Name, Symbol}]}`; `Rpc` is null when none is known.
+  Future<Map<String, dynamic>> evmDefaultRpc(List<int> chainIds) => _tx('evmDefaultRpc', {'ChainIds': chainIds});
+
+  /// Solana, online: the current slot. [commitment]: `processed`,
+  /// `confirmed` or `finalized` (default: the node's). Returns `{Slot,
+  /// Commitment?, Rpc}`.
+  Future<Map<String, dynamic>> solSlot({String? commitment, String? rpc}) =>
+      _tx('solSlot', {if (commitment != null) 'Commitment': commitment, if (rpc != null) 'Rpc': rpc});
+
   /// Bitcoin, online: send a signed [raw] transaction. Returns `{Txid, Rpc}`.
   Future<Map<String, dynamic>> btcBroadcast(String chainId, String raw, {String? rpc}) =>
       _tx('btcBroadcast', {'ChainId': chainId, 'Raw': raw, if (rpc != null) 'Rpc': rpc});

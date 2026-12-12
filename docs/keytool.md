@@ -289,6 +289,34 @@ Locktime?, RBF?, PrevTxs?}`. A coin's `key` is a key id or address, or may be
 left out when its `address` / `script_pubkey` is a held key's.
 Returns `{Plan, Preview, Height?, Rpc?}`.
 
+**Confirmation of a coin.** A coin says whether it is confirmed with any of
+`height` (the block it is in; 0 or less: unconfirmed, as nodes report a
+mempool coin), `confirmations` (0: unconfirmed) or `confirmed` (a boolean);
+when it gives several they must agree. A coin that gives none is *unknown*
+and stays unknown: `ConfirmedOnly` skips it (and says so when that leaves
+nothing to spend), the plan input carries no `confirmed` / `height`, and
+the preview warns `confirmation_unknown`. Plan inputs carry `confirmed`
+when it is known; a plan whose input says only `"height": 0` still reads as
+unconfirmed. Coins from `btcUtxos` / `Online` carry the node's height.
+
+**Dust.** A change (or a `"max"` output) is made an output only when it is
+above the chain's floor, and is otherwise left to the fee: 546 satoshi, or
+the chain's dust threshold for the change script when that is higher.
+The thresholds are each reference node's defaults:
+
+| Chain | Rule (source) | Floor |
+|---|---|---|
+| Bitcoin, testnet, Monacoin | `GetDustThreshold` at `DUST_RELAY_TX_FEE` 3000 sat/kvB (Bitcoin Core, Monacoin 0.20 `policy.h`): P2PKH 546, P2SH 540, P2TR 330, P2WPKH 294 | 546 |
+| Litecoin | the same at 30 000 sat/kvB (Litecoin Core v0.21.5.8 `policy.h`): P2PKH 5460, P2TR 3300, P2WPKH 2940 | the script's threshold |
+| Bitcoin Cash | 3 × 1000 sat/kB, no witness discount (Bitcoin Cash Node `policy.cpp`): P2PKH 546 | 546 |
+| Dogecoin | flat `DEFAULT_DUST_LIMIT` 0.01 DOGE: below it each output owes 0.01 DOGE more fee; below `DEFAULT_HARD_DUST_LIMIT` 0.001 DOGE it is not relayed (Dogecoin Core v1.14.9 `policy.h`, `dogecoin-fees.cpp`) | 1 000 000 |
+
+The preview's `dust_output` warning applies the same rules to every output
+(for Dogecoin it names which limit an output is under; the extra 0.01 DOGE
+per soft-dust output is not added to the fee). The wallet's own sends
+(`bitcoin.rs`) use the same floors: 546, Litecoin 5460 (its highest, P2PKH),
+Dogecoin 0.01 DOGE.
+
 Privacy defaults, applied here rather than in the engine:
 
 - **`Change` is required** (unless an output takes the `"max"`): a held key's
@@ -347,7 +375,18 @@ that signs each, outputs, fee and rate, size, RBF, and warnings
 (`common_ownership`, `change_not_held`, `address_reuse`, `high_fee_rate`, …;
 see `txbuild/bitcoin/preview.rs`). `{Preview}`.
 
-#### Online: `btcUtxos`, `btcFeeRate`, `btcBroadcast`
+#### `KeyTool:btcTxid` {Raw, ChainId?}
+
+Offline: the `{Txid, Wtxid, Size, VSize, Weight, Segwit, Inputs, Outputs,
+UnsignedInputs}` of a raw transaction, signed or not — what `PrevTxs` is
+keyed by. The txid leaves the witnesses out, so signing a native segwit or
+taproot input does not change it; signing a legacy or nested segwit input
+does (`UnsignedInputs` lists every input with neither a scriptSig nor a
+witness). Only the standard encoding is read (no trailing bytes, at least
+one input); `ChainId`, if given, must be one of the chains above (Zcash's
+format is not read).
+
+#### Online: `btcUtxos`, `btcFeeRate`, `btcTipHeight`, `btcBroadcast`
 
 - `KeyTool:btcUtxos` {Session, ChainId, From, SpacingMs?, Rpc?}: the unspent
   coins of `From` as `Tx.UTXOs` entries. `{UTXOs, Rpc}`. **All the addresses
@@ -357,6 +396,9 @@ see `txbuild/bitcoin/preview.rs`). `{Preview}`.
   addresses. (`btcPlan` takes `SpacingMs` too.)
 - `KeyTool:btcFeeRate` {ChainId, Priority?, Rpc?}: `{FeeRate (sat/vB),
   Target (blocks), Rpc}`.
+- `KeyTool:btcTipHeight` {ChainId, Rpc?}: the node's best block height
+  (`getblockchaininfo`), for `btcPlan`'s `Height` (anti-fee-sniping) and to
+  turn coins' heights into confirmations. `{ChainId, Height, Rpc}`.
 - `KeyTool:btcBroadcast` {ChainId, Raw, Rpc?}: `{Txid, Rpc}`; refused if the
   node reports another txid.
 
@@ -395,6 +437,11 @@ preview decode calldata; `Balance` (wei) enables its balance check.
   ChainId, Rpc}`.
 - `KeyTool:evmBalance` {ChainId, Address | (Session, Key), Rpc?} —
   **online**: `{Address, ChainId, Balance (wei), Formatted, Symbol?, Rpc}`.
+- `KeyTool:evmBlockNumber` {ChainId, Rpc?} — **online**: `eth_blockNumber`
+  after the chain id check. `{ChainId, BlockNumber, Rpc}`.
+- `KeyTool:evmDefaultRpc` {ChainId | ChainIds} — offline: the endpoint the
+  online requests use when no `Rpc` is given, per chain, from the built-in
+  registry. `{Rpcs: [{ChainId, Rpc (null: none), Name?, Symbol?}]}`.
 
 Messages: `KeyTool:signMessage` with `Scheme: "evm"` (EIP-191) or
 `"eip712"` (typed data).
@@ -431,6 +478,8 @@ slots.
   `{Simulation: {ok, err, logs, unitsConsumed}, Fee, Rpc}`.
 - `KeyTool:solSend` {Transaction, Rpc?} — **online**: only a fully signed
   transaction. `{Signature, Rpc}`.
+- `KeyTool:solSlot` {Rpc?, Commitment? (`processed`, `confirmed`,
+  `finalized`)} — **online**: `getSlot`. `{Slot, Commitment?, Rpc}`.
 
 A Solana off-chain message is `KeyTool:signMessage` with `Scheme: "solana"`.
 
@@ -492,10 +541,14 @@ transaction) has a copy button and wraps in monospace.
 
 - **Bitcoin family** (`bitcoin`, `bitcoin-testnet`, `litecoin`, `dogecoin`,
   `bitcoin-cash`, `monacoin`): coins come from a paste (`txid:vout amount
-  [address] [height]` lines, amounts in the unit chosen; or a JSON list of
-  coins, amounts in satoshi), or online from `btcUtxos` (keys ticked,
-  optional spacing between address lookups). Pasted coins without a height
-  count as confirmed (height 1) unless that box is unticked. Coins are
+  [address] [height | conf=N | confirmed | unconfirmed]` lines, amounts in
+  the unit chosen; or a JSON list of coins, amounts in satoshi, with
+  `height`, `confirmations`, `confirmed` or an Esplora `status`), or online
+  from `btcUtxos` (keys ticked, optional spacing between address lookups).
+  A pasted coin that says nothing of its confirmation is shown as
+  "confirmation unknown" and stays unknown (so "confirmed only" skips it),
+  unless the user picks "confirmed" or "unconfirmed" for such coins. With a
+  tip height, a coin's height is shown as its number of confirmations. Coins are
   listed by key; each is *Auto* (the planner chooses), *Spend* (then only
   those are spent: `Inputs`) or *Don't spend* (`Exclude`); "confirmed only"
   sets `ConfirmedOnly`. Several recipients, one may take the maximum, an
@@ -505,9 +558,11 @@ transaction) has a copy button and wraps in monospace.
   the chain (an address holding listed coins is marked as reuse), any
   address, or none — and has no default. Under *Advanced*: order (random
   default, BIP-69, as given), anti-fee-sniping (on: needs the tip height
-  typed in, or the "ask the node" box, which sends `Online` to `btcPlan`;
-  without either the locktime stays 0 and the review says so), locktime,
-  version. The review is `btcPlan`'s preview (inputs with the key that signs
+  typed in, or asked of the node with its button (`btcTipHeight`, online),
+  or the "ask the node" box, which sends `Online` to `btcPlan`; without
+  any the locktime stays 0 and the review says so), locktime, version.
+  Previous transactions pasted as raw hex are keyed by `btcTxid` (offline,
+  signed or not). The review is `btcPlan`'s preview (inputs with the key that signs
   each, outputs, fee, rate, size, warnings; `common_ownership` and
   `foreign_inputs` shown as neutral notes). Then *Sign* (`btcSign`: raw hex,
   txid, broadcast online) or *Export as PSBT*. The PSBT section imports a
@@ -565,8 +620,11 @@ time, so a custom RPC URL only works if its host is already in
   `http(s)://localhost:*`.
 
 The list lives twice, in `index.html`'s CSP and in `ALLOWED_HOSTS` /
-`EVM_CHAINS` in `tx-common.mjs`; keep them in step (and update them if the
-registry's first public endpoint of a listed chain changes). The page
+`EVM_CHAINS` in `tx-common.mjs`. `web/tools/check-keytool-hosts.mjs [pkg]`
+checks both against the built WASM's chain registry (`evmDefaultRpc`) and
+runs in the Pages workflow after the WASM build, so a registry change that
+moves a listed chain's endpoint fails CI; `--write` rewrites both lists to
+match (review the diff: a new host is a new party the page talks to). The page
 checks a custom URL against it and explains a refusal instead of letting
 the browser fail silently.
 
