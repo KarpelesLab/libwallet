@@ -29,7 +29,8 @@ class Transaction {
   /// Sender nonce (sequence number).
   final int nonce;
 
-  /// Transaction format: `legacy` or `eip1559`.
+  /// Transaction format: `legacy`, `eip2930` (legacy pricing with an
+  /// access list) or `eip1559`.
   final String? format;
 
   /// Raw signed transaction bytes (hex-encoded).

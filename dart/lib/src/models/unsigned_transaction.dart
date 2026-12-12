@@ -61,6 +61,13 @@ class UnsignedTransaction {
   /// Transaction format override: `legacy` or `eip1559`. Normally auto-selected.
   final String? format;
 
+  /// EVM only — an EIP-2930 access list, signed as given (never dropped):
+  /// with EIP-1559 fees the transaction is type 2 carrying it, with legacy
+  /// pricing it becomes type 1 (EIP-2930) at the same gas price. Gas is
+  /// estimated with it. At most 256 addresses and 2048 storage keys; a
+  /// hardware wallet's account refuses a non-empty list.
+  final List<EvmAccessListEntry>? accessList;
+
   /// Solana only — compute-unit limit. Leave null for the default (no
   /// limit instruction on a plain SOL transfer, 1000 CU when it carries a
   /// priority fee; 30000 CU for an SPL transfer). Ignored on other chains.
@@ -128,6 +135,7 @@ class UnsignedTransaction {
     this.maxPriorityFeePerGas,
     this.nonce,
     this.format,
+    this.accessList,
     this.computeUnitLimit,
     this.computeUnitPrice,
     this.priorityLevel,
@@ -226,6 +234,7 @@ class UnsignedTransaction {
         maxPriorityFeePerGas: maxPriorityFeePerGas,
         nonce: nonce,
         format: format,
+        accessList: accessList,
         computeUnitLimit: computeUnitLimit,
         computeUnitPrice: computeUnitPrice,
         priorityLevel: priorityLevel,
@@ -251,6 +260,9 @@ class UnsignedTransaction {
     }
     if (nonce != null) m['nonce'] = nonce;
     if (format != null) m['format'] = format;
+    if (accessList != null && accessList!.isNotEmpty) {
+      m['accessList'] = accessList!.map((e) => e.toJson()).toList();
+    }
     if (computeUnitLimit != null) m['computeUnitLimit'] = computeUnitLimit;
     if (computeUnitPrice != null) m['computeUnitPrice'] = computeUnitPrice;
     if (priorityLevel != null) m['priorityLevel'] = priorityLevel;
@@ -262,4 +274,26 @@ class UnsignedTransaction {
     if (keys != null) m['Keys'] = keys!.map((k) => k.toJson()).toList();
     return m;
   }
+}
+
+/// One EIP-2930 access-list entry: a contract [address] and the
+/// [storageKeys] (0x + 32 bytes each) of it the transaction pre-declares.
+class EvmAccessListEntry {
+  /// The contract address (0x-hex; mixed case must be a valid EIP-55
+  /// checksum).
+  final String address;
+
+  /// Storage slots, each `0x` + 64 hex digits.
+  final List<String> storageKeys;
+
+  const EvmAccessListEntry({required this.address, this.storageKeys = const []});
+
+  factory EvmAccessListEntry.fromJson(Map<String, dynamic> json) =>
+      EvmAccessListEntry(
+        address: json['address'] as String? ?? '',
+        storageKeys: (json['storageKeys'] as List?)?.whereType<String>().toList() ??
+            const [],
+      );
+
+  Map<String, dynamic> toJson() => {'address': address, 'storageKeys': storageKeys};
 }

@@ -5,6 +5,7 @@ import 'account.dart';
 import 'network.dart';
 import 'origin_check.dart';
 import 'transaction.dart';
+import 'unsigned_transaction.dart' show EvmAccessListEntry;
 import 'wc_session.dart';
 
 /// A Web3 request awaiting user action.
@@ -257,7 +258,9 @@ class ConnectRequest extends PendingRequest {
 /// - [sizeBytes] / [raw] for the developer view (Solana / Bitcoin
 ///   family; an EVM request is not built before approval, see
 ///   [evmTransaction])
-/// - chain-specific extras: [evmTransaction], [solanaUnitsConsumed],
+/// - chain-specific extras: [evmTransaction] (its access list as
+///   [evmAccessList], sized by [accessListAddresses] /
+///   [accessListStorageKeys]), [solanaUnitsConsumed],
 ///   [solanaLogs], [bitcoinInputs], [bitcoinOutputs], [bitcoinFeeSats]
 class TransactionSignRequest extends PendingRequest {
   TransactionSignRequest._(Map<String, dynamic> j)
@@ -387,6 +390,27 @@ class TransactionSignRequest extends PendingRequest {
     final v = _v?['evmTransaction'];
     return v is Map ? Transaction.fromJson(Map<String, dynamic>.from(v)) : null;
   }
+
+  /// EVM-specific: the dApp's EIP-2930 access list, as it will be signed
+  /// (`evmTransaction.accessList`). Empty when it sent none.
+  List<EvmAccessListEntry> get evmAccessList {
+    final tx = _v?['evmTransaction'];
+    final list = tx is Map ? tx['accessList'] : null;
+    if (list is! List) return const [];
+    return list
+        .whereType<Map>()
+        .map((e) => EvmAccessListEntry.fromJson(Map<String, dynamic>.from(e)))
+        .toList();
+  }
+
+  /// EVM-specific: how many addresses [evmAccessList] names (0 without
+  /// one). Show it, with [accessListStorageKeys], on the summary.
+  int get accessListAddresses =>
+      (_v?['accessListAddresses'] as num?)?.toInt() ?? 0;
+
+  /// EVM-specific: how many storage keys [evmAccessList] carries in all.
+  int get accessListStorageKeys =>
+      (_v?['accessListStorageKeys'] as num?)?.toInt() ?? 0;
 
   /// Solana-specific: simulated compute-unit cost (0 when not run).
   int get solanaUnitsConsumed =>

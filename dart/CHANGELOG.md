@@ -13,6 +13,18 @@
   `blobSidecar` for the network form (`Signed.networkRaw`, which
   broadcasting needs). New `KeyToolSession.evmSignAuthorization` signs a
   lone authorization for a sponsor.
+- **(change) Web3 / Transaction: an EVM `accessList` is signed, not
+  dropped.** A dApp's `eth_sendTransaction` `accessList` (and
+  `UnsignedTransaction.accessList`, new, with `EvmAccessListEntry`) is
+  checked (addresses, 32-byte storage keys, at most 256 addresses / 2048
+  keys), estimated with and signed: type 2 with EIP-1559 fees, type 1
+  (`Transaction.format` `eip2930`) at legacy pricing. A malformed one, or
+  one on an explicit `type: 0x0`, is refused with -32602 before any
+  prompt; a hardware wallet's account refuses it with 4200 (it used to be
+  dropped silently). `TransactionSignRequest` gains `evmAccessList`,
+  `accessListAddresses` and `accessListStorageKeys` for the summary.
+  `Account:signTransaction` on an MPC account signs it too; the paths that
+  cannot (hardware, air-gap, sweep) refuse it.
 - **(change) Web3: dApp EIP-7702 / EIP-4844 transactions are refused.**
   `eth_sendTransaction` with an `authorizationList`, blob fields or a
   `type` other than 0 to 2 now fails with 4200 before any prompt (these

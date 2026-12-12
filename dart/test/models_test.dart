@@ -600,6 +600,45 @@ void main() {
       expect(none.effectsUnavailable, contains('timed out'));
       expect(none.effects, isEmpty);
       expect(none.warnings.single.code, 'simulation_unavailable');
+      expect(none.evmAccessList, isEmpty);
+      expect(none.accessListAddresses, 0);
+
+      final key = '0x${'ab' * 32}';
+      final al = PendingRequest.fromJson({
+        'Id': 'r5',
+        'Type': 'transaction_sign',
+        'Status': 'pending',
+        'Host': 'https://dapp.example',
+        'Value': {
+          'method': 'eth_sendTransaction',
+          'chain': 'evm',
+          'evmTransaction': {
+            'type': 'evm',
+            'to': '0x2222222222222222222222222222222222222222',
+            'accessList': [
+              {'address': '0x3333333333333333333333333333333333333333', 'storageKeys': [key, key]},
+              {'address': '0x4444444444444444444444444444444444444444', 'storageKeys': []},
+            ],
+          },
+          'accessListAddresses': 2,
+          'accessListStorageKeys': 2,
+        },
+      }) as TransactionSignRequest;
+      expect(al.accessListAddresses, 2);
+      expect(al.accessListStorageKeys, 2);
+      expect(al.evmAccessList.first.storageKeys, [key, key]);
+      expect(al.evmAccessList.last.address, '0x4444444444444444444444444444444444444444');
+
+      final tx = UnsignedTransaction(
+        type: 'evm',
+        to: '0x2222222222222222222222222222222222222222',
+        accessList: [EvmAccessListEntry(address: '0x3333333333333333333333333333333333333333', storageKeys: [key])],
+      );
+      expect(tx.toJson()['accessList'], [
+        {'address': '0x3333333333333333333333333333333333333333', 'storageKeys': [key]}
+      ]);
+      expect(tx.withKeys(const []).toJson()['accessList'], isNotNull);
+      expect(const UnsignedTransaction(type: 'evm', to: '0x', accessList: []).toJson().containsKey('accessList'), false);
     });
 
     test('chain_switch: network objects without timestamps', () {
