@@ -447,13 +447,13 @@ function renderKeys() {
   for (const id of [...openDetails]) if (!addrs.has(id)) openDetails.delete(id);
 }
 
-function addressRow(kindLabel, address, title) {
+function addressRow(kindLabel, address, title) { // title: a function, so a renamed key shows its new label
   const row = el('div', 'kt-addr-row');
   const btns = el('div', 'kt-addr-btns');
   const copy = button('copy', 'Copy');
   copy.setAttribute('aria-label', `Copy ${kindLabel} address`);
   copy.addEventListener('click', () => copyText(address, copy));
-  const qr = button('copy', 'QR', () => openQr(address, title));
+  const qr = button('copy', 'QR', () => openQr(address, title()));
   qr.setAttribute('aria-label', `Show ${kindLabel} address as a QR code`);
   btns.append(copy, qr);
   row.append(el('span', 'kt-addr-kind', kindLabel), el('p', 'kt-addr', address), btns);
@@ -490,7 +490,7 @@ function keyCard(k) {
     const [chain] = chainKind.split(':');
     const kind = entry ? entry.Kind : chainKind.slice(chain.length + 1) || chain;
     const kindLabel = kind === chain || chain === 'evm' ? chainName(chain) : `${chainName(chain)} · ${KIND_NAMES[kind] || kind}`;
-    main.append(addressRow(kindLabel, address, `${keyName(k)} · ${kindLabel}`));
+    main.append(addressRow(kindLabel, address, () => `${keyName(k)} · ${kindLabel}`));
   }
   card.append(main);
 
@@ -508,7 +508,7 @@ function keyCard(k) {
     group.append(el('h3', '', chainName(chain)));
     for (const a of list) {
       const kindLabel = KIND_NAMES[a.Kind] || a.Label || a.Kind;
-      group.append(addressRow(kindLabel, a.Address, `${keyName(k)} · ${chainName(chain)} · ${kindLabel}`));
+      group.append(addressRow(kindLabel, a.Address, () => `${keyName(k)} · ${chainName(chain)} · ${kindLabel}`));
     }
     details.append(group);
   }
@@ -732,7 +732,8 @@ function closeExport() {
 
 // --- Messages ----------------------------------------------------------------
 
-const SIGNABLE = new Set(['evm', 'solana', 'bitcoin', 'bitcoin-testnet', 'litecoin', 'dogecoin', 'bitcoin-cash', 'monacoin', 'zcash']);
+// Zcash is left out: KeyTool:signMessage doesn't read its transparent addresses.
+const SIGNABLE = new Set(['evm', 'solana', 'bitcoin', 'bitcoin-testnet', 'litecoin', 'dogecoin', 'bitcoin-cash', 'monacoin']);
 
 function defaultScheme(chain, kind) {
   if (chain === 'evm') return 'evm';
@@ -787,7 +788,7 @@ async function signMessage() {
   $('signOut').hidden = true;
   const reply = await busy($('signSubmit'), 'Signing…', $('signError'), () => kt('signMessage', params));
   if (!reply) return;
-  lastSigned = { ...params, Address: reply.Address, Signature: reply.Signature };
+  lastSigned = { ...params, Address: reply.Address, Signature: reply.Signature, Chain: reply.Chain || '' };
   $('signSignature').value = reply.Signature;
   const where = [reply.Chain && chainName(reply.Chain), reply.Kind && (KIND_NAMES[reply.Kind] || reply.Kind)].filter(Boolean).join(' · ');
   $('signMeta').textContent = `Signed by ${reply.Address}${where ? ` (${where})` : ''} with key ${reply.Key}.`;
@@ -801,9 +802,15 @@ function signToVerify() {
   $('verAddress').value = lastSigned.Address;
   $('verMessage').value = lastSigned.Message;
   $('verSignature').value = lastSigned.Signature;
+  $('verChain').value = [...$('verChain').options].some(o => o.value === lastSigned.Chain) ? lastSigned.Chain : '';
+  verSchemeChanged();
   $('verResult').hidden = true;
   $('verAddress').focus();
   $('formVerify').scrollIntoView({ block: 'start', behavior: 'smooth' });
+}
+
+function verSchemeChanged() {
+  $('verChainRow').hidden = $('verScheme').value !== 'bitcoin';
 }
 
 async function verifyMessage() {
@@ -813,6 +820,7 @@ async function verifyMessage() {
     Scheme: $('verScheme').value, Address: $('verAddress').value.trim(), Message: $('verMessage').value,
     MessageEncoding: $('verEncoding').value, Signature: $('verSignature').value.trim(),
   };
+  if (params.Scheme === 'bitcoin' && $('verChain').value) params.Chain = $('verChain').value;
   if (!params.Address || !params.Signature) { $('verError').textContent = 'Enter the address and the signature.'; return; }
   const reply = await busy($('verSubmit'), 'Checking…', $('verError'), () => call('KeyTool:verifyMessage', params));
   if (!reply) return;
@@ -871,6 +879,7 @@ function clearUi() {
   $('signSignature').value = '';
   lastSigned = null;
   $('verResult').hidden = true;
+  verSchemeChanged();
   closeExport();
   if ($('qrDialog').open) $('qrDialog').close();
   confirmDone(false);
@@ -945,6 +954,7 @@ function wire() {
   $('signAddress').addEventListener('change', signAddressChanged);
   $('signCopy').addEventListener('click', () => copyText($('signSignature').value, $('signCopy')));
   $('signToVerify').addEventListener('click', signToVerify);
+  $('verScheme').addEventListener('change', verSchemeChanged);
   keyListeners.add(renderSignOptions);
 
   $('qrClose').addEventListener('click', () => $('qrDialog').close());
@@ -990,6 +1000,7 @@ if (isFramed()) {
   setOnline(false);
   renderKeys();
   renderSignOptions();
+  verSchemeChanged();
   try {
     wasm = await import('../pkg/libwallet.js');
     await wasm.default();

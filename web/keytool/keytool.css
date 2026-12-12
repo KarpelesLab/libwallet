@@ -19,6 +19,15 @@
 .kt-sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
 .kt :focus-visible, .kt-dialog :focus-visible { outline: 2px solid var(--iris); outline-offset: 2px; }
 
+/* styles.css draws the select arrow as a data: image, which this page's CSP
+   (no img-src) refuses: draw it with gradients instead. */
+.kt select.input, .kt-dialog select.input {
+  background-image: linear-gradient(45deg, transparent 50%, var(--text-dim) 50%), linear-gradient(135deg, var(--text-dim) 50%, transparent 50%);
+  background-position: calc(100% - 20px) 52%, calc(100% - 15px) 52%;
+  background-size: 5px 5px, 5px 5px;
+  background-repeat: no-repeat;
+}
+
 /* Header: way back, network state */
 .kt-top { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 14px; }
 .kt-back { font-size: 14px; margin-right: auto; }

@@ -265,6 +265,18 @@
         <label class="field-label" for="verAddress">Address</label>
         <input class="input mono" id="verAddress" type="text" autocomplete="off" spellcheck="false" />
       </div>
+      <div class="stack gap-6" id="verChainRow">
+        <label class="field-label" for="verChain">Network</label>
+        <select class="input" id="verChain" aria-describedby="verChainHint">
+          <option value="">From the address</option>
+          <option value="bitcoin">Bitcoin</option>
+          <option value="litecoin">Litecoin</option>
+          <option value="dogecoin">Dogecoin</option>
+          <option value="bitcoin-cash">Bitcoin Cash</option>
+          <option value="monacoin">Monacoin</option>
+        </select>
+        <p class="kt-hint" id="verChainHint">Sets the signed-message prefix. Some addresses look alike across networks (a Monacoin “M…” legacy address reads as Litecoin), so pick the network when you know it.</p>
+      </div>
       <div class="stack gap-6">
         <label class="field-label" for="verMessage">Message</label>
         <textarea class="input textarea mono" id="verMessage" rows="4" spellcheck="false" autocomplete="off"></textarea>
