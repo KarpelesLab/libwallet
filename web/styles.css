@@ -781,3 +781,16 @@ select.input { appearance: none; cursor: pointer;
 #importKeyPanel .segmented { flex-wrap: wrap; }
 .textarea.dropping { border-color: var(--iris); box-shadow: 0 0 0 3px var(--iris-glow); }
 .peek-lbl { flex: none; min-width: 104px; font-family: var(--font-mono); font-size: 11px; color: var(--text-faint); }
+
+/* A revealed phrase / key starts blurred: shown while held, or after "Show". */
+.secret-blur { position: relative; touch-action: none; cursor: pointer; }
+.secret-blur > .secret-body { filter: blur(7px); user-select: none; -webkit-user-select: none; transition: filter .15s; }
+.secret-blur.shown, .secret-blur.peeking { cursor: auto; }
+.secret-blur.shown { touch-action: auto; }
+.secret-blur.shown > .secret-body, .secret-blur.peeking > .secret-body { filter: none; user-select: text; -webkit-user-select: text; }
+.secret-blur > .secret-hint {
+  position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
+  font-family: var(--font-mono); font-size: 12px; letter-spacing: 0.06em; color: var(--text-dim);
+  pointer-events: none;
+}
+.secret-blur.shown > .secret-hint, .secret-blur.peeking > .secret-hint { display: none; }

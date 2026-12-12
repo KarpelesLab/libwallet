@@ -32,8 +32,17 @@
 const STORAGE = {
   vault:    'libwallet.vault.v1',   // encrypted mnemonic or key document (base64 from encrypt_blob)
   vaultKind: 'libwallet.vault.kind.v1', // non-secret: 'privkey' for a key vault, else a phrase
-  settings: 'libwallet.settings.v1' // non-secret: custom EVM chain config
+  settings: 'libwallet.settings.v1' // non-secret: { autoLockMinutes }
 };
+
+// Physical-access protections (WSC 3.x / WSR PHYS): auto-lock, wrong-password
+// backoff, clipboard clearing. Everything here is kept in memory only.
+const AUTOLOCK_DEFAULT_MIN = 5;
+const AUTOLOCK_CHOICES = [1, 2, 5, 10, 15];   // WSC 3.4: 15 minutes at most
+const UNLOCK_FREE_ATTEMPTS = 3;               // wrong passwords before the backoff starts
+const UNLOCK_BASE_DELAY_MS = 1000;            // then 1 s, 2 s, 4 s … doubling
+const UNLOCK_MAX_DELAY_MS = 5 * 60 * 1000;    // up to 5 minutes
+const CLIPBOARD_CLEAR_MS = 60 * 1000;         // a copied phrase / key is wiped after this
 
 // Network config (RPC endpoints, chain ids, block explorers) lives entirely in
 // libwallet's Network model — nothing is baked into the client. Explorer bases
@@ -281,14 +290,19 @@ function renderSeed() {
 // Onboarding — finish (encrypt + store)
 // ============================================================================
 
-function finishSetup() {
+async function finishSetup() {
   const pw = $('#pwNew').value;
   const confirm = $('#pwConfirm').value;
   const passphrase = onboardDraft.passphrase || ''; // settled on the create/import step
   const errEl = $('#pwErr');
   errEl.textContent = '';
 
-  if (pw.length < 8) { errEl.textContent = 'Use at least 8 characters.'; return; }
+  // libwallet's password policy (8+ characters, not a common or trivial
+  // password). encrypt_blob enforces it too; asking first shows every reason.
+  let verdict;
+  try { verdict = await passwordCheck(pw); }
+  catch (err) { errEl.textContent = 'Could not check the password: ' + (err.message || err); return; }
+  if (!verdict.Ok) { errEl.textContent = passwordReasons(verdict); return; }
   if (pw !== confirm) { errEl.textContent = 'Passwords do not match.'; return; }
   const keyDoc = onboardDraft.key;
   if (!onboardDraft.mnemonic && !keyDoc) { errEl.textContent = 'Nothing to save — start over.'; return; }
@@ -333,9 +347,9 @@ function tryUnlock(pw, passphrase) {
   if (!blob) return route();
   let mnemonic;
   try {
-    mnemonic = wasm.decrypt_blob(blob, pw);
-  } catch {
-    errEl.textContent = 'Wrong password. Try again.';
+    mnemonic = vaultDecrypt(blob, pw);
+  } catch (err) {
+    errEl.textContent = err.message;
     return;
   }
   if (mnemonic.startsWith('{')) {
@@ -429,6 +443,11 @@ function enterWalletDashboard() {
 function lock() {
   // A hardware-wallet session has nothing to lock: disconnect it.
   if (session.hw) return hwDisconnect();
+  // Nothing secret stays on screen or on the clipboard: a revealed phrase or
+  // key (modal), the passphrase preview's unwrapped vault, a copied secret.
+  closeModal();
+  peekForgetVault();
+  clearSecretClipboard();
   // MPC-backed session: locking returns to the MPC unlock screen (passkey /
   // password), not the walletcore password prompt. Drop the in-session unlock
   // material and restored wallet handles so nothing can sign until re-unlocked.
@@ -439,9 +458,9 @@ function lock() {
     session.passphrase = null;
     session.addresses = null;
     session.accounts = null;
+    session.wcKey = null;
     session.balances = {};
-    backend.wallet = null;
-    backend.walletEd = null;
+    dropBackendUnlockMaterial();
     if (localStorage.getItem(BK_MPC_LS)) {
       prepareMpcUnlock();
       return showScreen('mpc-unlock');
@@ -457,11 +476,147 @@ function lock() {
   session.accounts = null;
   session.wcKey = null;
   session.balances = {};
-  backend.wallet = null;
-  backend.walletEd = null;
+  dropBackendUnlockMaterial();
   applyVaultKindUi();
   showScreen('unlock');
   setTimeout(() => $('#pwUnlock')?.focus(), 60);
+}
+
+// Forget everything that can unlock or sign for the backend's wallets: the
+// restored wallet handles, the share password (plain-password wallets), the
+// passkey-2FA record with its password (password mode), the passkey handle.
+// An MPC unlock rebuilds all of it from the stored record and what the user
+// enters again.
+function dropBackendUnlockMaterial() {
+  backend.wallet = null;
+  backend.walletEd = null;
+  backend.password = null;
+  if (backend.mpc) backend.mpc.password = null;
+  backend.mpc = null;
+  backend.passkey = null;
+  backend.accounts = [];
+}
+
+// ============================================================================
+// Auto-lock (inactivity, hidden tab)
+// ============================================================================
+//
+// Locks exactly like the Lock button after `autoLockMinutes` without input,
+// and at once when the tab comes back after being hidden for that long
+// (background timers are throttled, so the visibility check is what makes it
+// immediate). Hardware sessions hold no secret and are left alone, so a long
+// firmware update isn't cut off; the developer console without a wallet has
+// nothing to lock.
+
+const autoLock = { minutes: AUTOLOCK_DEFAULT_MIN, last: Date.now(), hiddenAt: null, timer: null };
+
+function loadSettings() {
+  try { return JSON.parse(localStorage.getItem(STORAGE.settings)) || {}; } catch { return {}; }
+}
+
+function saveSettings(patch) {
+  try { localStorage.setItem(STORAGE.settings, JSON.stringify({ ...loadSettings(), ...patch })); } catch {}
+}
+
+function isWalletUnlocked() {
+  return !session.hw && !!(session.mpc || session.mnemonic || session.privkey || session.wcKey || session.accounts);
+}
+
+function autoLockCheck() {
+  if (!isWalletUnlocked()) return;
+  const limit = autoLock.minutes * 60 * 1000;
+  const now = Date.now();
+  const idle = now - autoLock.last;
+  const hidden = autoLock.hiddenAt == null ? 0 : now - autoLock.hiddenAt;
+  if (idle < limit && hidden < limit) return;
+  lock();
+  toast('ok', 'Wallet locked', `Locked after ${autoLock.minutes} minute${autoLock.minutes === 1 ? '' : 's'} without activity.`);
+}
+
+function wireAutoLock() {
+  const saved = Number(loadSettings().autoLockMinutes);
+  autoLock.minutes = AUTOLOCK_CHOICES.includes(saved) ? saved : AUTOLOCK_DEFAULT_MIN;
+  const sel = $('#autoLockMin');
+  if (sel) {
+    sel.value = String(autoLock.minutes);
+    sel.onchange = () => {
+      const m = Number(sel.value);
+      if (!AUTOLOCK_CHOICES.includes(m)) return;
+      autoLock.minutes = m;
+      saveSettings({ autoLockMinutes: m });
+    };
+  }
+  const active = () => { autoLock.last = Date.now(); };
+  for (const ev of ['pointerdown', 'pointermove', 'keydown', 'wheel', 'touchstart', 'scroll']) {
+    document.addEventListener(ev, active, { capture: true, passive: true });
+  }
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) { autoLock.hiddenAt = Date.now(); return; }
+    autoLockCheck();          // back after too long: lock before anything shows
+    autoLock.hiddenAt = null;
+  });
+  autoLock.timer = setInterval(autoLockCheck, 15 * 1000);
+}
+
+// ============================================================================
+// Wrong-password backoff (walletcore vault)
+// ============================================================================
+//
+// Every place that tries the vault password (unlock, the passphrase preview,
+// the reveal re-check) goes through vaultDecrypt: after UNLOCK_FREE_ATTEMPTS
+// wrong passwords each further one opens a doubling wait during which nothing
+// is tried. Kept in memory only (never in localStorage / sessionStorage), so a
+// reload starts over: this slows someone at the keyboard, not an attacker who
+// copies the encrypted vault (that is what the KDF is for).
+
+const unlockThrottle = { failures: 0, until: 0 };
+
+function unlockBackoffMs(failures) {
+  if (failures < UNLOCK_FREE_ATTEMPTS) return 0;
+  return Math.min(UNLOCK_BASE_DELAY_MS * 2 ** Math.min(failures - UNLOCK_FREE_ATTEMPTS, 20), UNLOCK_MAX_DELAY_MS);
+}
+
+function throttleText(ms) {
+  const s = Math.ceil(ms / 1000);
+  return `Too many wrong passwords: try again in ${s < 90 ? s + ' s' : Math.ceil(s / 60) + ' min'}.`;
+}
+
+// Decrypt the vault blob with `pw`, or throw an Error whose message is ready
+// to show (wrong password, or the wait still to run).
+function vaultDecrypt(blob, pw) {
+  const wait = unlockThrottle.until - Date.now();
+  if (wait > 0) throw Object.assign(new Error(throttleText(wait)), { throttled: true });
+  try {
+    const plain = wasm.decrypt_blob(blob, pw);
+    unlockThrottle.failures = 0;
+    unlockThrottle.until = 0;
+    return plain;
+  } catch {
+    unlockThrottle.failures++;
+    const delay = unlockBackoffMs(unlockThrottle.failures);
+    unlockThrottle.until = Date.now() + delay;
+    throw new Error(delay > 0 ? 'Wrong password. ' + throttleText(delay) : 'Wrong password. Try again.');
+  }
+}
+
+// ============================================================================
+// Password policy (libwallet Password:check)
+// ============================================================================
+
+// A private libwallet session just for Password:check: it has no wallets and
+// no network, and doesn't log to the backend tape.
+let pwCheckHandle = null;
+
+async function passwordCheck(pw) {
+  if (pwCheckHandle == null) pwCheckHandle = wasm.libwallet_init();
+  const raw = await wasm.libwallet_request(pwCheckHandle, JSON.stringify({ path: 'Password:check', verb: 'POST', params: { Password: pw } }));
+  const env = JSON.parse(raw);
+  if (env.result === 'error') throw new Error(env.error || 'password check failed');
+  return env.data; // { Ok, Reasons: [{ Code, Message }], Strength: 0..4 }
+}
+
+function passwordReasons(verdict) {
+  return (verdict.Reasons || []).map(r => r.Message).join(' ');
 }
 
 function removeWallet() {
@@ -693,7 +848,13 @@ function peekVaultMnemonic(pw) {
   if (peek.vaultPw === pw) return peek.vaultMnemonic;
   const blob = localStorage.getItem(STORAGE.vault);
   let m = null;
-  if (blob && pw) { try { m = wasm.decrypt_blob(blob, pw); } catch { m = null; } }
+  // Through the backoff: a wrong password here is a guess like any other.
+  // Inside the wait nothing is tried, and nothing is memoised either, so the
+  // same password is tried once the wait is over.
+  if (blob && pw) {
+    try { m = vaultDecrypt(blob, pw); }
+    catch (err) { if (err.throttled) return null; m = null; }
+  }
   if (m && m.startsWith('{')) m = null; // a key vault: no phrase to preview
   peek.vaultPw = pw;
   peek.vaultMnemonic = m;
@@ -1216,7 +1377,7 @@ async function prepareSend(chain, to, amount) {
   const rows = [
     ['Network', CHAIN_META[chain].name],
     ['Amount', `${amount} ${SYMBOL[chain]}`],
-    ['To', short(to, 12, 10)],
+    ['To', to], // in full: the row wraps it (WSC 4.20)
     ['Network fee', 'computed at send'],
   ];
   if (addrCheck?.warning) rows.push(['⚠ Address', 'No checksum (all lower/upper case): a typo cannot be detected. Double-check it.']);
@@ -1371,8 +1532,8 @@ function openReveal() {
     const pw = $('#revealPw').value;
     const blob = localStorage.getItem(STORAGE.vault);
     let phrase;
-    try { phrase = wasm.decrypt_blob(blob, pw); }
-    catch { $('#revealErr').textContent = 'Wrong password.'; return; }
+    try { phrase = vaultDecrypt(blob, pw); }
+    catch (err) { $('#revealErr').textContent = err.message; return; }
     if (phrase.startsWith('{')) {
       let doc;
       try { doc = parseKeyVault(phrase); } catch { $('#revealErr').textContent = 'The stored key is unreadable.'; return; }
@@ -1415,14 +1576,16 @@ async function showRevealedKey(doc) {
       <div class="eyebrow">Private key</div>
       <div class="panel warn" style="font-size:12.5px">Anyone with this key controls your funds. Never share it or type it into a website.</div>
       ${fromKeystore}
-      <div><div class="field-label">${esc(label)}</div><div class="panel mono" style="word-break:break-all">${esc(main)}</div></div>
-      ${wifRow}
+      ${secretBlur(`<div><div class="field-label">${esc(label)}</div><div class="panel mono" style="word-break:break-all">${esc(main)}</div></div>
+      ${wifRow}`)}
       <div class="btn-row">
+        <button class="btn ghost" type="button" id="revealToggle" aria-pressed="false">Show</button>
         <button class="btn ghost grow" type="button" id="revealCopy">Copy key</button>
         <button class="btn primary grow" type="button" data-close>Done</button>
       </div>
     </div>`);
-  $('#revealCopy').onclick = () => copyText(main, $('#revealCopy'), 'Copy key');
+  wireSecretBlur();
+  $('#revealCopy').onclick = () => copySecret(main, $('#revealCopy'), 'Copy key', 'private key');
 }
 
 function showRevealed(phrase) {
@@ -1439,13 +1602,39 @@ function showRevealed(phrase) {
       <div class="eyebrow">Recovery phrase</div>
       <div class="panel warn" style="font-size:12.5px">Anyone with these words controls your funds. Never share or type them into a website.</div>
       ${ppNote}
-      <div class="seed-grid">${grid}</div>
+      ${secretBlur(`<div class="seed-grid">${grid}</div>`)}
       <div class="btn-row">
+        <button class="btn ghost" type="button" id="revealToggle" aria-pressed="false">Show</button>
         <button class="btn ghost grow" type="button" id="revealCopy">Copy phrase</button>
         <button class="btn primary grow" type="button" data-close>Done</button>
       </div>
     </div>`);
-  $('#revealCopy').onclick = () => copyText(phrase, $('#revealCopy'), 'Copy phrase');
+  wireSecretBlur();
+  $('#revealCopy').onclick = () => copySecret(phrase, $('#revealCopy'), 'Copy phrase', 'recovery phrase');
+}
+
+// A revealed secret starts blurred (shoulder-surfing, screen sharing,
+// screenshots): it shows while pressed and held, or after "Show" is clicked.
+function secretBlur(inner) {
+  return `<div class="secret-blur" id="revealSecret">
+    <div class="secret-body">${inner}</div>
+    <div class="secret-hint">Hold to reveal · or click Show</div>
+  </div>`;
+}
+
+function wireSecretBlur() {
+  const box = $('#revealSecret');
+  const toggle = $('#revealToggle');
+  if (!box || !toggle) return;
+  const peekOn = e => { e.preventDefault(); box.classList.add('peeking'); };
+  const peekOff = () => box.classList.remove('peeking');
+  box.addEventListener('pointerdown', peekOn);
+  for (const ev of ['pointerup', 'pointerleave', 'pointercancel']) box.addEventListener(ev, peekOff);
+  toggle.onclick = () => {
+    const shown = box.classList.toggle('shown');
+    toggle.textContent = shown ? 'Hide' : 'Show';
+    toggle.setAttribute('aria-pressed', String(shown));
+  };
 }
 
 // ============================================================================
@@ -1527,30 +1716,71 @@ async function copyText(text, btn, restore) {
 }
 
 
+// Copy a recovery phrase or private key: warn first, then wipe the clipboard
+// after CLIPBOARD_CLEAR_MS if it still holds what we put there (checked where
+// the browser lets us read it back without a prompt; otherwise it is simply
+// overwritten). Locking clears it at once. Clipboard managers and synced
+// clipboards may already have kept a copy: the warning says so.
+const clip = { secret: null, timer: null, retry: false };
+
+async function copySecret(text, btn, restore, what) {
+  const ok = confirm(`Copy your ${what} to the clipboard?\n\n` +
+    `Any app or website you paste into can read it, and clipboard history or sync may keep a copy. ` +
+    `This wallet clears the clipboard after ${CLIPBOARD_CLEAR_MS / 1000} seconds.`);
+  if (!ok) return;
+  await copyText(text, btn, restore);
+  clip.secret = text;
+  clearTimeout(clip.timer);
+  clip.timer = setTimeout(clearSecretClipboard, CLIPBOARD_CLEAR_MS);
+  toast('ok', 'Copied', `Paste it now: the clipboard is cleared in ${CLIPBOARD_CLEAR_MS / 1000} seconds.`);
+}
+
+async function clearSecretClipboard() {
+  clearTimeout(clip.timer);
+  clip.timer = null;
+  const ours = clip.secret;
+  if (ours == null) return;
+  let current;                     // undefined: we can't read it, so overwrite
+  try {
+    const perm = await navigator.permissions?.query({ name: 'clipboard-read' });
+    if (perm && perm.state === 'granted') current = await navigator.clipboard.readText();
+  } catch { current = undefined; }
+  if (current !== undefined && current !== ours) { clip.secret = null; return; } // the user copied something else since
+  try {
+    await navigator.clipboard.writeText('');
+    clip.secret = null;
+  } catch {
+    // Writing needs the page focused (e.g. it is in a background tab): try
+    // again as soon as it is.
+    if (!clip.retry) {
+      clip.retry = true;
+      window.addEventListener('focus', () => { clip.retry = false; clearSecretClipboard(); }, { once: true });
+    }
+  }
+}
+
 // ============================================================================
-// Password strength (advisory only)
+// Password strength (libwallet Password:check, advisory meter)
 // ============================================================================
 
-function scorePassword(pw) {
-  let s = 0;
-  if (pw.length >= 8)  s++;
-  if (pw.length >= 12) s++;
-  if (/[a-z]/.test(pw) && /[A-Z]/.test(pw)) s++;
-  if (/\d/.test(pw)) s++;
-  if (/[^A-Za-z0-9]/.test(pw)) s++;
-  return Math.min(s, 4); // 0..4
-}
-function renderStrength(pw) {
+// The meter and the reasons come from the same policy that finishSetup and
+// encrypt_blob enforce. Length counts more than character classes.
+let strengthSeq = 0;
+async function renderStrength(pw) {
   const wrap = $('#strengthWrap');
+  const seq = ++strengthSeq;
   if (!pw) { wrap.hidden = true; return; }
+  let v;
+  try { v = await passwordCheck(pw); } catch { return; }
+  if (seq !== strengthSeq) return; // typed on since
   wrap.hidden = false;
-  const score = scorePassword(pw);
+  const score = Math.max(0, Math.min(4, Number(v.Strength) || 0));
   const pct = [8, 30, 55, 78, 100][score];
   const colors = ['#F0616D', '#F0616D', '#E7B44C', '#8E96FF', '#35C88E'];
   const notes  = ['Very weak', 'Weak', 'Fair', 'Good', 'Strong'];
   $('#strengthFill').style.width = pct + '%';
   $('#strengthFill').style.background = colors[score];
-  $('#strengthNote').textContent = `${notes[score]}${pw.length < 8 ? ' · needs 8+ characters' : ''}`;
+  $('#strengthNote').textContent = v.Ok ? notes[score] : `${notes[score]} · ${passwordReasons(v)}`;
 }
 
 // ============================================================================
@@ -1563,6 +1793,7 @@ function wireStaticEvents() {
 
   // Topbar lock
   $('#btnLock').onclick = lock;
+  wireAutoLock();
 
   // --- Onboarding: choose ---
   $$('#screen-onboarding [data-go]').forEach(b => b.onclick = () => {
@@ -1596,7 +1827,7 @@ function wireStaticEvents() {
   $('#sealCover').onclick = lift;
   $('#sealCover').onkeydown = e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); lift(); } };
 
-  $('#copySeed').onclick  = () => copyText(onboardDraft.mnemonic || '', $('#copySeed'), 'Copy phrase');
+  $('#copySeed').onclick  = () => copySecret(onboardDraft.mnemonic || '', $('#copySeed'), 'Copy phrase', 'recovery phrase');
   $('#regenSeed').onclick = () => { onboardDraft.mnemonic = null; renderSeed(); };
   $('#savedConfirm').onchange = e => $('#createContinue').disabled = !e.target.checked;
 

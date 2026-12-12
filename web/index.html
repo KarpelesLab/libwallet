@@ -458,6 +458,20 @@
 
         <!-- Settings pane -->
         <div class="tabpane" data-pane="settings">
+          <div class="eyebrow muted" style="margin-bottom:12px">Security</div>
+          <div class="asset" style="margin-bottom:20px">
+            <div class="form-grid">
+              <label class="field-label" for="autoLockMin">Lock automatically after</label>
+              <select class="input" id="autoLockMin">
+                <option value="1">1 minute without activity</option>
+                <option value="2">2 minutes without activity</option>
+                <option value="5" selected>5 minutes without activity</option>
+                <option value="10">10 minutes without activity</option>
+                <option value="15">15 minutes without activity</option>
+              </select>
+              <p class="subtitle">The wallet also locks as soon as you return to this tab after it was in the background for longer than this. Locking forgets every unlocked key; you need your password (or passkey) again.</p>
+            </div>
+          </div>
           <div class="eyebrow muted" style="margin-bottom:12px">Networks</div>
           <div class="asset">
             <div class="form-grid">
