@@ -55,6 +55,7 @@ pub async fn route(action: &str, params: &Value) -> ApiResult {
         "solSimulate" => Box::pin(super::keytool_sol::simulate(params)).await,
         "solSend" => Box::pin(super::keytool_sol::send(params)).await,
         "solSlot" => Box::pin(super::keytool_sol::slot(params)).await,
+        "solLookupTable" => Box::pin(super::keytool_sol::lookup_table(params)).await,
         "btcPlan" => Box::pin(super::keytool_btc::plan(params)).await,
         "btcSign" => Box::pin(super::keytool_btc::sign(params)).await,
         "btcPsbt" => Box::pin(super::keytool_btc::psbt_export(params)).await,

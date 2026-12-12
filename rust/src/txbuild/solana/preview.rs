@@ -4,7 +4,8 @@
 use serde_json::{json, Value};
 
 use super::ix::{MEMO_PROGRAM_B58, MEMO_V1_PROGRAM_B58, SYSTEM_PROGRAM};
-use super::message::Transaction;
+use super::message::{TableContents, Transaction};
+use super::Pubkey;
 use super::sign::slot_states;
 use super::spec::format_units;
 use crate::solana_spl::{program_id, ATA_PROGRAM_B58, COMPUTE_BUDGET_PROGRAM_B58, SPL_TOKEN_PROGRAM_B58, TOKEN_2022_PROGRAM_B58};
@@ -159,24 +160,59 @@ fn decode_ata(c: &mut Ctx, d: &[u8]) -> Decoded {
 /// The preview of `tx` (signature states included; an unsigned message has
 /// every slot missing).
 pub(crate) fn preview(tx: &Transaction) -> Value {
+    preview_with(tx, &[])
+}
+
+/// [`preview`], resolving a v0 message's looked-up accounts through `tables`
+/// (the contents of some or all of its lookup tables). An account a table
+/// doesn't resolve is named `lookup:<table>#<index>`.
+pub(crate) fn preview_with(tx: &Transaction, tables: &[TableContents]) -> Value {
     let m = &tx.message;
     let mut warnings: Vec<String> = Vec::new();
+    let resolve = |t: &Pubkey, j: u8| tables.iter().find(|c| &c.account == t).map(|c| c.addresses.get(j as usize).copied());
     let name_of = |i: usize| match m.key(i) {
         Some(k) => b58(k),
         None => match m.lookup_ref(i) {
-            Some((t, j)) => format!("lookup:{}#{j}", b58(&t)),
+            Some((t, j)) => match resolve(&t, j) {
+                Some(Some(k)) => b58(&k),
+                _ => format!("lookup:{}#{j}", b58(&t)),
+            },
             None => "?".into(),
         },
     };
+    let (mut unresolved, mut out_of_range) = (Vec::<String>::new(), Vec::<String>::new());
+    let mut seen: Vec<Pubkey> = m.account_keys.clone();
     let accounts: Vec<Value> = (0..m.total_accounts())
         .map(|i| {
             let mut a = json!({ "pubkey": name_of(i), "signer": m.is_signer(i), "writable": m.is_writable(i) });
-            if i >= m.account_keys.len() {
+            if let (None, Some((t, j))) = (m.key(i), m.lookup_ref(i)) {
                 a["lookup"] = json!(true);
+                a["lookupTable"] = json!(b58(&t));
+                a["lookupIndex"] = json!(j);
+                match resolve(&t, j) {
+                    Some(Some(k)) => {
+                        if seen.contains(&k) {
+                            warnings.push(format!("account {} is listed twice (lookup table {} index {j}): the network rejects the transaction", b58(&k), b58(&t)));
+                        }
+                        seen.push(k);
+                    }
+                    Some(None) => out_of_range.push(format!("{}#{j}", b58(&t))),
+                    None => {
+                        if !unresolved.contains(&b58(&t)) {
+                            unresolved.push(b58(&t));
+                        }
+                    }
+                }
             }
             a
         })
         .collect();
+    if !out_of_range.is_empty() {
+        warnings.push(format!(
+            "lookup indices past the end of the table contents given: {} (the transaction fails on chain, or the tables given are stale)",
+            out_of_range.join(", ")
+        ));
+    }
 
     let system = SYSTEM_PROGRAM;
     let cb = program_id(COMPUTE_BUDGET_PROGRAM_B58);
@@ -278,8 +314,11 @@ pub(crate) fn preview(tx: &Transaction) -> Value {
     if !durable.is_null() {
         warnings.push("durable nonce: this transaction does not expire; it stays valid until the nonce is advanced".into());
     }
-    if !m.lookups.is_empty() {
-        warnings.push("v0 message with address lookup tables: the looked-up accounts are not resolved here".into());
+    if !unresolved.is_empty() {
+        warnings.push(format!(
+            "v0 message with address lookup tables: the looked-up accounts are not resolved here (give the contents of {} to resolve them)",
+            unresolved.join(", ")
+        ));
     }
 
     let states = slot_states(tx);
@@ -296,7 +335,12 @@ pub(crate) fn preview(tx: &Transaction) -> Value {
         "recentBlockhash": b58(&m.recent_blockhash),
         "durableNonce": durable,
         "accounts": accounts,
-        "addressLookupTables": m.lookups.iter().map(|l| json!({ "account": b58(&l.account), "writable": l.writable, "readonly": l.readonly })).collect::<Vec<_>>(),
+        "addressLookupTables": m.lookups.iter().map(|l| json!({
+            "account": b58(&l.account),
+            "writable": l.writable,
+            "readonly": l.readonly,
+            "resolved": tables.iter().any(|c| c.account == l.account),
+        })).collect::<Vec<_>>(),
         "instructions": instructions,
         "signers": signers,
         "missingSigners": missing,

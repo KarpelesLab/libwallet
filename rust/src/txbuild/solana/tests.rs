@@ -16,6 +16,27 @@
 //!   1500000n, 6)` (Token program), payer B; signed by A and B.
 //!
 //! Ed25519 signing is deterministic (RFC 8032), so the signatures match too.
+//!
+//! v0 vectors (same library versions, `compileToV0Message(tables)`, tables
+//! as `AddressLookupTableAccount`s; L1 = [0x99; 32], L2 = [0x98; 32], L3 =
+//! [0x97; 32], F = [0x66; 32], P = [0x77; 32]):
+//!
+//! - ALT_TX: `SystemProgram.transfer(A → T, 1000000)`, then the SPL_TX
+//!   instructions, payer B, one table L1 = [F, T, ata(R), ata(A), M, R,
+//!   System program, Token program, A]; signed by A and B. A (a signer) and
+//!   the programs stay static; T, the ATAs, M and R are looked up.
+//! - TWO_TABLES_TX: the same instructions, tables L1 = [F, T, M], L2 =
+//!   [ata(R), T, R, ata(A)], L3 = [A, System program] (T comes from L1, the
+//!   first table holding it; L3 holds nothing loadable and is left out).
+//! - V0_PLAIN_TX: TRANSFER_TX's transfer as a v0 message without tables.
+//! - RAW_TX: program P called with [A (writable signer), T (writable), P
+//!   (read-only), F (read-only)], data 010203, payer A, table L1 = [P, F,
+//!   T]: P stays static (invoked), T and F are looked up.
+//!
+//! The lookup table fixture `testdata/alt_4kN8L62e.json` is the mainnet
+//! `getAccountInfo` reply (base64) for table
+//! 4kN8L62eRc9Gb9PM3t2HGXHS38xDWN2QuGp2JU9ciDsS at slot 480691967; its
+//! expected fields come from web3.js `AddressLookupTableAccount.deserialize`.
 
 use serde_json::json;
 
@@ -61,6 +82,47 @@ const SPL_TX: &str = concat!(
     "000000000006ddf6e1d765a193d9cbe146ceeb79ac1cb485ed5f5b37913a8cf5857eff00a90707070707070707070707",
     "07070707070707070707070707070707070707070702040600020506070801010804030602010a0c60e3160000000000",
     "06",
+);
+
+pub(crate) const ALT_TX: &str = concat!(
+    "02a44897f0474122fd66114828520c07fec3234fac30b2d58f1b7ce3b6366be422861b0fe9395c058163d6f08961a747",
+    "e58b227467529b324ba94edf775c73db0b185e317d750adb98711e3d627e1e8072be548733b4502ac907909960a9913b",
+    "ced0b8ebf37b41656e83220d512d0ad5af535f3262bf784c8418f91e3284c48c0580020003058139770ea87d175f56a3",
+    "5466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b3948a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf374",
+    "8801b40f6f5c00000000000000000000000000000000000000000000000000000000000000008c97258f4e2489f1bb3d",
+    "1029148e0d830b5a1399daff1084048e7bd8dbe9f85906ddf6e1d765a193d9cbe146ceeb79ac1cb485ed5f5b37913a8c",
+    "f5857eff00a9070707070707070707070707070707070707070707070707070707070707070703020201050c02000000",
+    "40420f0000000000030600060809020401010404070906010a0c60e31600000000000601999999999999999999999999",
+    "999999999999999999999999999999999999999903010203020504",
+);
+
+const TWO_TABLES_TX: &str = concat!(
+    "028797213a95ea37a744ffad292b7daf57c8159d1579cd74f1aee633a65cd4f28e7f42eaa889b720fe39051433c86150",
+    "6cbbdcaa5f883db3e343ed6c1e123a420b8b3fc0956300a97556b3b7c44e32d5d296b27aff775a92cd61c7b3068cacc3",
+    "7b4e5ab3760e1b0dc42e11efac3e71933efebae8ab1c0b6987ab058f57bfa16d0e80020003058139770ea87d175f56a3",
+    "5466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b3948a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf374",
+    "8801b40f6f5c00000000000000000000000000000000000000000000000000000000000000008c97258f4e2489f1bb3d",
+    "1029148e0d830b5a1399daff1084048e7bd8dbe9f85906ddf6e1d765a193d9cbe146ceeb79ac1cb485ed5f5b37913a8c",
+    "f5857eff00a9070707070707070707070707070707070707070707070707070707070707070703020201050c02000000",
+    "40420f0000000000030600060908020401010404070806010a0c60e31600000000000602999999999999999999999999",
+    "999999999999999999999999999999999999999901010102989898989898989898989898989898989898989898989898",
+    "98989898989898980200030102",
+);
+
+const V0_PLAIN_TX: &str = concat!(
+    "01cddd7a01eff820e0ef052f11f3f598a3dcaaf6e4b0060c8f64cbd689d0750feb80a96ae1925587a40e337af4d74fb6",
+    "eb7d1b7ca94df0254ffd52a0312aab060080010001038a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf374",
+    "8801b40f6f5c333333333333333333333333333333333333333333333333333333333333333300000000000000000000",
+    "000000000000000000000000000000000000000000000707070707070707070707070707070707070707070707070707",
+    "07070707070701020200010c0200000040420f000000000000",
+);
+
+const RAW_TX: &str = concat!(
+    "0175841f4ec76cc5d9c7de75974ac8519a6eaf903ba3453b5ba764862927b956a1a05f34ec6cddcd99e80d324bf9555b",
+    "710ef2554f9492e82b971533ffc8cdee0e80010001028a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf374",
+    "8801b40f6f5c777777777777777777777777777777777777777777777777777777777777777707070707070707070707",
+    "070707070707070707070707070707070707070707070101040002010303010203019999999999999999999999999999",
+    "99999999999999999999999999999999999901020101",
 );
 
 fn unhex(s: &str) -> Vec<u8> {
@@ -259,27 +321,27 @@ fn partial_export_then_completion() {
     use base64::Engine;
     let msg = base64::engine::general_purpose::STANDARD.decode(out["message"].as_str().unwrap()).unwrap();
     let sig_a = purecrypto::ec::ed25519::Ed25519PrivateKey::from_bytes([1; 32]).sign(&msg).to_bytes();
-    let done = add_signatures(&partial, &[ExternalSignature { pubkey: a(), signature: b58(&sig_a) }]).unwrap();
+    let done = add_signatures(&partial, &[ExternalSignature { pubkey: a(), signature: b58(&sig_a) }], &[]).unwrap();
     assert_eq!(done["complete"], true);
     assert_eq!(tx_bytes(&done), unhex(FEE_PAYER_TX));
 
     // Or another holder of A signs the partial transaction itself.
     let mut only_a = MapKeys::new();
     only_a.add_ed25519_seed("a", [1; 32]);
-    let done = sign(&partial, &only_a, &["a".into()]).unwrap();
+    let done = sign(&partial, &only_a, &["a".into()], &[]).unwrap();
     assert_eq!(tx_bytes(&done), unhex(FEE_PAYER_TX));
 
     // A bad signature or a non-signer is refused.
     let mut bad = sig_a;
     bad[0] ^= 1;
-    assert!(add_signatures(&partial, &[ExternalSignature { pubkey: a(), signature: b58(&bad) }]).unwrap_err().contains("does not verify"));
-    assert!(add_signatures(&partial, &[ExternalSignature { pubkey: k(0x33), signature: b58(&sig_a) }]).unwrap_err().contains("not a required signer"));
+    assert!(add_signatures(&partial, &[ExternalSignature { pubkey: a(), signature: b58(&bad) }], &[]).unwrap_err().contains("does not verify"));
+    assert!(add_signatures(&partial, &[ExternalSignature { pubkey: k(0x33), signature: b58(&sig_a) }], &[]).unwrap_err().contains("not a required signer"));
 
     // The unsigned message alone can be signed too, and the hex form works.
-    let from_msg = sign(out["messageBase58"].as_str().unwrap(), &keys(), &["a".into(), "b".into()]).unwrap();
+    let from_msg = sign(out["messageBase58"].as_str().unwrap(), &keys(), &["a".into(), "b".into()], &[]).unwrap();
     assert_eq!(tx_bytes(&from_msg), unhex(FEE_PAYER_TX));
     let hex_sig: String = sig_a.iter().map(|x| format!("{x:02x}")).collect();
-    let done = add_signatures(&partial, &[ExternalSignature { pubkey: a(), signature: hex_sig }]).unwrap();
+    let done = add_signatures(&partial, &[ExternalSignature { pubkey: a(), signature: hex_sig }], &[]).unwrap();
     assert_eq!(done["complete"], true);
 }
 
@@ -416,7 +478,7 @@ fn v0_messages_parse_and_sign() {
     let parsed = Message::parse(&m).unwrap();
     assert_eq!(parsed.serialize(), m);
     assert!(parsed.is_writable(2) && !parsed.is_writable(3));
-    let out = sign(&b58(&m), &keys(), &["a".into()]).unwrap();
+    let out = sign(&b58(&m), &keys(), &["a".into()], &[]).unwrap();
     assert_eq!(out["complete"], true);
     let p = &out["preview"];
     assert_eq!(p["version"], 0);
@@ -504,6 +566,12 @@ pub(crate) fn node(method: &str, params: &serde_json::Value) -> serde_json::Valu
                 account(crate::solana_spl::SPL_TOKEN_PROGRAM_B58, &mint)
             } else if addr == k(0x56) {
                 account(crate::solana_spl::SPL_TOKEN_PROGRAM_B58, &[0u8; 165])
+            } else if addr == k(0x99) {
+                account(online::ALT_PROGRAM_B58, &alt_data(Some(&seed_pub(1)), &alt_table()))
+            } else if addr == k(0x98) {
+                let mut d = alt_data(None, &[[0x33; 32]]);
+                d[4..12].copy_from_slice(&480_000_000u64.to_le_bytes());
+                account(online::ALT_PROGRAM_B58, &d)
             } else if addr == k(0x22) {
                 let mut d = vec![0u8; 80];
                 d[4] = 1;
@@ -586,4 +654,243 @@ async fn prepare_fills_in_and_checks_online() {
     .unwrap();
     online::prepare(&rpc, &mut spec).await.unwrap();
     assert!(matches!(&spec.instructions[0], spec::InstructionSpec::CreateNonceAccount { lamports: Some(spec::U64(2_039_280)), .. }));
+}
+
+// ---- v0 messages with address lookup tables ----
+
+const ATA_A: &str = "E4VbB7La8Gwfj9RuJHoAk7uZMkKNJsozVQmLh3HhByjR";
+const ATA_R: &str = "4HmXCC1ZUwewRgZReE8Y5kk9aBqqZ6VnutFDvumMquwc";
+const SYSTEM: &str = "11111111111111111111111111111111";
+
+/// ALT_TX's table L1.
+fn alt_table() -> Vec<Pubkey> {
+    [k(0x66), k(0x33), ATA_R.into(), ATA_A.into(), k(0x44), k(0x55), SYSTEM.into(), crate::solana_spl::SPL_TOKEN_PROGRAM_B58.into(), a()]
+        .iter()
+        .map(|s| spec::b58_32(s, "t").unwrap())
+        .collect()
+}
+
+/// Lookup table account data (the documented layout), active, with
+/// `authority` and `addresses`.
+fn alt_data(authority: Option<&Pubkey>, addresses: &[Pubkey]) -> Vec<u8> {
+    let mut d = vec![0u8; 56];
+    d[0] = 1;
+    d[4..12].copy_from_slice(&u64::MAX.to_le_bytes());
+    if let Some(a) = authority {
+        d[21] = 1;
+        d[22..54].copy_from_slice(a);
+    }
+    for a in addresses {
+        d.extend_from_slice(a);
+    }
+    d
+}
+
+fn table_json(account: u8, addresses: &[String]) -> serde_json::Value {
+    json!({ "account": k(account), "addresses": addresses })
+}
+
+fn alt_spec() -> serde_json::Value {
+    json!({
+        "feePayer": b(),
+        "recentBlockhash": k(7),
+        "version": "v0",
+        "addressLookupTables": [{ "account": k(0x99), "addresses": alt_table().iter().map(|k| b58(k)).collect::<Vec<_>>() }],
+        "instructions": [
+            { "type": "transfer", "from": a(), "to": k(0x33), "lamports": 1_000_000 },
+            { "type": "tokenTransfer", "owner": a(), "to": k(0x55), "mint": k(0x44), "amount": "1.5", "decimals": 6, "tokenProgram": "spl-token" },
+        ],
+        "signers": ["a", "b"],
+    })
+}
+
+#[test]
+fn v0_transfer_and_spl_transfer_with_one_table_match_web3js() {
+    let out = build_json(&alt_spec(), &keys()).unwrap();
+    assert_eq!(tx_bytes(&out), unhex(ALT_TX));
+    assert_eq!(out["complete"], true);
+    let p = &out["preview"];
+    assert_eq!(p["version"], 0);
+    // Looked-up accounts are resolved from the tables the spec gave.
+    assert_eq!(p["instructions"][0]["type"], "transfer");
+    assert_eq!(p["instructions"][0]["info"]["to"], k(0x33));
+    assert_eq!(p["instructions"][1]["type"], "createIdempotent");
+    assert_eq!(p["instructions"][1]["info"]["account"], ATA_R);
+    assert_eq!(p["instructions"][2]["info"]["source"], ATA_A);
+    assert_eq!(p["instructions"][2]["info"]["uiAmount"], "1.5");
+    assert_eq!(p["addressLookupTables"][0]["resolved"], true);
+    let looked: Vec<&serde_json::Value> = p["accounts"].as_array().unwrap().iter().filter(|a| a["lookup"] == true).collect();
+    assert_eq!(looked.len(), 5);
+    assert_eq!(looked[0]["pubkey"], k(0x33));
+    assert_eq!(looked[0]["lookupIndex"], 1);
+    assert_eq!(looked[0]["writable"], true);
+    assert!(!out["warnings"].to_string().contains("not resolved"), "{}", out["warnings"]);
+    // Smaller than the same instructions as a legacy message.
+    let mut legacy = alt_spec();
+    legacy.as_object_mut().unwrap().remove("version");
+    legacy.as_object_mut().unwrap().remove("addressLookupTables");
+    let legacy_size = build_json(&legacy, &keys()).unwrap()["preview"]["size"].as_u64().unwrap();
+    assert_eq!(p["size"].as_u64().unwrap() as usize, unhex(ALT_TX).len());
+    assert!((unhex(ALT_TX).len() as u64) + 100 < legacy_size, "{legacy_size}");
+
+    // Decoded without the tables, the lookups stay unresolved; with them
+    // they resolve again; contents too short for an index are flagged.
+    let msg = out["message"].as_str().unwrap();
+    let bare = inspect(msg, &[]).unwrap();
+    assert!(bare["warnings"].to_string().contains("not resolved"));
+    assert_eq!(bare["preview"]["instructions"][0]["info"]["to"], format!("lookup:{}#1", k(0x99)));
+    let tables = vec![TableContents { account: [0x99; 32], addresses: alt_table() }];
+    let full = inspect(msg, &tables).unwrap();
+    assert_eq!(full["preview"]["instructions"][0]["info"]["to"], k(0x33));
+    let short = vec![TableContents { account: [0x99; 32], addresses: alt_table()[..3].to_vec() }];
+    assert!(inspect(msg, &short).unwrap()["warnings"].to_string().contains("past the end"));
+    // A table address that repeats a static key is flagged.
+    let mut dup = alt_table();
+    dup[1] = seed_pub(2);
+    assert!(inspect(msg, &[TableContents { account: [0x99; 32], addresses: dup }]).unwrap()["warnings"].to_string().contains("listed twice"));
+    // Partial signing and completion work on v0 too.
+    let mut spec = alt_spec();
+    spec["signers"] = json!(["b"]);
+    let partial = build_json(&spec, &keys()).unwrap();
+    assert_eq!(partial["missingSigners"], json!([a()]));
+    let done = sign(partial["transaction"].as_str().unwrap(), &keys(), &["a".into()], &tables).unwrap();
+    assert_eq!(tx_bytes(&done), unhex(ALT_TX));
+}
+
+#[test]
+fn v0_table_order_and_unused_tables_match_web3js() {
+    let mut spec = alt_spec();
+    spec["addressLookupTables"] = json!([
+        table_json(0x99, &[k(0x66), k(0x33), k(0x44)]),
+        table_json(0x98, &[ATA_R.into(), k(0x33), k(0x55), ATA_A.into()]),
+        table_json(0x97, &[a(), SYSTEM.into()]),
+    ]);
+    let out = build_json(&spec, &keys()).unwrap();
+    assert_eq!(tx_bytes(&out), unhex(TWO_TABLES_TX));
+    assert!(out["warnings"].to_string().contains(&format!("lookup table {} holds none", k(0x97))), "{}", out["warnings"]);
+    assert_eq!(out["preview"]["addressLookupTables"].as_array().unwrap().len(), 2);
+
+    // v0 without tables.
+    let plain = json!({
+        "feePayer": a(), "recentBlockhash": k(7), "version": "v0",
+        "instructions": [{ "type": "transfer", "from": a(), "to": k(0x33), "lamports": 1_000_000 }],
+        "signers": ["a"],
+    });
+    assert_eq!(tx_bytes(&build_json(&plain, &keys()).unwrap()), unhex(V0_PLAIN_TX));
+
+    // A program passed as an account stays static.
+    let raw = json!({
+        "feePayer": a(), "recentBlockhash": k(7), "version": "v0",
+        "addressLookupTables": [table_json(0x99, &[k(0x77), k(0x66), k(0x33)])],
+        "instructions": [{ "type": "raw", "programId": k(0x77), "data": "010203", "accounts": [
+            { "pubkey": a(), "signer": true, "writable": true },
+            { "pubkey": k(0x33), "writable": true },
+            { "pubkey": k(0x77) },
+            { "pubkey": k(0x66) },
+        ] }],
+        "signers": ["a"],
+    });
+    assert_eq!(tx_bytes(&build_json(&raw, &keys()).unwrap()), unhex(RAW_TX));
+}
+
+#[test]
+fn v0_spec_errors() {
+    let mut legacy = alt_spec();
+    legacy.as_object_mut().unwrap().remove("version");
+    assert!(build_json(&legacy, &keys()).unwrap_err().contains("need version"));
+    let mut v = alt_spec();
+    v["version"] = json!("v1");
+    assert!(build_json(&v, &keys()).unwrap_err().contains("unknown version"));
+    let mut offline = alt_spec();
+    offline["addressLookupTables"][0].as_object_mut().unwrap().remove("addresses");
+    assert!(build_json(&offline, &keys()).unwrap_err().contains("addresses is required offline"));
+    let mut twice = alt_spec();
+    let t = twice["addressLookupTables"][0].clone();
+    twice["addressLookupTables"].as_array_mut().unwrap().push(t);
+    assert!(build_json(&twice, &keys()).unwrap_err().contains("listed twice"));
+    let mut big = alt_spec();
+    big["addressLookupTables"][0]["addresses"] = json!(vec![k(1); 257]);
+    assert!(build_json(&big, &keys()).unwrap_err().contains("at most 256"));
+    // More than 256 accounts in all is refused, legacy or v0.
+    let many: Vec<serde_json::Value> = (0..300u32)
+        .map(|i| {
+            let mut key = [0x10u8; 32];
+            key[..4].copy_from_slice(&i.to_le_bytes());
+            json!({ "pubkey": b58(&key) })
+        })
+        .collect();
+    let s = json!({
+        "feePayer": a(), "recentBlockhash": k(7), "version": "v0",
+        "instructions": [{ "type": "raw", "programId": k(0x77), "accounts": many }],
+    });
+    assert!(build_json(&s, &keys()).unwrap_err().contains("too many accounts"));
+}
+
+#[test]
+fn lookup_table_account_parsing() {
+    // A real mainnet table (see the module docs), checked against web3.js.
+    let fixture: serde_json::Value = serde_json::from_str(include_str!("testdata/alt_4kN8L62e.json")).unwrap();
+    let v = &fixture["result"]["value"];
+    use base64::Engine;
+    let data = base64::engine::general_purpose::STANDARD.decode(v["data"][0].as_str().unwrap()).unwrap();
+    let st = online::parse_lookup_table(v["owner"].as_str().unwrap(), &data).unwrap();
+    assert!(st.is_active());
+    assert_eq!(st.deactivation_slot, u64::MAX);
+    assert_eq!(st.last_extended_slot, 450_637_436);
+    assert_eq!(st.last_extended_slot_start_index, 60);
+    assert_eq!(st.authority.map(|a| b58(&a)).as_deref(), Some("8qU9vNkBtC4nVeMJPgeVMyEASazGUogSXgJKBYoZTj1G"));
+    assert_eq!(st.addresses.len(), 90);
+    assert_eq!(b58(&st.addresses[0]), "CMD2sPaNJLK16Syms4ndvotHARgmeuRMFQQRvUwwicEt");
+    assert_eq!(b58(&st.addresses[17]), "2yVjuQwpsvdsrywzsJJVs9Ueh4zayyo5DYJbBNc3DDpn");
+    assert_eq!(b58(&st.addresses[89]), "6xTBTqJMBr5m7BKqVxmW2x11DfqUwtD3TJsqpxELx72L");
+    let j = online::lookup_table_json("4kN8L62eRc9Gb9PM3t2HGXHS38xDWN2QuGp2JU9ciDsS", &st);
+    assert_eq!(j["addresses"].as_array().unwrap().len(), 90);
+    assert_eq!(j["deactivationSlot"], "18446744073709551615");
+
+    // Built from the layout: no authority (frozen), deactivating.
+    let mut d = alt_data(None, &[[5; 32]]);
+    d[4..12].copy_from_slice(&7u64.to_le_bytes());
+    let st = online::parse_lookup_table(online::ALT_PROGRAM_B58, &d).unwrap();
+    assert_eq!((st.authority, st.is_active(), st.addresses.clone()), (None, false, vec![[5; 32]]));
+    // Refused: another owner, uninitialized, a ragged address list, too short.
+    assert!(online::parse_lookup_table(SYSTEM, &d).unwrap_err().contains("not an address lookup table"));
+    let mut u = d.clone();
+    u[0] = 0;
+    assert!(online::parse_lookup_table(online::ALT_PROGRAM_B58, &u).unwrap_err().contains("not initialized"));
+    let mut ragged = d.clone();
+    ragged.push(0);
+    assert!(online::parse_lookup_table(online::ALT_PROGRAM_B58, &ragged).is_err());
+    assert!(online::parse_lookup_table(online::ALT_PROGRAM_B58, &d[..40]).is_err());
+}
+
+#[tokio::test]
+async fn prepare_fetches_lookup_tables() {
+    let rpc = mock_rpc(node);
+    let mut spec = alt_spec();
+    spec["addressLookupTables"][0].as_object_mut().unwrap().remove("addresses");
+    let mut spec = MessageSpec::from_json(&spec).unwrap();
+    let notes = online::prepare(&rpc, &mut spec).await.unwrap();
+    assert!(notes.iter().any(|n| n.contains("9 addresses")), "{notes:?}");
+    assert_eq!(tx_bytes(&build(&spec, &keys()).unwrap()), unhex(ALT_TX));
+    let st = online::lookup_table(&rpc, &k(0x99)).await.unwrap();
+    assert_eq!(st.authority, Some(seed_pub(1)));
+    // A deactivating table is noted; a missing or non-table account refused.
+    let mut deact = MessageSpec::from_json(&json!({
+        "feePayer": a(), "recentBlockhash": k(7), "version": "v0",
+        "addressLookupTables": [{ "account": k(0x98) }],
+        "instructions": [{ "type": "transfer", "from": a(), "to": k(0x33), "lamports": 1 }],
+    }))
+    .unwrap();
+    let notes = online::prepare(&rpc, &mut deact).await.unwrap();
+    assert!(notes.iter().any(|n| n.contains("being deactivated")), "{notes:?}");
+    assert!(online::lookup_table(&rpc, &k(0x12)).await.unwrap_err().contains("does not exist"));
+    assert!(online::lookup_table(&rpc, &k(0x44)).await.unwrap_err().contains("not an address lookup table"));
+    // Tables without v0 are refused before any fetch.
+    let mut legacy = MessageSpec::from_json(&json!({
+        "feePayer": a(), "recentBlockhash": k(7),
+        "addressLookupTables": [{ "account": k(0x99) }],
+        "instructions": [],
+    }))
+    .unwrap();
+    assert!(online::prepare(&rpc, &mut legacy).await.unwrap_err().contains("need version"));
 }

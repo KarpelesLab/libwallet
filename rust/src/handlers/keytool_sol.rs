@@ -12,7 +12,7 @@ use serde_json::{json, Value};
 use super::keytool::{bad, opt, session, text};
 use super::{ApiError, ApiResult};
 use crate::keytool::Session;
-use crate::txbuild::solana::{self as engine, online, sign as signing, ExternalSignature, MessageSpec, Transaction};
+use crate::txbuild::solana::{self as engine, online, sign as signing, Compiled, ExternalSignature, MessageSpec, TableContents, Transaction};
 
 fn net(e: String) -> ApiError {
     ApiError::new(502, e)
@@ -89,6 +89,12 @@ fn spec_param(params: &Value) -> Result<(MessageSpec, Option<Vec<String>>), ApiE
     Ok((MessageSpec::from_json(&v).map_err(|e| bad(format!("Tx: {e}")))?, listed))
 }
 
+/// `AddressLookupTables` [{account, addresses}] (optional): table contents
+/// that resolve a v0 message's lookups in the preview.
+fn tables_param(params: &Value) -> Result<Vec<TableContents>, ApiError> {
+    engine::spec::tables_from_json(params.get("AddressLookupTables").unwrap_or(&Value::Null)).map_err(bad)
+}
+
 fn decode(params: &Value) -> Result<Transaction, ApiError> {
     engine::decode_input(text(params, "Transaction")?).map_err(|e| bad(format!("Transaction: {e}")))
 }
@@ -112,17 +118,17 @@ pub(super) async fn build(params: &Value) -> ApiResult {
     let compile = |spec: &MessageSpec| engine::compile(spec).map_err(bad);
     let (tx, built) = if opt(params, "Session").is_some() {
         session(params, |s| {
-            let (mut tx, warnings) = compile(&spec)?;
+            let Compiled { mut tx, warnings, tables } = compile(&spec)?;
             let signed = sign_in_session(s, &mut tx, &listed)?;
-            let built = engine::output(&tx, &signed, warnings);
+            let built = engine::output(&tx, &signed, warnings, &tables);
             Ok((tx, built))
         })?
     } else {
         if listed.as_ref().is_some_and(|l| !l.is_empty()) {
             return Err(bad("Session required to sign"));
         }
-        let (tx, warnings) = compile(&spec)?;
-        let built = engine::output(&tx, &signing::Signed::default(), warnings);
+        let Compiled { tx, warnings, tables } = compile(&spec)?;
+        let built = engine::output(&tx, &signing::Signed::default(), warnings, &tables);
         (tx, built)
     };
     if let Some(url) = &url {
@@ -140,23 +146,27 @@ pub(super) async fn build(params: &Value) -> ApiResult {
     Ok(out)
 }
 
-/// `KeyTool:solSign` {Session, Transaction, Signers?} — sign an existing
-/// transaction or bare message (base64 or base58) with held keys: those
-/// listed (key ids or addresses), or every held key it needs. Other slots
-/// keep what they had. Returns `{Transaction: output}`.
+/// `KeyTool:solSign` {Session, Transaction, Signers?, AddressLookupTables?}
+/// — sign an existing transaction or bare message (base64 or base58) with
+/// held keys: those listed (key ids or addresses), or every held key it
+/// needs. Other slots keep what they had. `AddressLookupTables`
+/// ([{account, addresses}]) resolve a v0 message's lookups in the preview.
+/// Returns `{Transaction: output}`.
 pub(super) fn sign(params: &Value) -> ApiResult {
     let listed = listed_signers(params, None)?;
+    let tables = tables_param(params)?;
     let mut tx = decode(params)?;
     let built = session(params, |s| {
         let signed = sign_in_session(s, &mut tx, &listed)?;
-        Ok(engine::output(&tx, &signed, vec![]))
+        Ok(engine::output(&tx, &signed, unverified(&tables), &tables))
     })?;
     Ok(json!({ "Transaction": built }))
 }
 
 /// `KeyTool:solAddSignatures` {Transaction, Signatures: [{Pubkey,
-/// Signature}]} — splice in signatures made elsewhere (base58, base64 or
-/// hex); each must verify over the message. Returns `{Transaction: output}`.
+/// Signature}], AddressLookupTables?} — splice in signatures made elsewhere
+/// (base58, base64 or hex); each must verify over the message. Returns
+/// `{Transaction: output}`.
 pub(super) fn add_signatures(params: &Value) -> ApiResult {
     let list = params.get("Signatures").and_then(Value::as_array).ok_or_else(|| bad("Signatures required: [{Pubkey, Signature}]"))?;
     let field = |v: &Value, a: &str, b: &str| v.get(a).or_else(|| v.get(b)).and_then(Value::as_str).map(str::to_owned);
@@ -167,19 +177,52 @@ pub(super) fn add_signatures(params: &Value) -> ApiResult {
             _ => Err(bad("each Signatures entry needs Pubkey and Signature")),
         })
         .collect::<Result<Vec<_>, _>>()?;
-    let built = engine::add_signatures(text(params, "Transaction")?, &sigs).map_err(bad)?;
+    let tables = tables_param(params)?;
+    let mut built = engine::add_signatures(text(params, "Transaction")?, &sigs, &tables).map_err(bad)?;
+    note_unverified(&mut built, &tables);
     Ok(json!({ "Transaction": built }))
 }
 
-/// `KeyTool:solInspect` {Transaction} — decode a transaction or message for
-/// review. Returns `{Transaction: output}`.
+/// The warning for lookup-table contents taken on the caller's word.
+fn unverified(tables: &[TableContents]) -> Vec<String> {
+    if tables.is_empty() {
+        return vec![];
+    }
+    vec!["looked-up accounts are resolved from the lookup table contents given, not checked against the chain".into()]
+}
+
+fn note_unverified(built: &mut Value, tables: &[TableContents]) {
+    if let Some(w) = built["warnings"].as_array_mut() {
+        w.extend(unverified(tables).into_iter().map(Value::String));
+    }
+}
+
+/// `KeyTool:solInspect` {Transaction, AddressLookupTables?} — decode a
+/// transaction or message for review; `AddressLookupTables` ([{account,
+/// addresses}], e.g. from `solLookupTable`) resolve a v0 message's lookups.
+/// Returns `{Transaction: output}`.
 pub(super) fn inspect(params: &Value) -> ApiResult {
-    Ok(json!({ "Transaction": engine::inspect(text(params, "Transaction")?).map_err(bad)? }))
+    let tables = tables_param(params)?;
+    let mut built = engine::inspect(text(params, "Transaction")?, &tables).map_err(bad)?;
+    note_unverified(&mut built, &tables);
+    Ok(json!({ "Transaction": built }))
+}
+
+/// `KeyTool:solLookupTable` {Account, Rpc?} — online: fetch an address
+/// lookup table. Returns `{Table: {account, addresses, authority, active,
+/// deactivationSlot, lastExtendedSlot, lastExtendedSlotStartIndex}, Rpc}`.
+pub(super) async fn lookup_table(params: &Value) -> ApiResult {
+    let account = text(params, "Account")?.trim().to_owned();
+    engine::spec::b58_32(&account, "Account").map_err(bad)?;
+    let url = rpc(params)?;
+    let st = online::lookup_table(&url, &account).await.map_err(net)?;
+    Ok(json!({ "Table": online::lookup_table_json(&account, &st), "Rpc": url }))
 }
 
 /// `KeyTool:solPrepare` {Tx, Rpc?} — online: fill in what an offline spec
 /// leaves out (blockhash, nonce value with its authority checked, rent of
-/// new accounts, token decimals / program), refusing a token recipient that
+/// new accounts, token decimals / program, the addresses of v0 lookup
+/// tables), refusing a token recipient that
 /// is a token account. Returns `{Tx, Notes, Rpc}`.
 pub(super) async fn prepare(params: &Value) -> ApiResult {
     let mut v = params.get("Tx").filter(|v| v.is_object()).cloned().ok_or_else(|| bad("Tx required (the message spec)"))?;
@@ -245,7 +288,7 @@ mod tests {
     use base64::Engine;
     use serde_json::{json, Value};
 
-    use crate::txbuild::solana::tests::{mock_rpc, node, FEE_PAYER_TX, TRANSFER_TX};
+    use crate::txbuild::solana::tests::{mock_rpc, node, ALT_TX, FEE_PAYER_TX, TRANSFER_TX};
 
     fn call(action: &str, params: Value) -> Result<Value, String> {
         crate::rt::block_on(crate::handlers::keytool::route(action, &params)).map_err(|e| e.message)
@@ -365,6 +408,45 @@ mod tests {
         assert_eq!(sent["Signature"], built["Transaction"]["signature"]);
         let unsigned = ok("solBuild", json!({ "Tx": prepared["Tx"] }));
         assert!(call("solSend", json!({ "Transaction": unsigned["Transaction"]["transaction"], "Rpc": rpc })).unwrap_err().contains("not fully signed"));
+        ok("close", json!({ "Session": s }));
+    }
+
+    #[test]
+    fn v0_with_a_lookup_table_fetched_from_a_mock_node() {
+        let rpc = mock_rpc(node);
+        let (s, (_, a), (_, b)) = session_ab();
+        let table = b58(&[0x99; 32]);
+        // ALT_TX: transfer A → T + SPL transfer, payer B, one table (vector
+        // in txbuild/solana/tests.rs); its addresses come from the node.
+        let spec = json!({
+            "feePayer": b, "recentBlockhash": b58(&[7; 32]), "version": "v0",
+            "addressLookupTables": [{ "account": table }],
+            "instructions": [
+                { "type": "transfer", "from": a, "to": b58(&[0x33; 32]), "lamports": 1_000_000 },
+                { "type": "tokenTransfer", "owner": a, "to": b58(&[0x55; 32]), "mint": b58(&[0x44; 32]), "amount": "1.5", "decimals": 6, "tokenProgram": "spl-token" },
+            ],
+        });
+        assert!(call("solBuild", json!({ "Session": s, "Tx": spec })).unwrap_err().contains("addresses is required offline"));
+        let prepared = ok("solPrepare", json!({ "Tx": spec, "Rpc": rpc }));
+        assert_eq!(prepared["Tx"]["addressLookupTables"][0]["addresses"].as_array().unwrap().len(), 9);
+        let built = ok("solBuild", json!({ "Session": s, "Tx": prepared["Tx"] }));
+        assert_eq!(tx_bytes(&built), unhex(ALT_TX));
+        let same = ok("solBuild", json!({ "Session": s, "Tx": spec, "Prepare": true, "Rpc": rpc }));
+        assert_eq!(tx_bytes(&same), unhex(ALT_TX));
+
+        let fetched = ok("solLookupTable", json!({ "Account": table, "Rpc": rpc }));
+        assert_eq!(fetched["Table"]["addresses"], prepared["Tx"]["addressLookupTables"][0]["addresses"]);
+        assert_eq!(fetched["Table"]["authority"], a);
+        assert_eq!(fetched["Table"]["active"], true);
+        assert!(call("solLookupTable", json!({ "Account": "nope", "Rpc": rpc })).unwrap_err().contains("Account"));
+
+        let msg = built["Transaction"]["message"].clone();
+        let bare = ok("solInspect", json!({ "Transaction": msg }));
+        assert!(bare["Transaction"]["warnings"].to_string().contains("not resolved"));
+        let resolved = ok("solInspect", json!({ "Transaction": msg, "AddressLookupTables": [fetched["Table"]] }));
+        assert_eq!(resolved["Transaction"]["preview"]["instructions"][0]["info"]["to"], b58(&[0x33; 32]));
+        assert!(resolved["Transaction"]["warnings"].to_string().contains("not checked against the chain"));
+        assert!(call("solInspect", json!({ "Transaction": msg, "AddressLookupTables": [{ "account": table }] })).unwrap_err().contains("addresses"));
         ok("close", json!({ "Session": s }));
     }
 

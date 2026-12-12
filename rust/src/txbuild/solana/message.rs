@@ -1,5 +1,5 @@
-//! Solana wire format: instructions, message compilation (legacy), message and
-//! transaction parsing (legacy and v0), serialisation.
+//! Solana wire format: instructions, message compilation (legacy and v0),
+//! message and transaction parsing (legacy and v0), serialisation.
 //!
 //! Account ordering follows `@solana/web3.js` `TransactionMessage
 //! .compileToLegacyMessage` (its `CompiledKeys`): the fee payer first, then
@@ -8,6 +8,17 @@
 //! read-only signers, writable non-signers, read-only non-signers. Any order
 //! within a group is valid on chain; this one keeps the accounts in the order
 //! they are used and is reproducible with web3.js (the test vectors are).
+//!
+//! v0 compilation follows web3.js `MessageV0.compile` (`CompiledKeys
+//! .extractTableLookup`): before the static keys are grouped, each lookup
+//! table in the order given takes the accounts it holds that are neither a
+//! signer nor an invoked program (the fee payer is a signer, so it always
+//! stays static): first the writable ones, then the read-only ones, each in
+//! first-mention order, at the first index the table holds them. A table that
+//! takes none is left out. Instruction account indices run over the static
+//! keys, then every table's writable addresses, then every table's read-only
+//! addresses. (The Rust SDK's `v0::Message::try_compile` walks a `BTreeMap`,
+//! so its static key order differs; both are valid on chain.)
 
 use super::Pubkey;
 
@@ -64,6 +75,18 @@ pub(crate) struct CompiledInstruction {
     pub program_index: u8,
     pub accounts: Vec<u8>,
     pub data: Vec<u8>,
+}
+
+/// An address lookup table's addresses, to compile a v0 message against or
+/// to resolve one's lookups for review.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TableContents {
+    pub account: Pubkey,
+    pub addresses: Vec<Pubkey>,
+}
+
+fn compiled_programs_static(instructions: &[Instruction], statics: &[Pubkey]) -> bool {
+    instructions.iter().all(|ix| statics.contains(&ix.program_id))
 }
 
 /// A v0 address-lookup-table reference: the table and the indices loaded
@@ -133,36 +156,82 @@ impl<'a> Reader<'a> {
 impl Message {
     /// Compile `instructions` into a legacy message paid by `payer`.
     pub(crate) fn compile(payer: &Pubkey, instructions: &[Instruction], recent_blockhash: &[u8; 32]) -> Result<Self, String> {
-        // (key, signer, writable), in first-mention order.
-        let mut metas: Vec<(Pubkey, bool, bool)> = vec![(*payer, true, true)];
-        let mut upsert = |k: &Pubkey, s: bool, w: bool| match metas.iter_mut().find(|m| &m.0 == k) {
+        Self::compile_with(payer, instructions, recent_blockhash, None)
+    }
+
+    /// Compile `instructions` into a v0 message paid by `payer`, loading
+    /// accounts from `tables` where they can be (see [`TableContents`]).
+    pub(crate) fn compile_v0(payer: &Pubkey, instructions: &[Instruction], recent_blockhash: &[u8; 32], tables: &[TableContents]) -> Result<Self, String> {
+        Self::compile_with(payer, instructions, recent_blockhash, Some(tables))
+    }
+
+    fn compile_with(payer: &Pubkey, instructions: &[Instruction], recent_blockhash: &[u8; 32], tables: Option<&[TableContents]>) -> Result<Self, String> {
+        // (key, signer, writable, invoked), in first-mention order.
+        let mut metas: Vec<(Pubkey, bool, bool, bool)> = vec![(*payer, true, true, false)];
+        let mut upsert = |k: &Pubkey, s: bool, w: bool, inv: bool| match metas.iter_mut().find(|m| &m.0 == k) {
             Some(m) => {
                 m.1 |= s;
                 m.2 |= w;
+                m.3 |= inv;
             }
-            None => metas.push((*k, s, w)),
+            None => metas.push((*k, s, w, inv)),
         };
         for ix in instructions {
             if &ix.program_id == payer {
                 return Err("the fee payer cannot be a program an instruction calls".into());
             }
-            upsert(&ix.program_id, false, false);
+            upsert(&ix.program_id, false, false, true);
             for a in &ix.accounts {
-                upsert(&a.pubkey, a.is_signer, a.is_writable);
+                upsert(&a.pubkey, a.is_signer, a.is_writable, false);
+            }
+        }
+        // v0: each table in turn takes the non-signer, non-program accounts
+        // it holds (writable, then read-only, each in first-mention order, at
+        // the first index holding them); a table that holds none is left out.
+        let mut lookups = Vec::new();
+        let (mut loaded_w, mut loaded_r) = (Vec::new(), Vec::new());
+        for t in tables.unwrap_or_default() {
+            let mut drain = |writable: bool, loaded: &mut Vec<Pubkey>| -> Result<Vec<u8>, String> {
+                let mut idx = Vec::new();
+                let mut i = 0;
+                while i < metas.len() {
+                    let m = metas[i];
+                    if !m.1 && !m.3 && m.2 == writable {
+                        if let Some(p) = t.addresses.iter().position(|a| *a == m.0) {
+                            idx.push(u8::try_from(p).map_err(|_| format!("lookup table {} index {p} is past 255", bs58::encode(&t.account).into_string()))?);
+                            loaded.push(m.0);
+                            metas.remove(i);
+                            continue;
+                        }
+                    }
+                    i += 1;
+                }
+                Ok(idx)
+            };
+            let writable = drain(true, &mut loaded_w)?;
+            let readonly = drain(false, &mut loaded_r)?;
+            if !writable.is_empty() || !readonly.is_empty() {
+                lookups.push(LookupTable { account: t.account, writable, readonly });
             }
         }
         let group = |s: bool, w: bool| metas.iter().filter(move |m| m.1 == s && m.2 == w).map(|m| m.0);
         let mut keys: Vec<Pubkey> = group(true, true).collect();
         let ro_signed: Vec<Pubkey> = group(true, false).collect();
         keys.extend_from_slice(&ro_signed);
+        let signed = keys.len();
         keys.extend(group(false, true));
         let ro_unsigned: Vec<Pubkey> = group(false, false).collect();
         keys.extend_from_slice(&ro_unsigned);
-        if keys.len() > 256 {
-            return Err(format!("too many accounts: {} (a legacy message holds at most 256)", keys.len()));
+        let total = keys.len() + loaded_w.len() + loaded_r.len();
+        if total > 256 {
+            return Err(match tables {
+                None => format!("too many accounts: {total} (a legacy message holds at most 256; a v0 message with lookup tables can hold more)"),
+                Some(_) => format!("too many accounts: {total} (at most 256, static and looked up)"),
+            });
         }
-        let signed = keys.len() - ro_unsigned.len() - metas.iter().filter(|m| !m.1 && m.2).count();
-        let idx = |k: &Pubkey| keys.iter().position(|x| x == k).expect("key listed") as u8;
+        let static_len = keys.len();
+        let all: Vec<Pubkey> = keys.iter().chain(&loaded_w).chain(&loaded_r).copied().collect();
+        let idx = |k: &Pubkey| all.iter().position(|x| x == k).expect("key listed") as u8;
         let compiled = instructions
             .iter()
             .map(|ix| CompiledInstruction {
@@ -171,12 +240,14 @@ impl Message {
                 data: ix.data.clone(),
             })
             .collect();
+        debug_assert!(compiled_programs_static(instructions, &all[..static_len]));
         let header = Header {
             num_required_signatures: u8::try_from(signed).map_err(|_| "too many signers")?,
             num_readonly_signed: ro_signed.len() as u8,
             num_readonly_unsigned: u8::try_from(ro_unsigned.len()).map_err(|_| "too many read-only accounts")?,
         };
-        Ok(Message { version: None, header, account_keys: keys, recent_blockhash: *recent_blockhash, instructions: compiled, lookups: vec![] })
+        let version = tables.map(|_| 0);
+        Ok(Message { version, header, account_keys: keys, recent_blockhash: *recent_blockhash, instructions: compiled, lookups })
     }
 
     pub(crate) fn serialize(&self) -> Vec<u8> {

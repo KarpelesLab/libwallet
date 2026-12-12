@@ -97,6 +97,87 @@ pub(crate) async fn nonce_state(rpc: &str, account: &str) -> Result<NonceState, 
     parse_nonce_account(&a.owner, &a.data)
 }
 
+/// The Address Lookup Table program, which owns every lookup table.
+pub(crate) const ALT_PROGRAM_B58: &str = "AddressLookupTab1e1111111111111111111111111";
+/// `LOOKUP_TABLE_META_SIZE`: the metadata before the addresses.
+const LOOKUP_TABLE_META_SIZE: usize = 56;
+
+/// An address lookup table account's state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LookupTableState {
+    /// `u64::MAX` while the table is active.
+    pub deactivation_slot: u64,
+    pub last_extended_slot: u64,
+    pub last_extended_slot_start_index: u8,
+    /// `None` once the table is frozen.
+    pub authority: Option<Pubkey>,
+    pub addresses: Vec<Pubkey>,
+}
+
+impl LookupTableState {
+    pub(crate) fn is_active(&self) -> bool {
+        self.deactivation_slot == u64::MAX
+    }
+}
+
+/// Parse a lookup table account (`ProgramState`, as the Address Lookup Table
+/// program and `@solana/web3.js` `AddressLookupTableAccount.deserialize` lay
+/// it out): a u32 tag (0 uninitialized, 1 lookup table), then
+/// `LookupTableMeta` — deactivation slot u64, last extended slot u64, its
+/// start index u8, the authority as `Option<Pubkey>` (a 0/1 byte, then 32
+/// bytes when present), padding — in the first 56 bytes, then the addresses,
+/// 32 bytes each.
+pub(crate) fn parse_lookup_table(owner: &str, data: &[u8]) -> Result<LookupTableState, String> {
+    if owner != ALT_PROGRAM_B58 {
+        return Err(format!("not an address lookup table: owned by {owner}, not the Address Lookup Table program"));
+    }
+    if data.len() < LOOKUP_TABLE_META_SIZE {
+        return Err(format!("not an address lookup table: {} bytes of data", data.len()));
+    }
+    match u32::from_le_bytes(data[0..4].try_into().expect("4")) {
+        1 => {}
+        0 => return Err("the address lookup table is not initialized".into()),
+        t => return Err(format!("not an address lookup table: state {t}")),
+    }
+    let rest = &data[LOOKUP_TABLE_META_SIZE..];
+    if rest.len() % 32 != 0 {
+        return Err(format!("bad address lookup table: {} address bytes is not a multiple of 32", rest.len()));
+    }
+    let authority = match data[21] {
+        0 => None,
+        1 => Some(data[22..54].try_into().expect("32")),
+        b => return Err(format!("bad address lookup table: authority tag {b}")),
+    };
+    Ok(LookupTableState {
+        deactivation_slot: u64::from_le_bytes(data[4..12].try_into().expect("8")),
+        last_extended_slot: u64::from_le_bytes(data[12..20].try_into().expect("8")),
+        last_extended_slot_start_index: data[20],
+        authority,
+        addresses: rest.chunks_exact(32).map(|c| c.try_into().expect("32")).collect(),
+    })
+}
+
+/// Online, opt-in: fetch and parse the lookup table at `account`.
+pub(crate) async fn lookup_table(rpc: &str, account: &str) -> Result<LookupTableState, String> {
+    b58_32(account, "lookup table")?;
+    let a = account_info(rpc, account).await?.ok_or_else(|| format!("lookup table {account} does not exist"))?;
+    parse_lookup_table(&a.owner, &a.data).map_err(|e| format!("{account}: {e}"))
+}
+
+/// A lookup table as JSON: `{account, addresses, authority, active,
+/// deactivationSlot, lastExtendedSlot, lastExtendedSlotStartIndex}`.
+pub(crate) fn lookup_table_json(account: &str, st: &LookupTableState) -> Value {
+    json!({
+        "account": account,
+        "addresses": st.addresses.iter().map(|a| b58(a)).collect::<Vec<_>>(),
+        "authority": st.authority.map(|a| b58(&a)),
+        "active": st.is_active(),
+        "deactivationSlot": st.deactivation_slot.to_string(),
+        "lastExtendedSlot": st.last_extended_slot.to_string(),
+        "lastExtendedSlotStartIndex": st.last_extended_slot_start_index,
+    })
+}
+
 /// `getMinimumBalanceForRentExemption(space)`.
 pub(crate) async fn rent_exemption(rpc: &str, space: u64) -> Result<u64, String> {
     call(rpc, "getMinimumBalanceForRentExemption", json!([space])).await?.as_u64().ok_or_else(|| "bad rent reply".into())
@@ -204,7 +285,8 @@ pub(crate) async fn send(rpc: &str, tx: &Transaction) -> Result<String, String> 
 /// Fill in what an offline spec leaves out, from the network: a blockhash
 /// (when neither it nor a nonce is given), the nonce value (checking the
 /// authority), the rent of new accounts, each token transfer's decimals and
-/// program (checked against the mint when given). Refuses a token recipient
+/// program (checked against the mint when given), the addresses of each
+/// lookup table given without them (v0). Refuses a token recipient
 /// that is a token account and Token-2022 mints with an active transfer fee.
 /// Only missing values are fetched. Returns notes for the user.
 pub(crate) async fn prepare(rpc: &str, spec: &mut MessageSpec) -> Result<Vec<String>, String> {
@@ -226,6 +308,20 @@ pub(crate) async fn prepare(rpc: &str, spec: &mut MessageSpec) -> Result<Vec<Str
                 spec.recent_blockhash = Some(bh);
             }
         }
+    }
+    if !spec.address_lookup_tables.is_empty() && !spec.is_v0()? {
+        return Err("addressLookupTables need version \"v0\"".into());
+    }
+    for (i, t) in spec.address_lookup_tables.iter_mut().enumerate() {
+        if t.addresses.is_some() {
+            continue;
+        }
+        let st = lookup_table(rpc, &t.account).await.map_err(|e| format!("addressLookupTables[{i}]: {e}"))?;
+        if !st.is_active() {
+            notes.push(format!("lookup table {} is being deactivated (since slot {}): a transaction using it fails once that finishes", t.account, st.deactivation_slot));
+        }
+        notes.push(format!("lookup table {}: {} addresses", t.account, st.addresses.len()));
+        t.addresses = Some(st.addresses.iter().map(|a| b58(a)).collect());
     }
     let fee_payer = spec.fee_payer.clone();
     for (i, s) in spec.instructions.iter_mut().enumerate() {

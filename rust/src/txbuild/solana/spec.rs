@@ -4,7 +4,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::ix;
-use super::message::{AccountMeta, Instruction};
+use super::message::{AccountMeta, Instruction, TableContents};
 use super::Pubkey;
 
 /// A u64 given as a JSON number or a decimal string (JSON numbers above 2^53
@@ -48,6 +48,12 @@ pub(crate) struct MessageSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nonce: Option<NonceSpec>,
     pub instructions: Vec<InstructionSpec>,
+    /// `legacy` (the default) or `v0`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    /// v0 only: address lookup tables to load accounts from, in order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub address_lookup_tables: Vec<LookupTableSpec>,
     /// Held keys (KeySource handles) to sign with. Each signs the slot of
     /// its public key, if the message requires it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -63,6 +69,52 @@ pub(crate) struct NonceSpec {
     /// anchored on. Offline it must be given; `prepare` fetches it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub value: Option<String>,
+}
+
+/// An address lookup table: its account and the addresses it holds, in
+/// order. Offline the addresses must be given; `prepare` fetches them.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct LookupTableSpec {
+    pub account: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub addresses: Option<Vec<String>>,
+}
+
+/// The most addresses a lookup table holds (`LOOKUP_TABLE_MAX_ADDRESSES`).
+pub(crate) const LOOKUP_TABLE_MAX_ADDRESSES: usize = 256;
+
+impl LookupTableSpec {
+    /// The table's contents; `what` names it in errors.
+    pub(crate) fn contents(&self, what: &str) -> Result<TableContents, String> {
+        let account = b58_32(&self.account, &format!("{what}.account"))?;
+        let list = self.addresses.as_ref().ok_or_else(|| format!("{what}.addresses is required offline; prepare fetches it"))?;
+        if list.len() > LOOKUP_TABLE_MAX_ADDRESSES {
+            return Err(format!("{what}.addresses: {} addresses (a lookup table holds at most {LOOKUP_TABLE_MAX_ADDRESSES})", list.len()));
+        }
+        let addresses = list.iter().enumerate().map(|(j, a)| b58_32(a, &format!("{what}.addresses[{j}]"))).collect::<Result<Vec<_>, _>>()?;
+        Ok(TableContents { account, addresses })
+    }
+}
+
+/// Lookup tables given as `[{account, addresses}]` (as in a spec, or as
+/// `online::lookup_table_json` gives them: other fields are ignored), to
+/// resolve a v0 message's lookups.
+pub(crate) fn tables_from_json(v: &serde_json::Value) -> Result<Vec<TableContents>, String> {
+    #[derive(Deserialize)]
+    struct Entry {
+        account: String,
+        #[serde(default)]
+        addresses: Option<Vec<String>>,
+    }
+    if v.is_null() {
+        return Ok(Vec::new());
+    }
+    let list: Vec<Entry> = serde_json::from_value(v.clone()).map_err(|e| format!("bad addressLookupTables: {e}"))?;
+    list.into_iter()
+        .enumerate()
+        .map(|(i, e)| LookupTableSpec { account: e.account, addresses: e.addresses }.contents(&format!("addressLookupTables[{i}]")))
+        .collect()
 }
 
 /// An account of a raw instruction.
@@ -247,6 +299,9 @@ fn units(base: Option<U64>, amount: Option<&str>, decimals: u8, what: &str) -> R
 /// What a spec lowers to.
 pub(crate) struct Lowered {
     pub fee_payer: Pubkey,
+    /// v0 (then compiled against `tables`) rather than legacy.
+    pub v0: bool,
+    pub tables: Vec<TableContents>,
     pub blockhash: [u8; 32],
     pub instructions: Vec<Instruction>,
     /// Notes for the preview (e.g. checks only `prepare` can make).
@@ -258,9 +313,30 @@ impl MessageSpec {
         serde_json::from_value(v.clone()).map_err(|e| format!("bad Solana message spec: {e}"))
     }
 
+    /// Whether `version` asks for a v0 message.
+    pub(crate) fn is_v0(&self) -> Result<bool, String> {
+        match self.version.as_deref().map(str::trim) {
+            None | Some("legacy") => Ok(false),
+            Some("v0" | "0") => Ok(true),
+            Some(v) => Err(format!("unknown version {v:?} (legacy or v0)")),
+        }
+    }
+
     /// Lower to instructions. Offline: every value must be present.
     pub(crate) fn lower(&self) -> Result<Lowered, String> {
         let fee_payer = b58_32(&self.fee_payer, "feePayer")?;
+        let v0 = self.is_v0()?;
+        if !v0 && !self.address_lookup_tables.is_empty() {
+            return Err("addressLookupTables need version \"v0\"".into());
+        }
+        let mut tables: Vec<TableContents> = Vec::new();
+        for (i, t) in self.address_lookup_tables.iter().enumerate() {
+            let c = t.contents(&format!("addressLookupTables[{i}]"))?;
+            if tables.iter().any(|x| x.account == c.account) {
+                return Err(format!("lookup table {} is listed twice", t.account));
+            }
+            tables.push(c);
+        }
         let mut out = Vec::new();
         let mut warnings = Vec::new();
         let blockhash = match (&self.recent_blockhash, &self.nonce) {
@@ -365,7 +441,7 @@ impl MessageSpec {
                 }
             }
         }
-        Ok(Lowered { fee_payer, blockhash, instructions: out, warnings })
+        Ok(Lowered { fee_payer, v0, tables, blockhash, instructions: out, warnings })
     }
 }
 
