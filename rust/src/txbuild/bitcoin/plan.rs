@@ -40,8 +40,11 @@
 //!   back to the first input's address. A change of 546 satoshi or less is
 //!   never made an output (left to the fee), as in the wallet's own sends.
 //! - Fee: `FeeRate` in sat/vB (decimals allowed), or `Fee`, an absolute fee
-//!   in satoshi. Sizes are computed per script type with the largest
-//!   signature each can carry, so the rate paid is never below the one asked.
+//!   in satoshi (a change too small to be an output is then added to it).
+//!   Sizes are computed per script type with the largest signature each can
+//!   carry, so the rate paid is never below the one asked: the signed
+//!   transaction is at most a byte per ECDSA signature smaller than planned,
+//!   and exactly as planned when every input is taproot.
 //! - `Version` (2), `Locktime` (0), `RBF` (on for bitcoin, testnet and
 //!   litecoin: sequence 0xfffffffd; off: 0xffffffff, or 0xfffffffe with a
 //!   locktime).

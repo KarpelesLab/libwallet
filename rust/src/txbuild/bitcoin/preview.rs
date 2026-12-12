@@ -245,9 +245,19 @@ fn warnings(p: &Preview, chain: &Chain) -> Vec<Warning> {
     w
 }
 
-/// Preview a [`Plan`].
-pub(crate) fn preview_plan(plan: &Plan) -> Result<Preview> {
+/// Preview a [`Plan`]. An output's `key` is a claim of the plan: it is kept
+/// only when `keys` holds that key and the output really pays it (a payment
+/// to a held key is shown with its key too).
+pub(crate) fn preview_plan(plan: &Plan, keys: &dyn KeySource) -> Result<Preview> {
     let r = plan.resolve()?;
+    let mut held: Vec<HeldKey> = Vec::new();
+    for handle in r.inputs.iter().map(|i| &i.key).chain(r.outputs.iter().filter_map(|o| o.key.as_ref())) {
+        if !held.iter().any(|k| k.handle == *handle) {
+            if let Ok(pubkey) = pubkey_of(keys, handle) {
+                held.push(HeldKey { handle: handle.clone(), pubkey });
+            }
+        }
+    }
     let inputs: Vec<PreviewInput> = r
         .inputs
         .iter()
@@ -265,7 +275,15 @@ pub(crate) fn preview_plan(plan: &Plan) -> Result<Preview> {
             height: Some(i.height),
         })
         .collect();
-    let outputs: Vec<PreviewOutput> = r.outputs.iter().map(|o| output_of(&r.chain, &o.script_pubkey, o.amount, o.kind, o.key.clone())).collect();
+    let outputs: Vec<PreviewOutput> = r
+        .outputs
+        .iter()
+        .map(|o| {
+            let claimed = o.key.as_ref().and_then(|h| held.iter().find(|k| k.handle == *h)).filter(|k| script_type_of(&k.pubkey, &o.script_pubkey, None).is_some());
+            let key = claimed.or_else(|| owner(&held, &o.script_pubkey).map(|(k, _)| k)).map(|k| k.handle.clone());
+            output_of(&r.chain, &o.script_pubkey, o.amount, o.kind, key)
+        })
+        .collect();
     let weight = r.weight();
     let txid = if r.inputs.iter().all(|i| i.script.is_segwit()) {
         let ins: Vec<RawTxIn<'_>> = r.inputs.iter().map(|i| RawTxIn { txid: i.txid, vout: i.vout, sequence: i.sequence, ..RawTxIn::default() }).collect();

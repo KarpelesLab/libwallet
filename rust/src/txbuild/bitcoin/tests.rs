@@ -700,7 +700,7 @@ fn a_plan_preview_names_each_inputs_key_and_states_common_ownership() {
     let keys = three_keys();
     let (req, _) = mixed_with_prev_txs(&keys);
     let p = plan(&req, &keys).unwrap();
-    let v = preview::preview_plan(&p).unwrap();
+    let v = preview::preview_plan(&p, &keys).unwrap();
     assert_eq!(v.keys, ["alice", "bob", "carol"]);
     assert_eq!(v.inputs.iter().map(|i| i.key.clone().unwrap()).collect::<Vec<_>>(), ["alice", "bob", "carol", "alice"]);
     assert_eq!((v.fee, v.total_in), (Some(p.fee), Some(220_000)));
@@ -715,12 +715,19 @@ fn a_plan_preview_names_each_inputs_key_and_states_common_ownership() {
     // the change to a bare address nobody here holds, and back to an input
     let mut req2 = req.clone();
     req2.change = Some(plan::ChangeSpec::Address(addr(&keys, "bob", ScriptType::P2tr)));
-    let v = preview::preview_plan(&plan(&req2, &keys).unwrap()).unwrap();
+    let v = preview::preview_plan(&plan(&req2, &keys).unwrap(), &keys).unwrap();
     assert!(!codes(&v).contains(&"change_not_held"), "bob's address is recognised: {:?}", codes(&v));
     req2.change = Some(plan::ChangeSpec::Address("bc1qrp33g0q5c5txsp9arysrx4k6zdkfs4nce4xj0gdcccefvpysxf3qccfmv3".into()));
-    assert!(codes(&preview::preview_plan(&plan(&req2, &keys).unwrap()).unwrap()).contains(&"change_not_held"));
+    assert!(codes(&preview::preview_plan(&plan(&req2, &keys).unwrap(), &keys).unwrap()).contains(&"change_not_held"));
     req2.change = None;
-    assert!(codes(&preview::preview_plan(&plan(&req2, &keys).unwrap()).unwrap()).contains(&"address_reuse"));
+    assert!(codes(&preview::preview_plan(&plan(&req2, &keys).unwrap(), &keys).unwrap()).contains(&"address_reuse"));
+    // a plan claiming a stranger's address as held change is not believed
+    let mut forged = plan(&req, &keys).unwrap();
+    forged.outputs[1].script_pubkey = String::new();
+    forged.outputs[1].address = Some("bc1qrp33g0q5c5txsp9arysrx4k6zdkfs4nce4xj0gdcccefvpysxf3qccfmv3".into());
+    let v = preview::preview_plan(&forged, &keys).unwrap();
+    assert_eq!(v.outputs[1].key, None);
+    assert!(codes(&v).contains(&"change_not_held"));
 }
 
 #[test]
@@ -728,19 +735,19 @@ fn preview_warns_about_fee_dust_unconfirmed_and_missing_previous_transactions() 
     let keys = three_keys();
     // no change: 40,000 of fee, over 300 sat/vB
     let p = plan_of(json!({ "ChainId": "bitcoin", "UTXOs": [coin(1, 50_000, "bob", "p2wpkh", 0)], "Outputs": [{ "address": PAYEE, "amount": 10_000 }], "Change": "none", "FeeRate": 1 })).unwrap();
-    let c = codes(&preview::preview_plan(&p).unwrap());
+    let c = codes(&preview::preview_plan(&p, &keys).unwrap());
     assert!(c.contains(&"high_fee") && c.contains(&"high_fee_rate") && c.contains(&"unconfirmed_inputs"), "{c:?}");
     // a dust payment
     let p = plan_of(json!({ "ChainId": "bitcoin", "UTXOs": [coin(1, 50_000, "bob", "p2wpkh", 3)], "Outputs": [{ "address": addr(&keys, "carol", ScriptType::P2pkh), "amount": 500 }], "FeeRate": 1 })).unwrap();
-    assert_eq!(codes(&preview::preview_plan(&p).unwrap()), ["dust_output", "address_reuse"]);
+    assert_eq!(codes(&preview::preview_plan(&p, &keys).unwrap()), ["dust_output", "address_reuse"]);
     // a legacy input still without its previous transaction
     let p = plan_of(json!({ "ChainId": "bitcoin", "UTXOs": [coin(1, 50_000, "alice", "p2pkh", 3)], "Outputs": [{ "address": PAYEE, "amount": 5000 }], "Change": { "key": "alice", "script": "p2tr" }, "FeeRate": 1 })).unwrap();
-    let v = preview::preview_plan(&p).unwrap();
+    let v = preview::preview_plan(&p, &keys).unwrap();
     assert_eq!(codes(&v), ["prev_tx_missing"]);
     assert!(!v.inputs[0].amount_verified);
     // NONE / SINGLE / ANYONECANPAY are flagged
     let p = plan_of(json!({ "ChainId": "bitcoin", "UTXOs": [{ "txo": txo(1), "amount_sats": 5000, "key": "bob", "script": "p2wpkh", "sighash": "NONE", "height": 1 }], "Outputs": [{ "address": PAYEE, "amount": 1000 }], "Change": "none", "FeeRate": 1 })).unwrap();
-    assert!(codes(&preview::preview_plan(&p).unwrap()).contains(&"partial_sighash"));
+    assert!(codes(&preview::preview_plan(&p, &keys).unwrap()).contains(&"partial_sighash"));
 }
 
 #[test]
@@ -868,4 +875,23 @@ fn online_helpers_list_coins_fetch_previous_transactions_estimate_and_broadcast(
     assert_eq!(txid, "ab".repeat(32));
     // an address of another chain is refused before the node is asked
     assert!(crate::rt::block_on(online::list_utxos(&url, "litecoin", &[online::Watch { address: alice, key: "alice".into(), script: None }])).is_err());
+}
+
+/// An old key's uncompressed P2PKH output: signed directly and through a PSBT.
+#[test]
+fn uncompressed_p2pkh_signs_directly_and_through_a_psbt() {
+    let keys = three_keys();
+    let (prev, id) = prev_tx(8, &[(90_000, spk(&keys, "carol", ScriptType::P2pkhUncompressed))]);
+    let a = addr(&keys, "carol", ScriptType::P2pkhUncompressed);
+    // found from the address alone
+    let p = plan_of(json!({ "ChainId": "bitcoin", "UTXOs": [{ "txo": format!("{}:0", hex(&id)), "amount_sats": 90_000, "key": "carol", "address": a, "prev_tx": hex(&prev) }],
+        "Outputs": [{ "address": PAYEE, "amount": 10_000 }], "Change": { "key": "carol", "script": "p2wpkh" }, "FeeRate": 1 })).unwrap();
+    assert_eq!(p.inputs[0].script, ScriptType::P2pkhUncompressed);
+    let direct = sign_plan_with(&p, &keys, SignOptions { aux: AuxRand::Zero }).unwrap();
+    verify_each_signature(&p, &direct.raw);
+    assert!(direct.weight <= p.weight);
+    let s = psbt::sign(&psbt::from_plan(&p).unwrap(), &keys, &["carol".into()], &[], AuxRand::Zero).unwrap();
+    assert_eq!(s.signed, [(0, "carol".to_owned())]);
+    let (fin, _) = psbt::finalize(&s.psbt).unwrap();
+    assert_eq!(psbt::extract(&fin).unwrap().raw, direct.raw);
 }
