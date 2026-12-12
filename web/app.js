@@ -1347,6 +1347,13 @@ async function validateSendAddress(chain, to) {
     return check;
   }
   if (chain === 'solana' && !/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(to)) throw new Error('That is not a valid Solana address.');
+  if (chain === 'bitcoin') {
+    // The shape check of Recipient:check (bech32/bech32m, base58check length):
+    // without it a malformed address reached the confirm sheet with Sign
+    // enabled, and only the signer refused it.
+    try { await backendRequest('Recipient:check', 'POST', { Address: to, Chain: 'bitcoin' }); }
+    catch (e) { if (/^not a bitcoin address/i.test(e.message || '')) throw new Error('That is not a valid Bitcoin address.'); }
+  }
   return null;
 }
 
