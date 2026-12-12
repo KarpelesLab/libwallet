@@ -329,6 +329,8 @@ fn approve_add_network(env: &Env, req: &Request) -> Result<(), ApiError> {
     }
     crate::models::network::validate_network_rpc(&network.rpc)
         .map_err(|e| ApiError::new(400, format!("add_network: {e}")))?;
+    crate::models::network::validate_network_explorer(&network.block_explorer)
+        .map_err(|e| ApiError::new(400, format!("add_network: {e}")))?;
     // A dApp may add a chain, never replace one the wallet already has.
     if crate::models::network::by_id_opt(env, &network.id) {
         return Err(ApiError::new(400, "add_network: this chain is already registered"));

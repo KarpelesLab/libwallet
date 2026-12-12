@@ -72,7 +72,12 @@ impl Network {
     /// Block-explorer base URL, resolving the "auto" sentinel against the chain
     /// registry. Matches Go ResolvedBlockExplorer.
     pub fn resolved_block_explorer(&self) -> String {
-        if !self.block_explorer.is_empty() && self.block_explorer != "auto" {
+        // A stored explorer that fails the explorer gate (a row saved before
+        // the gate existed) is ignored, so no link ever points at it.
+        if !self.block_explorer.is_empty()
+            && self.block_explorer != "auto"
+            && validate_explorer_url(&self.block_explorer).is_ok()
+        {
             return self.block_explorer.clone();
         }
         // blockexplorer.com is ours and keys chains by the same name libwallet
@@ -295,6 +300,7 @@ impl Network {
     /// "ignore fetch failed but do not input anything either".
         pub fn check(&mut self) -> Result<()> {
         validate_network_rpc(&self.rpc)?;
+        validate_network_explorer(&self.block_explorer)?;
         // No real chain has more than a few dozen decimals; an absurd value
         // would only skew every amount rendered for the network.
         if !(0..=MAX_CURRENCY_DECIMALS).contains(&self.currency_decimals) {
@@ -642,6 +648,12 @@ pub fn update(env: &Env, id: &str, params: &Value) -> Result<Network> {
     if !updated {
         return Ok(n);
     }
+    // BlockExplorer is not updatable; a stored value from before the explorer
+    // gate that fails it is reset to "auto" rather than making the row
+    // impossible to edit.
+    if validate_network_explorer(&n.block_explorer).is_err() {
+        n.block_explorer = "auto".to_owned();
+    }
     n.check()?;
     n.updated = crate::now_rfc3339();
     save(env, &n)?;
@@ -731,6 +743,67 @@ pub fn validate_rpc_url(raw: &str) -> Result<()> {
                 "RPC URL points at internal address {ip}"
             )));
         }
+    }
+    Ok(())
+}
+
+/// Validate a `Network.BlockExplorer` value: "" and "auto" (resolve from the
+/// chain registry) are always allowed; a concrete URL must pass
+/// [`validate_explorer_url`].
+pub fn validate_network_explorer(explorer: &str) -> Result<()> {
+    let e = explorer.trim();
+    if e.is_empty() || e == "auto" {
+        return Ok(());
+    }
+    validate_explorer_url(e)
+}
+
+/// Validate a block-explorer base URL (from `wallet_addEthereumChain` or a
+/// user-created network). The wallet builds transaction and address links from
+/// it, so it must be `https://` and must name a public host: no userinfo, no
+/// localhost / loopback, no private, link-local, CGNAT or other internal IP
+/// literal, no numeric-IP spelling the resolver would accept, and no
+/// single-label or internal-only name (`.local`, `.localhost`, `.internal`,
+/// `.lan`, `.home.arpa`, `.intranet`, `.corp`). Unlike RPC URLs there is no
+/// localhost exception: an explorer is opened by the user, never by a
+/// developer's node.
+pub fn validate_explorer_url(raw: &str) -> Result<()> {
+    let raw = raw.trim();
+    let bad = |why: &str| crate::Error::Env(format!("block explorer URL {raw:?} {why}"));
+    let (scheme, host) = parse_scheme_host(raw).ok_or_else(|| bad("is not a URL"))?;
+    if scheme != "https" {
+        return Err(bad("must use https"));
+    }
+    let authority = raw.split_once("://").map(|(_, r)| r).unwrap_or("");
+    let authority = &authority[..authority.find(['/', '?', '#']).unwrap_or(authority.len())];
+    if authority.contains('@') {
+        return Err(bad("must not carry a user name"));
+    }
+    if raw.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(bad("contains whitespace"));
+    }
+    let lhost = host.trim_end_matches('.').to_ascii_lowercase();
+    if lhost.is_empty() {
+        return Err(bad("has no host"));
+    }
+    if let Ok(ip) = lhost.parse::<IpAddr>() {
+        if is_internal_ip(&ip) {
+            return Err(bad("points at an internal address"));
+        }
+        return Ok(());
+    }
+    if host.contains(':') || ends_in_number(&lhost) {
+        return Err(bad("host is not a valid IP address or DNS name"));
+    }
+    if is_localhost_name(&lhost) {
+        return Err(bad("points at localhost"));
+    }
+    if !lhost.contains('.') {
+        return Err(bad("host is a single-label (intranet) name"));
+    }
+    const INTERNAL_SUFFIXES: &[&str] = &[".local", ".internal", ".lan", ".home.arpa", ".intranet", ".corp", ".localdomain"];
+    if INTERNAL_SUFFIXES.iter().any(|s| lhost.ends_with(s)) {
+        return Err(bad("points at an internal-only domain"));
     }
     Ok(())
 }
@@ -871,5 +944,69 @@ fn parse_chain_id(s: &str) -> Option<u64> {
     match s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
         Some(hex) => u64::from_str_radix(hex, 16).ok(),
         None => s.parse::<u64>().ok(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn explorer_url_validation() {
+        for ok in ["https://etherscan.io", "https://basescan.org/", "https://explorer.example.com/path", "https://8.8.8.8", "auto", ""] {
+            assert!(validate_network_explorer(ok).is_ok(), "{ok}");
+        }
+        for bad in [
+            "http://etherscan.io",           // not https
+            "javascript:alert(1)",           // not a URL
+            "ftp://etherscan.io",
+            "https://localhost",             // loopback names
+            "https://app.localhost",
+            "https://127.0.0.1",             // loopback / private / link-local IPs
+            "https://[::1]",
+            "https://10.0.0.1",
+            "https://192.168.1.1:8080",
+            "https://172.16.0.5",
+            "https://169.254.169.254",
+            "https://100.64.0.1",
+            "https://[fe80::1]",
+            "https://[fd00::1]",
+            "https://[::ffff:192.168.0.1]",
+            "https://0x7f000001",            // numeric IP spellings
+            "https://2130706433",
+            "https://10.1",
+            "https://router",                // single label
+            "https://printer.local",         // internal-only suffixes
+            "https://git.corp",
+            "https://nas.home.arpa",
+            "https://svc.internal",
+            "https://etherscan.io@evil.example", // userinfo
+            "https://",
+        ] {
+            assert!(validate_network_explorer(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn check_refuses_a_bad_explorer_and_resolution_ignores_a_stored_one() {
+        let mut n = Network { kind: "evm".into(), chain_id: "1".into(), block_explorer: "http://10.0.0.1".into(), ..Network::default() };
+        assert!(n.check().is_err());
+        // A row stored before the gate: the link falls back to the registry.
+        let legacy = Network { kind: "evm".into(), chain_id: "1".into(), block_explorer: "https://192.168.0.1".into(), ..Network::default() };
+        assert!(!legacy.resolved_block_explorer().contains("192.168"));
+        let fine = Network { kind: "evm".into(), chain_id: "1".into(), block_explorer: "https://etherscan.io".into(), ..Network::default() };
+        assert_eq!(fine.resolved_block_explorer(), "https://etherscan.io");
+    }
+
+    #[test]
+    fn update_resets_a_legacy_bad_explorer() {
+        let env = Env::init_memory().unwrap();
+        init(&env).unwrap();
+        let mut n = create(&env, Network { kind: "evm".into(), chain_id: "8453".into(), ..Network::default() }).unwrap();
+        n.block_explorer = "http://192.168.0.1".into(); // as if stored before the gate
+        save(&env, &n).unwrap();
+        let u = update(&env, &n.id, &serde_json::json!({ "Name": "Base (renamed)" })).unwrap();
+        assert_eq!(u.block_explorer, "auto");
+        assert_eq!(u.name, "Base (renamed)");
     }
 }
