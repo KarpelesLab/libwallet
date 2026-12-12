@@ -52,6 +52,10 @@ const CONNECT = [
     // wss://<host>. Nothing in the code pins the domain, so if the backend
     // ever hands out another one, Spot breaks in the page until it's listed
     // here and in the CSP.
+    // Because a g-dns.net name encodes an arbitrary IP, this wildcard admits
+    // any IP: the real boundary is the relays' TLS certificate key, not the
+    // host list. The fix is a fixed browser-facing relay hostname on the
+    // Spot side (raised with the Spot team); then pin it here and in the CSP.
     why: 'Spot relays (MPC committee, RemoteKey): the hosts Spot:connect returns, all <base32 ip>.g-dns.net names',
     wasm: ['Spot:connect'],
   },

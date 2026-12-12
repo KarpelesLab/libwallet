@@ -4,7 +4,10 @@
 <!-- CSP: no inline/foreign script (wasm needs only 'wasm-unsafe-eval');
      connect-src lists only the hosts the wallet uses (all from the wasm):
      chain RPC (rpc.modchain.net), the backend (www.atonline.com), Spot
-     relays (*.g-dns.net), the Ledger manager. web/tools/check-csp.mjs keeps
+     relays (*.g-dns.net), the Ledger manager. Caveat: g-dns.net names encode
+     an IP (<base32 ip>.g-dns.net), so *.g-dns.net admits any IP; what limits
+     it is TLS (a valid cert for that name), not this list. See
+     docs/wallet-security-framework.md (WSC 1.3). web/tools/check-csp.mjs keeps
      this list and the code in step: change them together. A host not listed
      (e.g. a custom RPC) is blocked by design.
      'unsafe-inline' in style-src only covers the static style="" attributes.
