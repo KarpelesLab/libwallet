@@ -79,6 +79,7 @@ const NOT_FETCHED_BY_WEB = {
   'https://api.shasta.trongrid.io': 'Tron Shasta testnet: not seeded, the web wallet has no Tron UI',
   'https://gateway.liquify.com': 'THORChain node (cross-chain swaps): no swap UI in the web wallet',
   'https://wallet.monaparty.me': 'Counterparty / Monacoin API: not in the web wallet',
+  'wss://relay.walletconnect.org': 'WalletConnect relay (walletconnect.rs DEFAULT_RELAY_URL): WalletConnect is native-only (the walletconnect/wcmanager modules and WalletConnect:* handlers are cfg(not(wasm32)))',
 };
 
 const errors = [];
