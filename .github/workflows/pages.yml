@@ -80,6 +80,9 @@ jobs:
       - name: Check the wallet CSP's connect-src against the hosts the code uses
         run: node web/tools/check-csp.mjs web/pkg
 
+      - name: Check the key tool's EVM hosts and CSP against the built chain registry
+        run: node web/tools/check-keytool-hosts.mjs web/pkg
+
       - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@v3
         with:
