@@ -61,8 +61,8 @@ Counts:
 
 | | A | B | C | D | N/A | Total |
 |---|---|---|---|---|---|---|
-| WSR / WSB checks | 10 | 14 | 4 | 6 | 0 | 34 |
-| WSC controls | 15 | 13 | 8 | 11 | 3 | 50 |
+| WSR / WSB checks | 10 | 16 | 4 | 4 | 0 | 34 |
+| WSC controls | 15 | 18 | 8 | 6 | 3 | 50 |
 
 The WSB tests and the WSR checks carry the same IDs and test the same thing
 (`WSB-PERM-001` is `WSR-PERM-001.v1`), so one table covers both. Where the WSR
@@ -123,10 +123,10 @@ time, so nothing is signed without the user unlocking a share.
 | VERI-006 | Clear message signing dialog | **B** | `messageText` carries the full text (`web3.rs:1012`); for typed data, the payload shown is reduced to what is actually signed: keys the types don't declare are dropped (`web3.rs:747`, test `sign_typed_data_prompts_with_declared_fields_only`, `web3.rs:1352`), and well-known messages get `typedDataSummary` (VERI-004); sign-in messages get `siweFields` (PERM-001). | Show the whole message, scrollable, never truncated; for EIP-712 show the full `domain` including `verifyingContract` and `chainId`, and the summary when present. |
 | VERI-007 | Mandatory message review | **C** | – | Keep the sign button disabled until the user has scrolled to the end. |
 | THRE-001 | Trusted dApp detection | **D** | No curated list of known dApp origins. See [G6](#g6-dapp-origin-checks-trusted-homograph-phishing). | Until G6: maintain your own list of trusted origins and badge them in the connect dialog. |
-| THRE-002 | Malicious and poisoned address detection | **D** | No denylist and no lookalike check against contacts or past recipients. See [G5](#g5-recipient-checks-first-time-lookalike-denylist). | Until G5: compare the recipient with `Contact` entries and past `Transaction` recipients (same first/last 4 hex characters but different address ⇒ block), and check a denylist of your choice. |
+| THRE-002 | Malicious and poisoned address detection | **B** | `Recipient:check {Address, Chain?, Network?, Account?}` (`rust/src/recipient.rs`, `rust/src/handlers/recipient.rs`) returns `lookalikes`: contacts, own accounts or past recipients whose address body shares ≥ 3 leading and ≥ 3 trailing characters (≥ 7 in total; first 4 + last 4 and its variants), case-insensitive, but is a different address; and `denylisted` against a host-managed list (`Recipient:setDenylist {Addresses, Append?}`, kept in the DB config table). EVM, Bitcoin family, Solana, Tron. `Transaction:simulate` adds `recipient_lookalike` (warn) and `recipient_denylisted` (block) for the payee. Tests: `lookalike_true_positives`, `lookalike_near_misses_are_not_flagged` (`recipient.rs`), `denylist_replace_append_and_match`, `simulate_hook_appends_recipient_warnings` (`handlers/recipient.rs`). | Feed the denylist from a source you trust (`Recipient:setDenylist`) and keep it fresh. Refuse to send to a denylisted address; on a lookalike, show both addresses in full and require an explicit acknowledgement. |
 | THRE-003 | Phishing dApp detection | **D** | No phishing-domain check. See [G6](#g6-dapp-origin-checks-trusted-homograph-phishing). | Until G6: check the page origin against a phishing list (e.g. MetaMask's `eth-phishing-detect`) before loading it and before showing a connect prompt. |
 | THRE-004 | dApp access disclosure dialog | **C** | `ConnectRequest` carries the origin and the accounts that may be shared. | In the connect dialog, state that the site will see the selected addresses, their balances and activity, and will be able to request signatures and transactions. |
-| THRE-005 | Unknown address detection | **D** | The data exists (`Contact`, `Transaction` lists) but there is no "is this recipient new?" API or warning. See [G5](#g5-recipient-checks-first-time-lookalike-denylist). | Until G5: warn when the recipient is neither a contact nor a past recipient. |
+| THRE-005 | Unknown address detection | **B** | `Recipient:check` returns `isContact` (+ `contact`), `isOwnAccount`, `sentCount` / `sentBefore` / `lastSent` and `firstTime`; `Transaction:simulate` adds a `recipient_first_time` (info) warning. Past sends come from the stored `Transaction` rows (`Transaction:signAndSend` and `Transaction:backfill`; ERC-20 payees read from the calldata). Not covered: sends made with `Account:signAndSendTransaction` (no row is stored), Solana SPL sends (the row holds the token account), and the browser build, which has no `Transaction` table (`historyCovered: false`). Tests: `contact_lookalike_and_first_time`, `past_sends_count_and_lookalike` (`handlers/recipient.rs`). | Show the first-time notice on the confirm screen; if you send through `Account:signAndSendTransaction` or keep history elsewhere, add your own "sent before" signal. |
 | THRE-006 | Full dApp URL display | **B** | `req.host` is the full `scheme://host[:port]` of the requesting frame, never reduced to a parent domain (`web3.rs:835`). | Show the full origin (scheme, every subdomain, port), never truncated or ellipsised. For WalletConnect, label the dApp's self-reported URL as unverified. |
 | THRE-007 | Malicious or spam token filtering | **A** | By design: libwallet never auto-discovers tokens or NFTs. The token list is the curated registry (`rust/src/curated.rs`) plus tokens the user adds; the `Nft` table is never filled from an indexer. Airdropped spam never appears. | If you add an indexer, hide unknown assets by default. |
 | PHYS-001 | Clipboard seed phrase leak prevention | **C** | Mnemonics reach the app only through `Wallet:generateMnemonic` and the export endpoints. | Warn before copying a secret, clear the clipboard after a short delay, and block screenshots on the secret screens (Android `FLAG_SECURE`, iOS secure text field / capture detection). |
@@ -160,11 +160,11 @@ time, so nothing is signed without the user unlocking a share.
 | 4.2 | Disclose read access + signature requests | **C** | See THRE-004. | Connect dialog copy. |
 | 4.3 | Unknown vs official dApp | **D** | See THRE-001, [G6](#g6-dapp-origin-checks-trusted-homograph-phishing). | – |
 | 4.4 | Block known phishing dApps | **D** | See THRE-003, [G6](#g6-dapp-origin-checks-trusted-homograph-phishing). | – |
-| 4.5 | Unknown vs well-known address | **D** | See THRE-005, [G5](#g5-recipient-checks-first-time-lookalike-denylist). `Contracts:lookup` labels curated contracts. | Show contract labels. |
-| 4.6 | Block known scam addresses | **D** | See THRE-002, [G5](#g5-recipient-checks-first-time-lookalike-denylist). | – |
-| 4.7 | First-time address warning | **D** | See THRE-005, [G5](#g5-recipient-checks-first-time-lookalike-denylist). | – |
+| 4.5 | Unknown vs well-known address | **B** | See THRE-005 (`Recipient:check`). `Contracts:lookup` labels curated contracts. | Show contract labels and the contact name. |
+| 4.6 | Block known scam addresses | **B** | See THRE-002: `Recipient:setDenylist`, `denylisted`, `recipient_denylisted` (block). libwallet ships no list. | Load a denylist; refuse the send. |
+| 4.7 | First-time address warning | **B** | See THRE-005: `firstTime`, `recipient_first_time`. | Show the warning. |
 | 4.8 | List connected dApps, revoke | **B** | See PERM-004. | Connected-sites screen. |
-| 4.9 | Show ENS name of destination | **D** | `Names:resolve` does name → address only (`rust/src/handlers/names.rs`, with homograph refusal, `rust/src/names.rs:90`); no reverse lookup. See [G10](#g10-reverse-name-lookup). | Show the name the user typed next to the resolved address. |
+| 4.9 | Show ENS name of destination | **B** | `Names:resolve` (name → address, homograph refusal in `rust/src/names.rs`) and `Names:reverse {Address, Chain?, RPC?}` (`rust/src/handlers/names.rs`, `names::reverse_ens` / `reverse_sns`): the ENS primary name, or the SNS primary domain for Solana, returned only when it resolves forward to the same address (`status: verified`); a reverse record that does not is `unverified` and its name is withheld. Native builds only. Tests: `reverse_ens_returns_a_forward_verified_name`, `reverse_ens_rejects_a_spoofed_reverse_record` (`handlers/names.rs`), `reverse_sns_returns_a_forward_verified_primary`, `reverse_sns_rejects_a_stale_or_spoofed_primary` (`names.rs`). | Show the name the user typed, or the verified reverse name, next to the full address. |
 | 4.10 | Friendly tx details (contract, function, spender, amount, gas) | **B** | See VERI-003 / VERI-005. | Render `decodedMethod`, `decodedArgs`, effects, fee. |
 | 4.11 | Show EIP-712 domain + only the signed struct | **B** | Declared-only reduction is enforced (`web3.rs:688`); domain is in the typed data. | Display `domain` and the primary struct. |
 | 4.12 | Separate dApp-sourced from wallet info | **C** | The WebView path passes no dApp-chosen title, only the origin. WalletConnect metadata (`name`, `url`, `icons`) is dApp-supplied. | Frame dApp-supplied strings visually, cap their length, never let them sit where wallet text goes. |
@@ -253,6 +253,11 @@ libwallet request to use. "Dart" refers to `LibwalletClient`.
    For approvals show token, spender (label via `Contracts:lookup`), amount
    in token units, and the `erc20_approve_unlimited` /
    `set_approval_for_all` warnings prominently (VERI-005).
+   For your own send screen, call `Recipient:check` (Dart
+   `client.recipients.check`) on the recipient: block a `denylisted` one,
+   show `lookalikes` with both addresses in full and an explicit
+   acknowledgement, show a first-time notice, and show the contact name or
+   the verified `Names:reverse` name (THRE-002, THRE-005, WSC 4.5–4.7, 4.9).
 10. **Explorer links** on addresses, contracts and hashes, from
     `Network.ResolvedBlockExplorer` and `Transaction.url` (VERI-002, WSC 4.16).
 11. **Full values**: every shortened address and rounded amount can be shown
@@ -303,24 +308,6 @@ Covers the data side of VERI-003, VERI-005, VERI-006, WSC 4.10/4.11.
 Files: `rust/src/handlers/web3.rs` (value builders), new
 `rust/src/handlers/web3_enrich.rs`.
 
-### G5. Recipient checks: first-time, lookalike, denylist
-
-Add `Recipient:check {Account, Network, Address}` returning:
-
-- whether the address is a contact (and its name);
-- how many times the account sent to it;
-- `firstTime`;
-- `lookalikes`: contacts or past recipients with the same first and last
-  4 hex characters but a different address (address poisoning);
-- `denylisted`, against a host-managed list
-  (`Recipient:setDenylist {Addresses}`).
-
-Surface the same results as `Transaction:simulate` warnings:
-`recipient_first_time` (info), `recipient_lookalike` and
-`recipient_denylisted` (block). THRE-002, THRE-005, WSC 4.5–4.7.
-Files: new `rust/src/recipient.rs`, new `rust/src/handlers/recipient.rs`,
-the route in `rust/src/handlers/mod.rs`, new
-`dart/lib/src/api/recipient_api.dart`.
 
 ### G6. dApp origin checks: trusted, homograph, phishing
 
@@ -379,13 +366,6 @@ breaking change for hosts that accept weak passwords.
 Files: new `rust/src/password_policy.rs` with its list, `rust/src/keystore.rs`,
 `rust/src/vault/mod.rs` (`check_secret`), `rust/src/vault/session.rs`
 (throttle), `rust/src/walletcore.rs` (`encrypt`).
-
-### G10. Reverse name lookup
-
-Add `Names:reverse {Address, Network}`: the ENS primary name, only when its
-forward resolution matches the address (SNS reverse for Solana). WSC 4.9.
-Files: `rust/src/names.rs`, `rust/src/handlers/names.rs`,
-`dart/lib/src/api/name_api.dart`.
 
 ### G11. Provider events: chainChanged and disconnect
 
@@ -469,7 +449,7 @@ it yet. Against what does apply:
 | Seed obfuscation (WSC 4.19) | Partial: blurred at onboarding, plain text in the settings reveal (`app.js:1377`). |
 | Clipboard (PHYS-001) | **Missing**: copy buttons for phrase and key with no warning and no clearing (`app.js:1360`, `1384`, `1450`). |
 | EIP-55 (VERI-001, WSC 5.3/5.4) | Done: the send form checks the recipient with `Address:validate` and refuses a bad checksum (`app.js:1163`); an address without a checksum adds a line to the confirm sheet (`app.js:1222`). The wasm signer `walletcore::sign_evm_tx` builds through `evm::build_unsigned`. |
-| Unknown / poisoned recipient (THRE-002/005) | Missing (no contacts or history). |
+| Unknown / poisoned recipient (THRE-002/005) | Partial: the confirm screen calls `Recipient:check` (`confirmSend` in `app.js`): a denylisted recipient blocks the send, a lookalike needs an explicit acknowledgement, and a first-time notice is shown. With no contacts or history in the web wallet, lookalikes are only found against its own accounts and every recipient reads as first-time. |
 | Explorer links (VERI-002) | Partial: tx hash link after broadcast only (`app.js:1260`). |
 | Full values (WSC 4.20) | Partial: the recipient on the confirm screen is shortened and cannot be expanded (`app.js:1207`); balances cut to 8 decimals. |
 | Simulation (VERI-003) | Partial: EVM revert check and gas estimate for native sends (`app.js:1213`). |
@@ -551,7 +531,9 @@ What to expect from libwallet itself:
   core whatever the app does.
 - PERM-001 is refused by the core; VERI-004 depends on the app showing
   `typedDataSummary`.
-- THRE-001/002/003/005 will show gaps G6 and G5 unless the app covers them.
+- THRE-001/003 will show gap G6 unless the app covers them. THRE-002/005
+  pass only if the app shows the `Recipient:check` / `Transaction:simulate`
+  recipient warnings and loads a denylist.
 
 ### A reproducible harness (not built yet)
 
