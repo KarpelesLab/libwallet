@@ -74,10 +74,26 @@ first, doubling each time, capped at 30–60 s. They go on until one
 succeeds or `stop()` is called; `stop()` cancels a pending or in-flight
 attempt at once. A connection that stays up 30 s resets the count.
 
-libwallet notices a drop when the relay closes the socket or a read or
-write fails. A connection that silently stops carrying traffic (no
-close, no error) is not detected yet; a host that sees no relay traffic
-for a long time can still `stop()` / `start()`.
+libwallet notices a drop when the relay closes the socket, a read or
+write fails, or the connection goes silent. A connection can die without
+either side being told (a half-open TCP connection after a network
+change, a NAT mapping that timed out): to catch that, libwallet sends
+the relay a WebSocket ping every 30 s, and a connection that receives
+nothing at all, not even a pong, for 60 s is treated as dropped and
+reconnected like a closed one (`reconnecting`, then `connected`). The
+relay's own pings are answered. Both times can be set on `start()`:
+
+```dart
+await client.walletConnect.start(
+  projectId: projectId,
+  pingInterval: const Duration(seconds: 20), // default 30 s; zero turns it off
+  pingTimeout: const Duration(seconds: 45),  // default twice the interval
+);
+```
+
+The timeout must be longer than the interval. A shorter interval notices
+a dead connection sooner, at the cost of a little traffic (a ping is a
+few bytes) and of waking the radio more often on a phone.
 
 The state arrives as `wc:connection` events, as
 `client.walletConnectConnection`:

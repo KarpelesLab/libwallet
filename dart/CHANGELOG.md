@@ -50,6 +50,14 @@
   mainnet address (testnet, Litecoin, Bitcoin Cash, malformed) before
   signing, the change address even when no change output is made.
 
+- **(new) WalletConnect notices a silently dead relay connection.**
+  libwallet pings the relay every 30 s; a connection that receives
+  nothing, not even a pong, for 60 s (half-open TCP, an expired NAT
+  mapping) is treated as dropped and reconnected, with the usual
+  `wc:connection` `reconnecting` / `connected` events. It used to stay
+  up and deliver nothing. `walletConnect.start(...)` gains
+  `pingInterval` (`Duration.zero` turns it off) and `pingTimeout`
+  (default twice the interval). The relay's own pings are answered.
 - **(new) WalletConnect reconnects to the relay by itself.** When the
   relay drops the connection, libwallet dials again with jittered
   exponential backoff (0.5–1 s, doubling, capped at 30–60 s), signs a

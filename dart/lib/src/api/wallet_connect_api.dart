@@ -59,6 +59,16 @@ class WalletConnectApi {
   /// minute), signing a fresh auth token and resubscribing every session
   /// on each new connection. `client.walletConnectConnection` reports it.
   ///
+  /// [pingInterval] (default 30 s) is how often libwallet pings the relay
+  /// to keep the connection alive. A connection that receives nothing at
+  /// all, not even a pong, for [pingTimeout] (default twice the interval)
+  /// is treated as dropped and reconnected like a closed one: that is how a
+  /// silently dead connection (half-open TCP, an expired NAT mapping) is
+  /// noticed. [pingTimeout] must be longer than [pingInterval]. Both are
+  /// rounded up to whole seconds; an interval of up to an hour, a timeout
+  /// of up to two.
+  /// `Duration.zero` as [pingInterval] turns pings and idle detection off.
+  ///
   /// Returns the relay client id (a `did:key`), or null when the connection
   /// is unauthenticated. A second call after a successful start returns an
   /// error. Native only: the web build has no WalletConnect relay.
@@ -66,14 +76,21 @@ class WalletConnectApi {
     required String projectId,
     String? relayUrl,
     bool rotateClientId = false,
+    Duration? pingInterval,
+    Duration? pingTimeout,
   }) async {
     final data = await _conn.request('WalletConnect:start', 'POST', {
       'ProjectId': projectId,
       if (relayUrl != null) 'RelayUrl': relayUrl,
       if (rotateClientId) 'RotateClientId': true,
+      if (pingInterval != null) 'PingIntervalSecs': _wholeSeconds(pingInterval),
+      if (pingTimeout != null) 'PingTimeoutSecs': _wholeSeconds(pingTimeout),
     });
     return data is Map ? data['clientId'] as String? : null;
   }
+
+  static int _wholeSeconds(Duration d) =>
+      d.isNegative ? -1 : (d.inMicroseconds + 999999) ~/ 1000000;
 
   /// Close the relay connection. In-flight proposals/requests are dropped,
   /// and a reconnection in progress is cancelled.
