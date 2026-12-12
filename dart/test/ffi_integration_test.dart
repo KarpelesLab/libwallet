@@ -786,12 +786,10 @@ void main() {
       }
     });
 
-    // DIVERGENCE FROM GO: Go's handler returns "not implemented" and leaves
-    // Counterparty composition to the dApp. The Rust port composes the send
-    // server-side (rust/src/counterparty.rs), so the method validates its
-    // parameters instead. Composing needs a live Counterparty node, so what is
-    // exercised here is that parameter contract — every check below runs before
-    // any connected-account lookup or network call.
+    // mpurse_sendAsset is refused with 4200 for a connected origin (as Go's
+    // "not implemented"): the dApp composes the Counterparty transaction.
+    // Its parameter checks still answer first, before any connected-account
+    // lookup or network call; that contract is what is exercised here.
     test('mpurse_sendAsset validates its parameters', () async {
       Future<void> expectRejected(List<Object> params, Matcher message) async {
         try {

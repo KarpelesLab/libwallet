@@ -19,6 +19,14 @@
   wallet's sends and the KeyTool alike. A Dogecoin or Litecoin send that
   used to make a small change output now pays it as fee.
 
+- **(change) `mpurse_sendAsset` is refused with EIP-1193 4200.** It used
+  to compose the send through a Counterparty server and raise a
+  `TransactionSignRequest` that could never be approved ("unknown
+  transaction_sign method"). It now answers 4200 before any prompt or
+  network call, once its parameters and the origin's connection are
+  checked: the asset, quantity and recipient a Counterparty server encodes
+  sit in an obfuscated OP_RETURN the prompt cannot show. dApps compose the
+  transaction and call `signRawTransaction`.
 - **(change) Phishing denylist; dApp origin checks.** New
   `web3.setPhishingList(config)` loads (or, with null, clears) a phishing
   denylist in MetaMask's `eth-phishing-detect` format (`blacklist`,

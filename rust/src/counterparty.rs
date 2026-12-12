@@ -1,12 +1,12 @@
-//! Counterparty asset-transfer composition for the Mpurse (Monacoin) web3
-//! provider — the compose step behind `mpurse_sendAsset`.
+//! Counterparty asset-transfer composition (`create_send`) for the Mpurse
+//! (Monacoin) web3 provider.
 //!
-//! DIVERGENCE FROM GO: the Go build deliberately returns "mpurse_sendAsset is
-//! not implemented" (`wltbase/web3.go`) because composing a Counterparty send
-//! requires an external Counterparty server. This module adds that step by
-//! calling the canonical counterparty-lib JSON-RPC `create_send` method, which
-//! returns an unsigned transaction hex the caller then signs (the
-//! `mpurse_signRawTransaction` bitcoin path) and broadcasts.
+//! NOT WIRED UP: `mpurse_sendAsset` refuses with 4200 before calling this (see
+//! `handlers::web3::mpurse_send_asset`), as Go's build answered "not
+//! implemented". The unsigned transaction a Counterparty server returns
+//! carries the asset, quantity and recipient in an ARC4-obfuscated OP_RETURN
+//! the wallet does not decode, so it could not show the user what they would
+//! be signing. The helper stays as a public building block.
 //!
 //! CAVEAT: the endpoint and its exact request/response contract are NOT
 //! exercised against a live Counterparty node anywhere in this repo. `create_send`

@@ -250,3 +250,135 @@ fn connect_approve_links_site_and_returns_account() {
     LibwalletDestroy(h);
     drop(unsafe { Box::from_raw(eud) });
 }
+
+/// A secp256k1 wallet with one bitcoin account on the current (bitcoin)
+/// network, connected to `site`. Simulation is off so no prompt contacts the
+/// network's real node. Returns (account id, wallet key ids).
+fn bitcoin_account_connected(h: usize, site: &str) -> (String, Vec<String>) {
+    let w = request(
+        h,
+        r#"{"path":"Wallet","verb":"POST","params":{"Name":"BTC","Curve":"secp256k1","Keys":[
+            {"Type":"Password","Key":"passwordone"},
+            {"Type":"Password","Key":"passwordtwo"},
+            {"Type":"Password","Key":"passwordthree"}]}}"#,
+    );
+    let wallet_id = w["data"]["Id"].as_str().unwrap().to_string();
+    let wk: Vec<String> = (0..3).map(|i| w["data"]["Keys"][i]["Id"].as_str().unwrap().to_string()).collect();
+    request(h, r#"{"path":"Network:setCurrent","params":{"Id":"bitcoin.bitcoin"}}"#);
+    let off = request(h, r#"{"path":"Web3:setSimulationTimeout","params":{"Ms":0}}"#);
+    assert_eq!(off["result"], "success", "{off}");
+    let a = request(
+        h,
+        &format!(r#"{{"path":"Account","verb":"POST","params":{{"Wallet":"{wallet_id}","Type":"bitcoin","Index":0}}}}"#),
+    );
+    let account_id = a["data"]["Id"].as_str().unwrap().to_string();
+    let c = request(
+        h,
+        &format!(r#"{{"path":"Web3/Connection","verb":"POST","params":{{"Host":"{site}","Account":"{account_id}"}}}}"#),
+    );
+    assert_eq!(c["result"], "success", "{c}");
+    (account_id, wk)
+}
+
+/// A local listener standing in for a Counterparty / chain RPC node: counts
+/// the connections it receives, answering none.
+fn counting_listener() -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = hits.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            counter.fetch_add(1, Ordering::SeqCst);
+            drop(stream);
+        }
+    });
+    (url, hits)
+}
+
+/// `mpurse_sendAsset` is refused with 4200 before any prompt or network call
+/// (the Counterparty transaction a server composes cannot be shown to the
+/// user, so it is never signed): a connected origin with valid params gets
+/// 4200, no `request` event is raised, and the Counterparty / RPC endpoints it
+/// was handed are never contacted. The per-origin and parameter checks still
+/// answer first.
+#[test]
+fn mpurse_send_asset_refused_before_prompt() {
+    let h = new_env();
+    let (erx, eud) = hook_events(h);
+    let site = "https://mona.example.com";
+    bitcoin_account_connected(h, site);
+    let (mock, hits) = counting_listener();
+
+    let call = |origin: &str, params: &str| {
+        request(
+            h,
+            &format!(
+                r#"{{"path":"Web3:request","params":{{"origin":"{origin}","RPC":"{mock}","CounterpartyRPC":"{mock}","query":{{"method":"mpurse_sendAsset","params":{params}}}}}}}"#
+            ),
+        )
+    };
+    let send = r#"[{"to":"bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4","asset":"XCP","amount":"100000000","memoType":"plain","memoValue":"hi"}]"#;
+
+    let refused = call(site, send);
+    assert_eq!(refused["result"], "error", "{refused}");
+    assert_eq!(refused["code"], 4200, "{refused}");
+    assert!(refused["error"].as_str().unwrap_or_default().contains("mpurse_signRawTransaction"), "{refused}");
+
+    // An origin with no connection is told so, as for the other mpurse methods.
+    let unconnected = call("https://other.example.com", send);
+    assert_eq!(unconnected["result"], "error", "{unconnected}");
+    assert!(unconnected["error"].as_str().unwrap_or_default().contains("no account connected"), "{unconnected}");
+
+    // Malformed params are still refused by the parameter checks.
+    let bad = call(site, r#"[{"to":"x","asset":"XCP","amount":"1.5"}]"#);
+    assert_eq!(bad["result"], "error", "{bad}");
+    assert!(bad["error"].as_str().unwrap_or_default().contains("'amount'"), "{bad}");
+
+    // No prompt was raised and no server was contacted.
+    std::thread::sleep(Duration::from_millis(200));
+    while let Ok(ev) = erx.try_recv() {
+        let v: serde_json::Value = serde_json::from_str(&ev).unwrap();
+        assert_ne!(v["event"], "request", "a prompt was raised: {v}");
+    }
+    assert_eq!(hits.load(Ordering::SeqCst), 0, "the Counterparty / RPC mock was contacted");
+
+    LibwalletDestroy(h);
+    drop(unsafe { Box::from_raw(eud) });
+}
+
+/// `mpurse_signRawTransaction` → `Request:reject`: the parked provider call
+/// fails with 4001 and the RPC node is never asked for the account's UTXOs.
+/// (The approve path is `web3_mpurse_sign_raw_transaction` in ffi_roundtrip.)
+#[test]
+fn mpurse_sign_raw_transaction_reject() {
+    let h = new_env();
+    let (erx, eud) = hook_events(h);
+    let site = "https://mona.example.com";
+    bitcoin_account_connected(h, site);
+    let (mock, hits) = counting_listener();
+
+    let raw = "02000000011111111111111111111111111111111111111111111111111111111111111111\
+        0000000000fdffffff0180f0fa02000000000000000000";
+    let (rx, ud) = dispatch(
+        h,
+        &format!(
+            r#"{{"path":"Web3:request","params":{{"origin":"{site}","RPC":"{mock}","query":{{"method":"mpurse_signRawTransaction","params":["{raw}"]}}}}}}"#
+        ),
+    );
+    let id = wait_for_request_id(&erx);
+
+    let rejected = request(h, &format!(r#"{{"path":"Request:reject","params":{{"Id":"{id}"}}}}"#));
+    assert_eq!(rejected["result"], "success", "{rejected}");
+    assert_eq!(rejected["data"]["Status"], "rejected");
+
+    let done = rx.recv_timeout(Duration::from_secs(10)).expect("mpurse_signRawTransaction returned");
+    let done: serde_json::Value = serde_json::from_str(&done).unwrap();
+    assert_eq!(done["result"], "error", "{done}");
+    assert_eq!(done["code"], 4001, "{done}");
+    drop(unsafe { Box::from_raw(ud) });
+    assert_eq!(hits.load(Ordering::SeqCst), 0, "a rejected request must not reach the node");
+
+    LibwalletDestroy(h);
+    drop(unsafe { Box::from_raw(eud) });
+}

@@ -57,8 +57,9 @@ class Web3Api {
   ///   announce. Solana mainnet + devnet.
   /// - **`window.mpurse`** — Monacoin (https://github.com/tadajam/mpurse).
   ///   `getAddress`, `signMessage`, `signRawTransaction`,
-  ///   `sendRawTransaction` all work; `sendAsset` requires external
-  ///   Counterparty construction and returns an error.
+  ///   `sendRawTransaction` all work; `sendAsset` is refused with EIP-1193
+  ///   4200 (the dApp composes the Counterparty transaction and signs it
+  ///   with `signRawTransaction`).
   ///
   /// For the full wiring walkthrough (outbound RPC bridge, inbound event
   /// relay, approval UI, on-navigation re-injection, testing against real

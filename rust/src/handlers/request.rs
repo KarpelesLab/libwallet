@@ -419,6 +419,9 @@ fn approve_transaction_sign(env: &Env, req: &Request, params: &Value) -> Result<
         "solana_signTransaction" => (approve_solana_sign_tx(env, req, params, false)?, None),
         "solana_signAndSendTransaction" => (approve_solana_sign_tx(env, req, params, true)?, None),
         "mpurse_signRawTransaction" => (approve_mpurse_sign_raw_tx(env, req, params)?, None),
+        // `mpurse_sendAsset` is refused before it can raise a prompt (see
+        // `web3::mpurse_send_asset`); a row carrying it can only be rejected.
+        "mpurse_sendAsset" => return Err(ApiError::new(4200, "mpurse_sendAsset is not supported; reject this request")),
         other => return Err(ApiError::new(400, format!("unknown transaction_sign method {other}"))),
     };
 

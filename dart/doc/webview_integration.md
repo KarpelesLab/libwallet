@@ -498,8 +498,13 @@ for a wallet before that may report "no wallet" until it is reloaded.
   signAndSendTransaction). dApps that depend on advanced features
   (e.g. `solana:signIn`) will need additions — open an issue.
 - **mpurse_signRawTransaction is strict.** Every input must belong to
-  the connected account. Counterparty / monacoin asset txs work out of
-  the box; arbitrary multi-party co-sign flows don't.
+  the connected account. Counterparty / monacoin asset txs the dApp
+  composes work out of the box; arbitrary multi-party co-sign flows don't.
+- **mpurse_sendAsset is refused (4200).** The wallet does not compose
+  Counterparty transactions: the asset, quantity and recipient a
+  Counterparty server writes are hidden in an obfuscated OP_RETURN the
+  prompt could not show. Compose the send in the dApp and use
+  `signRawTransaction`. No prompt is raised.
 
 ## End-to-end minimal example
 
