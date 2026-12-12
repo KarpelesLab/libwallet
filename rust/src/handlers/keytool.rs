@@ -41,6 +41,7 @@ pub async fn route(action: &str, params: &Value) -> ApiResult {
         "evmSign" => Box::pin(super::keytool_evm::sign(params)).await,
         "evmPrepare" => Box::pin(super::keytool_evm::prepare(params)).await,
         "evmAttachSignature" => super::keytool_evm::attach_signature(params),
+        "evmSignAuthorization" => super::keytool_evm::sign_authorization(params),
         "evmPreview" => super::keytool_evm::preview(params),
         "evmFill" => Box::pin(super::keytool_evm::fill(params)).await,
         "evmBroadcast" => Box::pin(super::keytool_evm::broadcast(params)).await,

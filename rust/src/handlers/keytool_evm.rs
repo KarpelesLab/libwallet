@@ -2,7 +2,8 @@
 //! over the engine in [`crate::txbuild::evm`].
 //!
 //! Offline unless asked: `evmSign`, `evmPrepare`, `evmAttachSignature`,
-//! `evmPreview` and `evmDefaultRpc` never touch the network; `evmFill`,
+//! `evmSignAuthorization`, `evmPreview` and `evmDefaultRpc` never touch the
+//! network; `evmFill`,
 //! `evmBroadcast`, `evmBalance`, `evmBlockNumber` and the `Fill` /
 //! `Broadcast` flags do, at the caller's `Rpc` or the chain registry's
 //! public endpoint.
@@ -17,13 +18,12 @@
 //! `evmAttachSignature` puts that signer's signature on it, checking that it
 //! recovers to the key's address.
 
-use outscript::evmtx::EvmTx;
 use serde_json::{json, Value};
 
 use super::keytool::{bad, opt, session, text};
 use super::{ApiError, ApiResult};
 use crate::keytool::Session;
-use crate::txbuild::evm::{self as engine, online, units, EvmTxSpec, PreviewOptions, Quantity};
+use crate::txbuild::evm::{self as engine, online, units, AuthorizationSpec, BlobSidecarSpec, EvmTxSpec, PreviewOptions, Quantity, SignOptions};
 
 fn net(e: String) -> ApiError {
     ApiError::new(502, e)
@@ -95,9 +95,39 @@ fn bind_key(params: &Value, spec: &mut EvmTxSpec) -> Result<Option<String>, ApiE
         }
         spec.key = id;
         spec.from = Some(address.clone());
+        bind_authorities(params, spec)?;
         return Ok(Some(address));
     }
+    if has_session(params) {
+        bind_authorities(params, spec)?;
+    }
     Ok(spec.from.clone())
+}
+
+/// With a session, name each `authorizationList` entry's `key` by its
+/// KeyTool id and set its `authority` to the key's address (refusing an
+/// `authority` that is another address).
+fn bind_authorities(params: &Value, spec: &mut EvmTxSpec) -> Result<(), ApiError> {
+    for (i, a) in spec.authorization_list.iter_mut().enumerate() {
+        let Some(name) = a.key.clone() else { continue };
+        let (id, address) = session(params, |s| resolve(s, &name))?;
+        if let Some(want) = &a.authority {
+            if !want.eq_ignore_ascii_case(&address) {
+                return Err(bad(format!("authorizationList[{i}]: key {id} is {address}, not the expected authority {want}")));
+            }
+        }
+        a.key = Some(id);
+        a.authority = Some(address);
+    }
+    Ok(())
+}
+
+/// `BlobSidecar`: a blob transaction's blobs, commitments and proofs.
+fn sidecar_param(params: &Value) -> Result<Option<BlobSidecarSpec>, ApiError> {
+    match params.get("BlobSidecar") {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => serde_json::from_value(v.clone()).map(Some).map_err(|e| bad(format!("BlobSidecar: {e}"))),
+    }
 }
 
 fn preview_options(params: &Value, balance: Option<Quantity>) -> Result<PreviewOptions, ApiError> {
@@ -118,7 +148,7 @@ fn preview_options(params: &Value, balance: Option<Quantity>) -> Result<PreviewO
 /// `Filled`, `Balance` and `Rpc` to `out`.
 async fn fill_into(params: &Value, from: &str, spec: &mut EvmTxSpec, out: &mut Value) -> Result<Quantity, ApiError> {
     let url = rpc(params, spec.chain_id.0)?;
-    let f = online::fill_from(from, spec, &url).await.map_err(net)?;
+    let f = Box::pin(online::fill_from(from, spec, &url)).await.map_err(net)?;
     *spec = f.spec;
     out["Filled"] = json!(f.filled);
     out["Balance"] = json!(f.balance.0.to_string());
@@ -126,24 +156,40 @@ async fn fill_into(params: &Value, from: &str, spec: &mut EvmTxSpec, out: &mut V
     Ok(f.balance)
 }
 
+/// The confirmations an EIP-7702 authorization signed here needs:
+/// `ConfirmDelegation` (delegating an account to a contract's code) and
+/// `ConfirmAnyChain` (an authorization valid on every chain).
+fn sign_options<'a>(params: &Value, sidecar: Option<&'a BlobSidecarSpec>) -> SignOptions<'a> {
+    SignOptions { confirm_delegation: flag(params, "ConfirmDelegation"), confirm_any_chain: flag(params, "ConfirmAnyChain"), sidecar }
+}
+
 /// `KeyTool:evmSign` {Session, Tx, Fill?, Broadcast?, Rpc?, Balance?,
-/// Signatures?} — build and sign `Tx` with its key (`Tx.key`: a KeyTool key
-/// id or one of its addresses). `Fill` first completes the spec from the
-/// node; `Broadcast` sends the signed transaction. Returns `{Signed: {type,
-/// chainId, from, raw, hash, unsigned, signingHash}, Preview, Tx, Filled?,
-/// Balance?, Rpc?, Hash?}`.
+/// Signatures?, ConfirmDelegation?, ConfirmAnyChain?, BlobSidecar?} — build
+/// and sign `Tx` with its key (`Tx.key`: a KeyTool key id or one of its
+/// addresses). `Fill` first completes the spec from the node; `Broadcast`
+/// sends the signed transaction. An EIP-7702 authorization with a `key` is
+/// signed here only with `ConfirmDelegation` (and `ConfirmAnyChain` for
+/// chain id 0); `BlobSidecar` gives a blob transaction its network form.
+/// Returns `{Signed: {type, chainId, from, raw, hash, unsigned,
+/// signingHash, networkRaw?}, Preview, Tx, Filled?, Balance?, Rpc?, Hash?}`.
 ///
 /// With a watch-only key (someone else signs) the transaction is built but
 /// not signed: `{WatchOnly: true, From, Unsigned: {type, chainId, unsigned,
 /// signingHash}, Preview, Tx, Filled?, Balance?, Rpc?}`, for
 /// `evmAttachSignature` once its owner has signed `signingHash`
-/// (`Broadcast` is refused).
+/// (`Broadcast` is refused). Its authorizations to be signed by held keys
+/// are signed (same confirmations), and `Tx` carries them signed.
 pub(super) async fn sign(params: &Value) -> ApiResult {
     let mut spec = spec_param(params, true)?;
     let from = bind_key(params, &mut spec)?.ok_or_else(|| bad("Session required"))?;
+    let sidecar = sidecar_param(params)?;
+    let opts = sign_options(params, sidecar.as_ref());
     let watch = session(params, |s| Ok(s.key(&spec.key).is_some_and(crate::keytool::HeldKey::is_watch)))?;
     if watch && flag(params, "Broadcast") {
         return Err(bad(format!("key {} is watch-only: its owner signs, so there is nothing to broadcast yet (sign without Broadcast for the unsigned transaction)", spec.key)));
+    }
+    if flag(params, "Broadcast") && spec.kind() == Some(engine::TxKind::Eip4844) && sidecar.is_none() {
+        return Err(bad("Broadcast of a blob transaction needs its BlobSidecar: nodes take it with its blobs"));
     }
     let mut out = json!({});
     let mut balance = None;
@@ -151,6 +197,9 @@ pub(super) async fn sign(params: &Value) -> ApiResult {
         balance = Some(fill_into(params, &from, &mut spec, &mut out).await?);
     }
     if watch {
+        if spec.authorization_list.iter().any(|a| !a.is_signed()) {
+            spec = session(params, |s| engine::sign_authorization_list(s, &spec, &opts).map_err(bad))?;
+        }
         out["WatchOnly"] = json!(true);
         out["From"] = json!(from);
         out["Unsigned"] = to_json(&engine::prepare(&spec).map_err(bad)?)?;
@@ -159,12 +208,12 @@ pub(super) async fn sign(params: &Value) -> ApiResult {
         return Ok(out);
     }
     // The lock is held for the signing call only.
-    let signed = session(params, |s| engine::sign(s, &spec).map_err(bad))?;
-    let preview = engine::preview_raw(&signed.raw, &preview_options(params, balance)?).map_err(bad)?;
+    let signed = session(params, |s| engine::sign_with(s, &spec, &opts).map_err(bad))?;
+    let preview = engine::preview_raw(signed.broadcast_raw(), &preview_options(params, balance)?).map_err(bad)?;
     if flag(params, "Broadcast") {
         let url = rpc(params, spec.chain_id.0)?;
         online::check_chain(&url, spec.chain_id.0).await.map_err(net)?;
-        out["Hash"] = json!(online::broadcast(&url, &signed.raw).await.map_err(net)?);
+        out["Hash"] = json!(online::broadcast(&url, signed.broadcast_raw()).await.map_err(net)?);
         out["Rpc"] = json!(url);
     }
     out["Signed"] = to_json(&signed)?;
@@ -194,18 +243,20 @@ pub(super) async fn prepare(params: &Value) -> ApiResult {
 }
 
 /// `KeyTool:evmAttachSignature` {Tx, Signature | (R, S, YParity | V),
-/// From?, Session?} — put an external signer's 65-byte `r ‖ s ‖ v` (or
-/// 64-byte `r ‖ s`) hex signature, or its `R`, `S` (32-byte hex) and
-/// `YParity` (0/1; or `V`: 27/28 or EIP-155) on `Tx`. It must recover to
-/// `From`, `Tx.from` or (with a session) the key's address when any is
-/// given. Returns `{Signed, Preview}`.
+/// From?, Session?, BlobSidecar?} — put an external signer's 65-byte
+/// `r ‖ s ‖ v` (or 64-byte `r ‖ s`) hex signature, or its `R`, `S` (32-byte
+/// hex) and `YParity` (0/1; or `V`: 27/28 or EIP-155) on `Tx`. It must
+/// recover to `From`, `Tx.from` or (with a session) the key's address when
+/// any is given. Its authorizations must be signed already. Returns
+/// `{Signed, Preview}`.
 pub(super) fn attach_signature(params: &Value) -> ApiResult {
     let mut spec = spec_param(params, false)?;
     let bound = bind_key(params, &mut spec)?;
     let sig = signature_param(params)?;
     let expected = opt(params, "From").map(str::to_owned).or(bound);
-    let signed = engine::attach_signature(&spec, &sig, expected.as_deref()).map_err(bad)?;
-    let preview = engine::preview_raw(&signed.raw, &preview_options(params, None)?).map_err(bad)?;
+    let sidecar = sidecar_param(params)?;
+    let signed = engine::attach_signature(&spec, &sig, expected.as_deref(), sidecar.as_ref()).map_err(bad)?;
+    let preview = engine::preview_raw(signed.broadcast_raw(), &preview_options(params, None)?).map_err(bad)?;
     Ok(json!({ "Signed": to_json(&signed)?, "Preview": to_json(&preview)? }))
 }
 
@@ -245,6 +296,46 @@ fn signature_param(params: &Value) -> Result<Vec<u8>, ApiError> {
     Ok(sig)
 }
 
+/// `KeyTool:evmSignAuthorization` {Session, Key, Authorization: {chainId,
+/// address, nonce}, ConfirmDelegation?, ConfirmAnyChain?} — sign one
+/// EIP-7702 authorization with a held key (an id or one of its addresses),
+/// for a transaction someone else sends. It delegates the key's account to
+/// the contract `address` (the zero address revokes): refused without
+/// `ConfirmDelegation`, and for `chainId` 0 (every chain) without
+/// `ConfirmAnyChain`. Returns `{Authorization (an authorizationList
+/// entry), Authority, SigningHash, Revocation, Warnings}`.
+pub(super) fn sign_authorization(params: &Value) -> ApiResult {
+    let name = text(params, "Key")?;
+    let spec: AuthorizationSpec = params
+        .get("Authorization")
+        .filter(|v| v.is_object())
+        .cloned()
+        .ok_or_else(|| bad("Authorization required: {chainId, address, nonce}"))
+        .and_then(|v| serde_json::from_value(v).map_err(|e| bad(format!("Authorization: {e}"))))?;
+    if spec.key.is_some() {
+        return Err(bad("Authorization.key: name the key in Key"));
+    }
+    let opts = sign_options(params, None);
+    let signed = session(params, |s| {
+        let (id, address) = resolve(s, name)?;
+        let mut spec = spec.clone();
+        if let Some(want) = &spec.authority {
+            if !want.eq_ignore_ascii_case(&address) {
+                return Err(bad(format!("key {id} is {address}, not the expected authority {want}")));
+            }
+        }
+        spec.authority = Some(address);
+        engine::sign_authorization(s, &id, &spec, &opts).map_err(bad)
+    })?;
+    Ok(json!({
+        "Authorization": to_json(&signed.authorization)?,
+        "Authority": signed.authority,
+        "SigningHash": signed.signing_hash,
+        "Revocation": signed.revocation,
+        "Warnings": to_json(&signed.warnings)?,
+    }))
+}
+
 /// `KeyTool:evmPreview` {Raw | Tx, Session?, Balance?, Signatures?} —
 /// explain a raw transaction (signed, or an unsigned encoding) or what a spec
 /// builds: fees, decoded calldata, warnings. Returns `{Preview}`.
@@ -282,7 +373,7 @@ pub(super) async fn fill(params: &Value) -> ApiResult {
 /// ChainId, Rpc}`.
 pub(super) async fn broadcast(params: &Value) -> ApiResult {
     let raw = text(params, "Raw")?;
-    let tx = EvmTx::from_bytes(&engine::hex_decode(raw).map_err(bad)?).map_err(|e| bad(format!("not an EVM transaction: {e}")))?;
+    let tx = online::parse_for_broadcast(&engine::hex_decode(raw).map_err(bad)?).map_err(bad)?;
     let mut chain_id = tx.chain_id;
     if chain_id == 0 {
         // a pre-EIP-155 transaction carries none

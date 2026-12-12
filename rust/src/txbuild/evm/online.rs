@@ -101,6 +101,24 @@ pub(crate) async fn estimate_gas(rpc: &str, from: &str, tx: &EvmTx) -> Result<u6
         let preview = super::preview_tx(tx, &Default::default())?;
         obj["accessList"] = serde_json::to_value(&preview.access_list).map_err(|e| e.to_string())?;
     }
+    if !tx.authorization_list.is_empty() {
+        // as nodes take it: the intrinsic gas counts each one, signed or not
+        let list: Vec<Value> = tx
+            .authorization_list
+            .iter()
+            .map(|a| {
+                json!({
+                    "chainId": format!("{:#x}", a.chain_id),
+                    "address": hex_encode(&a.address),
+                    "nonce": format!("{:#x}", a.nonce),
+                    "yParity": format!("{:#x}", a.y_parity),
+                    "r": format!("{:#x}", U256::from_be_bytes(&a.r).unwrap_or(U256::ZERO)),
+                    "s": format!("{:#x}", U256::from_be_bytes(&a.s).unwrap_or(U256::ZERO)),
+                })
+            })
+            .collect();
+        obj["authorizationList"] = json!(list);
+    }
     quantity_u64(&call(rpc, "eth_estimateGas", json!([obj])).await?, "eth_estimateGas")
 }
 
@@ -224,11 +242,11 @@ pub(crate) async fn fill_from(from: &str, spec: &EvmTxSpec, rpc: &str) -> Result
     }
     let have_fees = spec.gas_price.is_some() || spec.max_fee_per_gas.is_some() || spec.max_priority_fee_per_gas.is_some();
     let complete_1559 = spec.max_fee_per_gas.is_some() && spec.max_priority_fee_per_gas.is_some();
-    let legacy_kind = matches!(spec.kind(), Some(TxKind::Legacy | TxKind::Eip2930));
-    if !have_fees || (spec.kind() == Some(TxKind::Eip1559) && !complete_1559) || (legacy_kind && spec.gas_price.is_none()) {
+    let legacy_kind = spec.kind().is_some_and(|k| !k.dynamic_fee());
+    if !have_fees || (spec.kind().is_some_and(TxKind::dynamic_fee) && !complete_1559) || (legacy_kind && spec.gas_price.is_none()) {
         let fees = suggest_fees(rpc).await?;
         let want_1559 = match spec.kind() {
-            Some(k) => k == TxKind::Eip1559,
+            Some(k) => k.dynamic_fee(),
             None => fees.eip1559,
         };
         if want_1559 {
@@ -259,11 +277,40 @@ pub(crate) async fn fill_from(from: &str, spec: &EvmTxSpec, rpc: &str) -> Result
             filled.push("gasPrice");
         }
     }
+    if spec.kind() == Some(TxKind::Eip4844) && spec.max_fee_per_blob_gas.is_none() {
+        // twice the current blob base fee: room for several full blocks
+        let base = quantity(&Box::pin(call(rpc, "eth_blobBaseFee", json!([]))).await?, "eth_blobBaseFee")?;
+        let max = base.checked_mul(U256::from(2u8)).ok_or("fee overflow")?.max(U256::ONE);
+        spec.max_fee_per_blob_gas = Some(Quantity(max));
+        filled.push("maxFeePerBlobGas");
+    }
+    let tx_nonce = spec.nonce.map(|n| n.0).unwrap_or_default();
+    let mut auth_nonces = false;
+    for a in spec.authorization_list.iter_mut().filter(|a| !a.is_signed() && a.nonce.is_none()) {
+        let Some(authority) = a.authority.clone() else { continue };
+        a.nonce = Some(Int(if authority.eq_ignore_ascii_case(&from) {
+            // the sender's nonce is counted before the list is
+            tx_nonce.checked_add(1).ok_or("nonce out of range")?
+        } else {
+            Box::pin(pending_nonce(rpc, &authority)).await?
+        }));
+        auth_nonces = true;
+    }
+    if auth_nonces {
+        filled.push("authorizationList.nonce");
+    }
     if spec.gas.is_none() {
+        // A call into an account whose delegation is not signed yet would
+        // be estimated against the account without its code.
+        let to = spec.to.as_deref().unwrap_or("");
+        if spec.authorization_list.iter().any(|a| !a.is_signed() && a.authority.as_deref().is_some_and(|x| x.eq_ignore_ascii_case(to))) {
+            return Err("gas: the transaction calls an account whose delegation is still to be signed, which the node cannot estimate: set the gas limit".into());
+        }
         // build with a placeholder limit to estimate the real one
         let mut probe = spec.clone();
         probe.gas = Some(Int(super::MIN_GAS));
-        let tx = probe.build()?;
+        probe.from = Some(from.clone());
+        let tx = probe.build_unsigned_authorizations()?;
         let est = estimate_gas(rpc, &from, &tx).await?;
         let plain = tx.data.is_empty() && tx.to != "0x";
         spec.gas = Some(Int(with_margin(est, plain)));
@@ -273,16 +320,29 @@ pub(crate) async fn fill_from(from: &str, spec: &EvmTxSpec, rpc: &str) -> Result
     Ok(FilledSpec { spec, from, balance: Quantity(bal), filled })
 }
 
+/// A transaction as `eth_sendRawTransaction` takes it: a blob transaction
+/// in its network form, with its sidecar.
+pub(crate) fn parse_for_broadcast(raw: &[u8]) -> Result<EvmTx, String> {
+    EvmTx::parse_network_transaction(raw).map_err(|e| {
+        if raw.first() == Some(&3) && EvmTx::from_bytes(raw).is_ok() {
+            "a blob transaction is broadcast in its network form, with its blobs, commitments and proofs (sign it with a BlobSidecar); this is its canonical form".to_string()
+        } else {
+            format!("not an EVM transaction: {e}")
+        }
+    })
+}
+
 /// Broadcast a signed transaction (`eth_sendRawTransaction`). Returns the
 /// hash, which must be the one computed from the bytes: a node answering
 /// another hash is not trusted with what it claims.
 pub(crate) async fn broadcast(rpc: &str, raw_hex: &str) -> Result<String, String> {
     let raw = super::hex_decode(raw_hex)?;
-    let tx = EvmTx::from_bytes(&raw).map_err(|e| format!("not an EVM transaction: {e}"))?;
+    let tx = parse_for_broadcast(&raw)?;
     if !tx.signed {
         return Err("the transaction is not signed".into());
     }
-    let ours = hex_encode(&purecrypto::hash::keccak256(&raw));
+    // a blob transaction's hash is that of its canonical form
+    let ours = hex_encode(&tx.hash().map_err(|e| e.to_string())?);
     let out = call(rpc, "eth_sendRawTransaction", json!([hex_encode(&raw)])).await?;
     let theirs = out.as_str().ok_or_else(|| format!("eth_sendRawTransaction: unexpected answer {out}"))?;
     if !theirs.eq_ignore_ascii_case(&ours) {

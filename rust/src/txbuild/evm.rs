@@ -14,18 +14,24 @@
 //!   "key": "k1",                        // KeySource handle of the sender
 //!   "from": "0x…",                      // optional: must equal the key's address
 //!   "chainId": 1,                       // any chain id, number or "0x1"/"1"
-//!   "type": "eip1559",                  // "legacy" | "eip2930" | "eip1559" (or 0/1/2);
-//!                                       //   omitted: inferred from the fee fields
+//!   "type": "eip1559",                  // "legacy" | "eip2930" | "eip1559" | "eip4844" | "eip7702"
+//!                                       //   (or 0..4); omitted: inferred from the fields
 //!   "nonce": 7,
 //!   "gas": 21000,                       // alias "gasLimit"
 //!   "gasPrice": "20000000000",          // legacy / eip2930 (wei, decimal or 0x hex)
-//!   "maxFeePerGas": "30000000000",      // eip1559
+//!   "maxFeePerGas": "30000000000",      // eip1559, eip4844, eip7702
 //!   "maxPriorityFeePerGas": "1000000000",
 //!   "to": "0x…",                        // omitted, "" or "0x": contract creation
 //!   "value": "1000000000000000000",     // wei, decimal or 0x hex (default 0)
 //!   "data": "0x…",                      // raw calldata / init code, or:
 //!   "call": { "kind": "abi", "signature": "transfer(address,uint256)", "args": ["0x…", "5"] },
-//!   "accessList": [{ "address": "0x…", "storageKeys": ["0x…32 bytes"] }]
+//!   "accessList": [{ "address": "0x…", "storageKeys": ["0x…32 bytes"] }],
+//!   "maxFeePerBlobGas": "1000000000",   // eip4844 only
+//!   "blobVersionedHashes": ["0x01…"],   // eip4844 only: 32 bytes each, version 0x01
+//!   "authorizationList": [              // eip7702 only, at least one:
+//!     { "chainId": 1, "address": "0x…", "nonce": 0, "yParity": 1, "r": "0x…", "s": "0x…" },
+//!     { "chainId": 1, "address": "0x…", "nonce": 8, "key": "k1" }   // signed here
+//!   ]
 //! }
 //! ```
 //!
@@ -39,8 +45,31 @@
 //!   [`online::fill`] is to look it up;
 //! - `{"kind":"raw","data":"0x…"}`.
 //!
-//! 4844 (blob) and 7702 (set-code) transactions are not supported: outscript
-//! does not encode them.
+//! # EIP-7702 (set code)
+//!
+//! An authorization delegates its signer's account (the authority) to the
+//! code of a contract (`address`): from then on that code runs whenever the
+//! account is called, and can move everything the account holds. An entry
+//! of `authorizationList` is either signed already (`yParity`, `r`, `s`,
+//! used as is) or names a held `key` to sign it here; [`sign_with`] then
+//! refuses unless the caller confirmed the delegation
+//! ([`SignOptions::confirm_delegation`]), and an authorization for every
+//! chain (`chainId` 0) needs its own confirmation
+//! ([`SignOptions::confirm_any_chain`]). Delegating to the zero address
+//! revokes a delegation and needs no confirmation of the delegation.
+//! `chainId` has no default: it must be the transaction's chain, or 0. When
+//! the authority is the sender, its `nonce` must be the transaction's plus
+//! one (the sender's nonce is counted first); left out, it is set so.
+//!
+//! # EIP-4844 (blobs)
+//!
+//! There is no KZG library (nor its trusted setup) here, so blobs cannot be
+//! committed to: the spec names them by `blobVersionedHashes` computed
+//! elsewhere, which is all the signed (canonical) transaction holds. The
+//! network takes it with its blobs, commitments and proofs: a
+//! [`BlobSidecarSpec`] given to [`sign_with`] / [`attach_signature`] is
+//! checked against the hashes (not the proofs: that needs the trusted
+//! setup) and gives the network form, [`SignedEvmTx::network_raw`].
 
 // The KeyTool:* requests that call this engine are wired separately.
 #![allow(dead_code)]
@@ -49,7 +78,7 @@ pub(crate) mod abi;
 pub(crate) mod online;
 pub(crate) mod units;
 
-use outscript::evmtx::{EvmTx, EvmTxType};
+use outscript::evmtx::{EvmAuthorization, EvmBlobSidecar, EvmTx, EvmTxType, CELL_PROOFS_PER_BLOB};
 use outscript::rlp::{self, RlpItem};
 use outscript::U256;
 use purecrypto::ec::secp256k1::ecdsa::Secp256k1EcdsaPrivateKey;
@@ -144,6 +173,10 @@ pub(crate) enum TxKind {
     Eip2930,
     /// Type 2 (dynamic fee).
     Eip1559,
+    /// Type 3 (blobs, named by their versioned hashes).
+    Eip4844,
+    /// Type 4 (set code: authorizations that delegate accounts).
+    Eip7702,
 }
 
 impl TxKind {
@@ -152,6 +185,8 @@ impl TxKind {
             TxKind::Legacy => "legacy",
             TxKind::Eip2930 => "eip2930",
             TxKind::Eip1559 => "eip1559",
+            TxKind::Eip4844 => "eip4844",
+            TxKind::Eip7702 => "eip7702",
         }
     }
     fn of(t: EvmTxType) -> Option<TxKind> {
@@ -159,6 +194,8 @@ impl TxKind {
             EvmTxType::Legacy => Some(TxKind::Legacy),
             EvmTxType::Eip2930 => Some(TxKind::Eip2930),
             EvmTxType::Eip1559 => Some(TxKind::Eip1559),
+            EvmTxType::Eip4844 => Some(TxKind::Eip4844),
+            EvmTxType::Eip7702 => Some(TxKind::Eip7702),
             _ => None,
         }
     }
@@ -167,7 +204,14 @@ impl TxKind {
             TxKind::Legacy => EvmTxType::Legacy,
             TxKind::Eip2930 => EvmTxType::Eip2930,
             TxKind::Eip1559 => EvmTxType::Eip1559,
+            TxKind::Eip4844 => EvmTxType::Eip4844,
+            TxKind::Eip7702 => EvmTxType::Eip7702,
         }
+    }
+    /// Whether the fee is `maxFeePerGas` + `maxPriorityFeePerGas` (EIP-1559
+    /// and the types built on it) rather than `gasPrice`.
+    pub(crate) fn dynamic_fee(self) -> bool {
+        !matches!(self, TxKind::Legacy | TxKind::Eip2930)
     }
 }
 
@@ -188,7 +232,9 @@ impl<'de> Deserialize<'de> for TxKind {
             Some("legacy" | "eip155" | "0" | "0x0") => Ok(TxKind::Legacy),
             Some("eip2930" | "accesslist" | "1" | "0x1") => Ok(TxKind::Eip2930),
             Some("eip1559" | "2" | "0x2") => Ok(TxKind::Eip1559),
-            _ => Err(serde::de::Error::custom(format!("unsupported transaction type {v} (legacy, eip2930 or eip1559)"))),
+            Some("eip4844" | "blob" | "3" | "0x3") => Ok(TxKind::Eip4844),
+            Some("eip7702" | "setcode" | "4" | "0x4") => Ok(TxKind::Eip7702),
+            _ => Err(serde::de::Error::custom(format!("unsupported transaction type {v} (legacy, eip2930, eip1559, eip4844 or eip7702)"))),
         }
     }
 }
@@ -200,6 +246,156 @@ pub(crate) struct AccessListEntry {
     pub address: String,
     #[serde(default)]
     pub storage_keys: Vec<String>,
+}
+
+/// One EIP-7702 authorization of a spec's `authorizationList`: signed
+/// already (`yParity`, `r`, `s`), or to be signed here by the held `key`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct AuthorizationSpec {
+    /// The chain it is valid on: the transaction's, or 0 for EVERY chain.
+    /// Required: no default could be the right one.
+    pub chain_id: Quantity,
+    /// The delegate: the contract whose code the account runs from then on.
+    /// The zero address clears the delegation.
+    pub address: String,
+    /// The authority's nonce when the authorization is processed. To be
+    /// signed here by the transaction's sender, it may be left out: the
+    /// transaction's nonce + 1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nonce: Option<Int>,
+    /// The held key that signs it here (a KeySource handle).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    /// Optional: the address the authority must have (checked against the
+    /// key, or the signature's signer).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authority: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub y_parity: Option<Int>,
+    /// `0x` hex, at most 32 bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub r: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub s: Option<String>,
+}
+
+/// A 32-byte big-endian word from `0x` hex of at most 64 digits (a node's
+/// minimal hex quantity or a full word).
+fn word32(s: &str, what: &str) -> Result<[u8; 32], String> {
+    let h = s.strip_prefix("0x").ok_or_else(|| format!("{what}: 0x hex"))?;
+    if h.is_empty() || h.len() > 64 {
+        return Err(format!("{what}: 0x hex of at most 32 bytes"));
+    }
+    let padded = format!("{h:0>64}");
+    let b = hex_decode(&padded).map_err(|e| format!("{what}: {e}"))?;
+    let mut w = [0u8; 32];
+    w.copy_from_slice(&b);
+    Ok(w)
+}
+
+impl AuthorizationSpec {
+    /// Whether it carries a signature (any of its parts).
+    pub(crate) fn is_signed(&self) -> bool {
+        self.y_parity.is_some() || self.r.is_some() || self.s.is_some()
+    }
+
+    /// The delegate's address.
+    fn delegate(&self, i: usize) -> Result<[u8; 20], String> {
+        parse_address(&self.address).map_err(|e| format!("authorizationList[{i}].address: {e}"))
+    }
+
+    /// The signed authorization it carries, its signature checked (EIP-7702
+    /// y-parity and low s) and recovered to `authority` when that is given.
+    pub(crate) fn to_signed(&self, i: usize) -> Result<EvmAuthorization, String> {
+        let (Some(y), Some(r), Some(s)) = (self.y_parity, self.r.as_deref(), self.s.as_deref()) else {
+            return Err(match &self.key {
+                Some(k) if !self.is_signed() => {
+                    format!("authorizationList[{i}] is to be signed by key {k:?}: that needs evmSign (or sign it first with evmSignAuthorization)")
+                }
+                _ => format!("authorizationList[{i}]: give its signature (yParity, r and s), or the key that signs it here"),
+            });
+        };
+        if self.key.is_some() {
+            return Err(format!("authorizationList[{i}]: give either the key that signs it here or its signature, not both"));
+        }
+        let nonce = self.nonce.ok_or_else(|| format!("authorizationList[{i}].nonce is missing"))?.0;
+        let mut a = EvmAuthorization::new(self.chain_id.0, self.delegate(i)?, nonce);
+        a.y_parity = u8::try_from(y.0).ok().filter(|v| *v <= 1).ok_or_else(|| format!("authorizationList[{i}].yParity must be 0 or 1"))?;
+        a.r = word32(r, &format!("authorizationList[{i}].r"))?;
+        a.s = word32(s, &format!("authorizationList[{i}].s"))?;
+        let authority = a.recover_authority().map_err(|e| format!("authorizationList[{i}]: the signature recovers no authority ({e})"))?;
+        self.check_authority(i, &authority)?;
+        Ok(a)
+    }
+
+    /// The expected `authority`, if given, is `got`.
+    fn check_authority(&self, i: usize, got: &[u8; 20]) -> Result<(), String> {
+        match &self.authority {
+            Some(want) if parse_address(want).map_err(|e| format!("authorizationList[{i}].authority: {e}"))? != *got => {
+                Err(format!("authorizationList[{i}] is signed by {}, not the expected authority {want}", checksum(got)))
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+/// The blobs of a blob transaction with their KZG commitments and proofs,
+/// as go-ethereum writes them: `0x` hex each. One proof per blob is the
+/// EIP-4844 wrapper (version 0); 128 cell proofs per blob the EIP-7594 one
+/// (version 1, from Osaka on), unless `version` says.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct BlobSidecarSpec {
+    pub blobs: Vec<String>,
+    pub commitments: Vec<String>,
+    #[serde(alias = "cellProofs")]
+    pub proofs: Vec<String>,
+    #[serde(default)]
+    pub version: Option<u8>,
+}
+
+impl BlobSidecarSpec {
+    /// The sidecar, checked against the transaction's `versioned_hashes`:
+    /// sizes, counts, and each hash that of its commitment. The KZG proofs
+    /// are not verified (that needs the trusted setup): the node does.
+    pub(crate) fn to_sidecar(&self, versioned_hashes: &[[u8; 32]]) -> Result<EvmBlobSidecar, String> {
+        let b48 = |v: &[String], what: &str| -> Result<Vec<[u8; 48]>, String> {
+            v.iter()
+                .enumerate()
+                .map(|(i, h)| hex_decode(h).ok().and_then(|b| <[u8; 48]>::try_from(b).ok()).ok_or_else(|| format!("BlobSidecar.{what}[{i}]: 0x + 48 bytes")))
+                .collect()
+        };
+        let blobs = self.blobs.iter().enumerate().map(|(i, b)| hex_decode(b).map_err(|e| format!("BlobSidecar.blobs[{i}]: {e}"))).collect::<Result<Vec<_>, _>>()?;
+        let commitments = b48(&self.commitments, "commitments")?;
+        let proofs = b48(&self.proofs, "proofs")?;
+        let cells = !blobs.is_empty() && proofs.len() == blobs.len() * CELL_PROOFS_PER_BLOB;
+        let sc = match self.version {
+            Some(0) => EvmBlobSidecar::v0(blobs, commitments, proofs),
+            Some(1) => EvmBlobSidecar::v1(blobs, commitments, proofs),
+            Some(v) => return Err(format!("BlobSidecar.version {v} is unknown (0: EIP-4844, 1: EIP-7594)")),
+            None if cells => EvmBlobSidecar::v1(blobs, commitments, proofs),
+            None => EvmBlobSidecar::v0(blobs, commitments, proofs),
+        };
+        sc.check(versioned_hashes).map_err(|e| {
+            format!("BlobSidecar does not match blobVersionedHashes ({e}): one blob of 131072 bytes, one commitment and its proofs per hash, each hash that of its commitment")
+        })?;
+        Ok(sc)
+    }
+}
+
+/// What signing may do beyond the spec: sign EIP-7702 delegations, and
+/// attach a blob sidecar.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct SignOptions<'a> {
+    /// The caller confirmed signing authorizations that delegate an account
+    /// to a contract's code (a revocation needs no confirmation).
+    pub confirm_delegation: bool,
+    /// The caller confirmed signing authorizations valid on every chain
+    /// (`chainId` 0).
+    pub confirm_any_chain: bool,
+    /// The blobs of a blob transaction, for its network form.
+    pub sidecar: Option<&'a BlobSidecarSpec>,
 }
 
 /// Calldata built from a description rather than given as hex.
@@ -311,17 +507,56 @@ pub(crate) struct EvmTxSpec {
     pub call: Option<CallSpec>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub access_list: Vec<AccessListEntry>,
+    /// EIP-4844: the most paid per blob gas.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_fee_per_blob_gas: Option<Quantity>,
+    /// EIP-4844: the blobs' versioned hashes, `0x01…` (32 bytes each).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blob_versioned_hashes: Vec<String>,
+    /// EIP-7702: the authorizations (see the module docs).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub authorization_list: Vec<AuthorizationSpec>,
 }
 
 /// The largest chain id whose legacy `v` (`chain_id*2 + 35 + parity`) fits a u64.
 const MAX_CHAIN_ID: u64 = (u64::MAX - 36) / 2;
 /// The intrinsic gas of the cheapest transaction.
 const MIN_GAS: u64 = 21_000;
+/// The blob gas of one blob (EIP-4844 `GAS_PER_BLOB`).
+pub(crate) const GAS_PER_BLOB: u64 = 1 << 17;
+
+/// What the builder does with each entry of `authorizationList`: `(index,
+/// entry, the transaction's nonce)` → the signed authorization.
+type AuthFn<'a> = dyn FnMut(usize, &AuthorizationSpec, u64) -> Result<EvmAuthorization, String> + 'a;
+
+/// The nonce an authorization signed by the sender must carry: the
+/// transaction's + 1 (the sender's nonce is counted before the list is).
+fn self_nonce(tx_nonce: u64) -> Result<u64, String> {
+    tx_nonce.checked_add(1).ok_or_else(|| "nonce out of range".to_string())
+}
+
+/// An authorization signed by `sender` must carry its nonce after the
+/// transaction's; any other is skipped by the network.
+fn check_self_nonce(i: usize, auth: &EvmAuthorization, sender: Option<&str>, tx_nonce: u64) -> Result<(), String> {
+    let (Some(sender), Ok(authority)) = (sender, auth.recover_authority()) else { return Ok(()) };
+    if checksum(&authority).eq_ignore_ascii_case(sender) && auth.nonce != self_nonce(tx_nonce)? {
+        return Err(format!(
+            "authorizationList[{i}] is signed by the sender {sender}: its nonce must be the transaction's + 1 ({}), not {}, or the network skips it",
+            self_nonce(tx_nonce)?,
+            auth.nonce
+        ));
+    }
+    Ok(())
+}
 
 impl EvmTxSpec {
     /// The type the spec asks for, or infers from its fee fields.
     pub(crate) fn kind(&self) -> Option<TxKind> {
-        self.tx_type.or(if self.max_fee_per_gas.is_some() || self.max_priority_fee_per_gas.is_some() {
+        self.tx_type.or(if !self.authorization_list.is_empty() {
+            Some(TxKind::Eip7702)
+        } else if !self.blob_versioned_hashes.is_empty() || self.max_fee_per_blob_gas.is_some() {
+            Some(TxKind::Eip4844)
+        } else if self.max_fee_per_gas.is_some() || self.max_priority_fee_per_gas.is_some() {
             Some(TxKind::Eip1559)
         } else if self.gas_price.is_some() {
             Some(if self.access_list.is_empty() { TxKind::Legacy } else { TxKind::Eip2930 })
@@ -369,10 +604,47 @@ impl EvmTxSpec {
             .collect()
     }
 
+    /// The blobs' versioned hashes, checked: 32 bytes, KZG version 0x01.
+    pub(crate) fn versioned_hashes(&self) -> Result<Vec<[u8; 32]>, String> {
+        self.blob_versioned_hashes
+            .iter()
+            .enumerate()
+            .map(|(i, h)| match hex_decode(h).ok().and_then(|b| <[u8; 32]>::try_from(b).ok()) {
+                Some(b) if h.starts_with("0x") && b[0] == 0x01 => Ok(b),
+                Some(_) if h.starts_with("0x") => Err(format!("blobVersionedHashes[{i}]: version {:#04x} is unknown (0x01: KZG)", hex_decode(h).unwrap_or_default()[0])),
+                _ => Err(format!("blobVersionedHashes[{i}] must be 0x + 32 bytes")),
+            })
+            .collect()
+    }
+
     /// The unsigned transaction. Every field must be present (see
     /// [`online::fill`] to complete a spec from a node); the combination is
-    /// checked so that what is signed is what was meant.
+    /// checked so that what is signed is what was meant. An authorization
+    /// must be signed already: one to be signed here needs [`sign_with`].
     pub(crate) fn build(&self) -> Result<EvmTx, String> {
+        self.build_with(&mut |i, a, _| a.to_signed(i))
+    }
+
+    /// [`build`](Self::build), with the authorizations still to be signed
+    /// given a zero signature: for a preview, or a gas estimate. Their nonce
+    /// must be known (given, or the sender's when `authority` is `from`).
+    pub(crate) fn build_unsigned_authorizations(&self) -> Result<EvmTx, String> {
+        let from = self.from.clone();
+        self.build_with(&mut |i, a, tx_nonce| {
+            if a.is_signed() {
+                return a.to_signed(i);
+            }
+            let nonce = match (a.nonce, &a.authority, &from) {
+                (Some(n), _, _) => n.0,
+                (None, Some(auth), Some(from)) if auth.eq_ignore_ascii_case(from) => self_nonce(tx_nonce)?,
+                _ => return Err(format!("authorizationList[{i}].nonce is missing (the authority's nonce; Fill looks it up)")),
+            };
+            Ok(EvmAuthorization::new(a.chain_id.0, a.delegate(i)?, nonce))
+        })
+    }
+
+    /// The unsigned transaction, each authorization from `auth`.
+    fn build_with(&self, auth: &mut AuthFn<'_>) -> Result<EvmTx, String> {
         let chain_id = self.chain_id.0;
         if chain_id == 0 {
             return Err("chainId is required (0 would sign a transaction replayable on every chain)".into());
@@ -387,15 +659,15 @@ impl EvmTxSpec {
             return Err(format!("gas {gas} is below the {MIN_GAS} every transaction needs"));
         }
         let (fee_cap, tip) = match kind {
-            TxKind::Legacy | TxKind::Eip2930 => {
+            k if !k.dynamic_fee() => {
                 if self.max_fee_per_gas.is_some() || self.max_priority_fee_per_gas.is_some() {
                     return Err(format!("a {} transaction takes gasPrice, not maxFeePerGas/maxPriorityFeePerGas", kind.name()));
                 }
                 (self.gas_price.ok_or("gasPrice is missing")?.0, U256::ZERO)
             }
-            TxKind::Eip1559 => {
+            _ => {
                 if self.gas_price.is_some() {
-                    return Err("an eip1559 transaction takes maxFeePerGas/maxPriorityFeePerGas, not gasPrice".into());
+                    return Err(format!("an {} transaction takes maxFeePerGas/maxPriorityFeePerGas, not gasPrice", kind.name()));
                 }
                 let max = self.max_fee_per_gas.ok_or("maxFeePerGas is missing")?.0;
                 let tip = self.max_priority_fee_per_gas.ok_or("maxPriorityFeePerGas is missing")?.0;
@@ -424,6 +696,46 @@ impl EvmTxSpec {
         if self.call.as_ref().is_some_and(CallSpec::is_erc20) && !value.is_zero() {
             return Err("an ERC-20 call carries no ether: value must be 0 (the token amount is in the call)".into());
         }
+        let (blob, set_code) = (kind == TxKind::Eip4844, kind == TxKind::Eip7702);
+        if (blob || set_code) && to == "0x" {
+            return Err(format!("an {} transaction cannot create a contract: `to` is required", kind.name()));
+        }
+        if !blob && (self.max_fee_per_blob_gas.is_some() || !self.blob_versioned_hashes.is_empty()) {
+            return Err("maxFeePerBlobGas and blobVersionedHashes are for an eip4844 transaction".into());
+        }
+        if !set_code && !self.authorization_list.is_empty() {
+            return Err("authorizationList is for an eip7702 transaction".into());
+        }
+        let hashes = self.versioned_hashes()?;
+        let max_fee_per_blob_gas = if blob {
+            if hashes.is_empty() {
+                return Err("an eip4844 transaction names at least one blob in blobVersionedHashes".into());
+            }
+            self.max_fee_per_blob_gas.ok_or("maxFeePerBlobGas is missing")?.0
+        } else {
+            U256::ZERO
+        };
+        let mut authorizations = Vec::with_capacity(self.authorization_list.len());
+        if set_code {
+            if self.authorization_list.is_empty() {
+                return Err("an eip7702 transaction carries at least one authorization in authorizationList".into());
+            }
+            for (i, a) in self.authorization_list.iter().enumerate() {
+                a.delegate(i)?;
+                if !a.chain_id.0.is_zero() && a.chain_id.0 != U256::from(chain_id) {
+                    return Err(format!(
+                        "authorizationList[{i}] is for chain {}, the transaction for chain {chain_id}: the network would skip it",
+                        a.chain_id.0
+                    ));
+                }
+                let signed = auth(i, a, nonce)?;
+                // what was signed is what the entry says
+                if signed.chain_id != a.chain_id.0 || signed.address != a.delegate(i)? || a.nonce.is_some_and(|n| n.0 != signed.nonce) {
+                    return Err(format!("authorizationList[{i}]: the signed authorization is not the one described"));
+                }
+                authorizations.push(signed);
+            }
+        }
         let mut tx = EvmTx::default();
         tx.tx_type = kind.os();
         tx.chain_id = chain_id;
@@ -435,6 +747,9 @@ impl EvmTxSpec {
         tx.value = value;
         tx.data = data;
         tx.access_list = self.access_list_items()?;
+        tx.max_fee_per_blob_gas = max_fee_per_blob_gas;
+        tx.blob_versioned_hashes = hashes;
+        tx.authorization_list = authorizations;
         // the encoding checks the rest (and must work before anything is signed)
         tx.sign_bytes().map_err(oserr)?;
         Ok(tx)
@@ -473,6 +788,18 @@ pub(crate) struct SignedEvmTx {
     pub hash: String,
     pub unsigned: String,
     pub signing_hash: String,
+    /// A blob transaction with its sidecar: the network form, the one
+    /// `eth_sendRawTransaction` takes (`raw` is the canonical form, the one
+    /// hashed and included in blocks).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub network_raw: Option<String>,
+}
+
+impl SignedEvmTx {
+    /// What to broadcast: the network form when there is one.
+    pub(crate) fn broadcast_raw(&self) -> &str {
+        self.network_raw.as_deref().unwrap_or(&self.raw)
+    }
 }
 
 fn unsigned_of(tx: &EvmTx) -> Result<(Vec<u8>, [u8; 32]), String> {
@@ -553,29 +880,194 @@ fn finish(tx: &EvmTx, expect: &str) -> Result<SignedEvmTx, String> {
         return Err(format!("the signed transaction recovers to {from}, not {expect}"));
     }
     let (pre, h) = unsigned_of(tx)?;
+    let hash = keccak256(&raw);
+    let network_raw = match &tx.blob_sidecar {
+        None => None,
+        Some(_) => {
+            let net = tx.to_network_bytes().map_err(|e| format!("the network form: {e}"))?;
+            let back = EvmTx::parse_network_transaction(&net).map_err(|e| format!("the network form does not parse back: {e}"))?;
+            if back.hash().map_err(oserr)? != hash {
+                return Err("the network form is not the signed transaction".into());
+            }
+            Some(hex_encode(&net))
+        }
+    };
     Ok(SignedEvmTx {
         tx_type: kind_name(tx),
         chain_id: tx.chain_id,
         from,
-        hash: hex_encode(&keccak256(&raw)),
+        hash: hex_encode(&hash),
         raw: hex_encode(&raw),
         unsigned: hex_encode(&pre),
         signing_hash: hex_encode(&h),
+        network_raw,
+    })
+}
+
+/// Put the blob sidecar on `tx` (an eip4844 transaction only).
+fn with_sidecar(mut tx: EvmTx, sidecar: Option<&BlobSidecarSpec>) -> Result<EvmTx, String> {
+    if let Some(sc) = sidecar {
+        if tx.tx_type != EvmTxType::Eip4844 {
+            return Err("a blob sidecar is for an eip4844 transaction".into());
+        }
+        tx.blob_sidecar = Some(sc.to_sidecar(&tx.blob_versioned_hashes)?);
+    }
+    Ok(tx)
+}
+
+/// Sign the authorization `a` (entry `i` of a list, or a lone one) with its
+/// `key`, after the checks: the caller's confirmations, the nonce (given, or
+/// `self_nonce` when the authority is `sender`). A signed entry is taken as
+/// is, its nonce checked against `sender`'s.
+fn sign_authorization_entry(
+    keys: &dyn KeySource,
+    i: usize,
+    a: &AuthorizationSpec,
+    sender: Option<&str>,
+    tx_nonce: Option<u64>,
+    opts: &SignOptions<'_>,
+) -> Result<EvmAuthorization, String> {
+    if a.is_signed() {
+        let auth = a.to_signed(i)?;
+        if let Some(n) = tx_nonce {
+            check_self_nonce(i, &auth, sender, n)?;
+        }
+        return Ok(auth);
+    }
+    let key = a.key.as_deref().ok_or_else(|| format!("authorizationList[{i}]: give its signature (yParity, r and s), or the key that signs it here"))?;
+    let authority = key_address(keys, key)?;
+    a.check_authority(i, &parse_address(&authority)?)?;
+    let delegate = a.delegate(i)?;
+    let revocation = delegate == [0; 20];
+    if a.chain_id.0.is_zero() && !opts.confirm_any_chain {
+        return Err(format!(
+            "authorizationList[{i}] has chainId 0: it would be valid on EVERY chain, where anyone could submit it to {} {authority}. Set ConfirmAnyChain if that is what you want, or give the chain id",
+            if revocation { "clear the delegation of" } else { "delegate" }
+        ));
+    }
+    if !revocation && !opts.confirm_delegation {
+        return Err(format!(
+            "authorizationList[{i}] delegates the account {authority} to the contract {}: that code then controls the account and can move everything it holds. Set ConfirmDelegation only for a contract you trust",
+            checksum(&delegate)
+        ));
+    }
+    let is_sender = sender.is_some_and(|s| s.eq_ignore_ascii_case(&authority));
+    let nonce = match (a.nonce, tx_nonce) {
+        (Some(n), _) => n.0,
+        (None, Some(n)) if is_sender => self_nonce(n)?,
+        _ => return Err(format!("authorizationList[{i}].nonce is missing: the current nonce of {authority} (Fill looks it up)")),
+    };
+    let mut auth = EvmAuthorization::new(a.chain_id.0, delegate, nonce);
+    let (r, s, parity, addr) = sign_digest(keys, key, &auth.signing_hash())?;
+    auth.y_parity = parity;
+    auth.r = r;
+    auth.s = s;
+    if auth.recover_authority().map_err(oserr)? != addr {
+        return Err(format!("authorizationList[{i}]: the signature does not recover to {authority}"));
+    }
+    if let Some(n) = tx_nonce {
+        check_self_nonce(i, &auth, sender, n)?;
+    }
+    Ok(auth)
+}
+
+/// `auth` as a signed `authorizationList` entry.
+fn signed_entry(auth: &EvmAuthorization) -> Result<AuthorizationSpec, String> {
+    Ok(AuthorizationSpec {
+        chain_id: Quantity(auth.chain_id),
+        address: checksum(&auth.address),
+        nonce: Some(Int(auth.nonce)),
+        key: None,
+        authority: Some(checksum(&auth.recover_authority().map_err(oserr)?)),
+        y_parity: Some(Int(auth.y_parity as u64)),
+        r: Some(hex_encode(&auth.r)),
+        s: Some(hex_encode(&auth.s)),
+    })
+}
+
+/// `spec` with each `authorizationList` entry that names a `key` signed by
+/// it (same checks and confirmations as [`sign_with`]; the sender is
+/// `spec.from`): for a sender whose own signature is made elsewhere (a
+/// watch-only key), whose transaction still carries authorizations of held
+/// keys.
+pub(crate) fn sign_authorization_list(keys: &dyn KeySource, spec: &EvmTxSpec, opts: &SignOptions<'_>) -> Result<EvmTxSpec, String> {
+    let mut out = spec.clone();
+    let tx_nonce = spec.nonce.map(|n| n.0);
+    let chain = U256::from(spec.chain_id.0);
+    for (i, a) in out.authorization_list.iter_mut().enumerate() {
+        if a.is_signed() {
+            continue;
+        }
+        if !a.chain_id.0.is_zero() && a.chain_id.0 != chain {
+            return Err(format!("authorizationList[{i}] is for chain {}, the transaction for chain {}: the network would skip it", a.chain_id.0, spec.chain_id.0));
+        }
+        let auth = sign_authorization_entry(keys, i, a, spec.from.as_deref(), tx_nonce, opts)?;
+        *a = signed_entry(&auth)?;
+    }
+    Ok(out)
+}
+
+/// A lone signed authorization (`KeyTool:evmSignAuthorization`).
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SignedAuthorization {
+    /// The signed entry, as an `authorizationList` takes it.
+    pub authorization: AuthorizationSpec,
+    pub authority: String,
+    /// `keccak256(0x05 || rlp([chainId, address, nonce]))`: what was signed.
+    pub signing_hash: String,
+    /// Delegation to the zero address: it clears the account's delegation.
+    pub revocation: bool,
+    pub warnings: Vec<Warning>,
+}
+
+/// Sign one authorization with `key` (its `nonce` is required: there is no
+/// transaction to take it from). Same confirmations as [`sign_with`].
+pub(crate) fn sign_authorization(keys: &dyn KeySource, key: &str, spec: &AuthorizationSpec, opts: &SignOptions<'_>) -> Result<SignedAuthorization, String> {
+    let mut a = spec.clone();
+    a.key = Some(key.to_owned());
+    if a.is_signed() {
+        return Err("the authorization is signed already".into());
+    }
+    if a.nonce.is_none() {
+        return Err("nonce is missing: the authority's current nonce (+ 1 if it also sends the transaction that carries it)".into());
+    }
+    let auth = sign_authorization_entry(keys, 0, &a, None, None, opts)?;
+    let out = signed_entry(&auth)?;
+    let authority = out.authority.clone().unwrap_or_default();
+    Ok(SignedAuthorization {
+        revocation: auth.address == [0; 20],
+        warnings: authorization_warnings(0, &auth, None, None),
+        authorization: out,
+        authority,
+        signing_hash: hex_encode(&auth.signing_hash()),
     })
 }
 
 /// Build and sign `spec` with its key. The result is verified: the raw
 /// transaction is parsed back and its recovered sender must be the key's
-/// address (and `spec.from`, if given).
+/// address (and `spec.from`, if given). Authorizations to sign here are
+/// refused: see [`sign_with`].
 pub(crate) fn sign(keys: &dyn KeySource, spec: &EvmTxSpec) -> Result<SignedEvmTx, String> {
-    let tx = spec.build()?;
+    sign_with(keys, spec, &SignOptions::default())
+}
+
+/// [`sign`], signing the `authorizationList` entries that name a `key`
+/// as `opts` allows, and attaching `opts.sidecar` to a blob transaction.
+pub(crate) fn sign_with(keys: &dyn KeySource, spec: &EvmTxSpec, opts: &SignOptions<'_>) -> Result<SignedEvmTx, String> {
+    let sender = key_address(keys, &spec.key)?;
+    if let Some(from) = &spec.from {
+        if !from.eq_ignore_ascii_case(&sender) {
+            return Err(format!("key {:?} is {sender}, not the expected sender {from}", spec.key));
+        }
+    }
+    let tx = spec.build_with(&mut |i, a, n| sign_authorization_entry(keys, i, a, Some(&sender), Some(n), opts))?;
+    let tx = with_sidecar(tx, opts.sidecar)?;
     let (_, digest) = unsigned_of(&tx)?;
     let (r, s, parity, addr) = sign_digest(keys, &spec.key, &digest)?;
     let addr = checksum(&addr);
-    if let Some(from) = &spec.from {
-        if !from.eq_ignore_ascii_case(&addr) {
-            return Err(format!("key {:?} is {addr}, not the expected sender {from}", spec.key));
-        }
+    if !addr.eq_ignore_ascii_case(&sender) {
+        return Err(format!("key {:?} signed as {addr}, not {sender}", spec.key));
     }
     finish(&with_signature(tx, &r, &s, parity)?, &addr)
 }
@@ -584,11 +1076,13 @@ pub(crate) fn sign(keys: &dyn KeySource, spec: &EvmTxSpec) -> Result<SignedEvmTx
 /// `spec`'s transaction. `v` may be 0/1, 27/28 or an EIP-155 value; it is a
 /// hint only: the parity that recovers to `expected_from` (or `spec.from`) is
 /// used, and with neither the hinted parity is taken as is.
-pub(crate) fn attach_signature(spec: &EvmTxSpec, signature: &[u8], expected_from: Option<&str>) -> Result<SignedEvmTx, String> {
+///
+/// A blob transaction takes its `sidecar` here, for its network form.
+pub(crate) fn attach_signature(spec: &EvmTxSpec, signature: &[u8], expected_from: Option<&str>, sidecar: Option<&BlobSidecarSpec>) -> Result<SignedEvmTx, String> {
     if signature.len() != 64 && signature.len() != 65 {
         return Err(format!("signature must be 64 or 65 bytes, got {}", signature.len()));
     }
-    let tx = spec.build()?;
+    let tx = with_sidecar(spec.build()?, sidecar)?;
     let mut r = [0u8; 32];
     let mut s = [0u8; 32];
     r.copy_from_slice(&signature[..32]);
@@ -794,25 +1288,106 @@ pub(crate) struct TxPreview {
     pub access_list: Vec<AccessListEntry>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub call: Option<DecodedCall>,
+    /// EIP-4844: the most paid per blob gas (wei).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_fee_per_blob_gas: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub blob_versioned_hashes: Vec<String>,
+    /// EIP-4844: the blob gas, 131072 per blob.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub blob_gas: Option<u64>,
+    /// EIP-4844: blob gas × maxFeePerBlobGas, the most the blobs cost (wei),
+    /// on top of `maxFeeCost`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_blob_fee_cost: Option<String>,
+    /// EIP-4844, a network form: the sidecar's version (0: EIP-4844, 1:
+    /// EIP-7594 cell proofs).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub blob_sidecar_version: Option<u8>,
+    /// EIP-7702: the authorizations, each explained.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub authorizations: Vec<AuthorizationPreview>,
     /// gas × gasPrice / maxFeePerGas: the most the fee can be (wei).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_fee_cost: Option<String>,
-    /// value + max fee (wei).
+    /// value + max fee (+ max blob fee) (wei).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_total_cost: Option<String>,
     pub warnings: Vec<Warning>,
 }
 
-/// Preview a raw transaction (`0x` hex): signed, or an unsigned encoding
-/// (including the EIP-155 legacy preimage that carries `chainId, 0, 0`).
-pub(crate) fn preview_raw(raw_hex: &str, opts: &PreviewOptions) -> Result<TxPreview, String> {
-    let raw = hex_decode(raw_hex)?;
-    if let Some(&t) = raw.first() {
-        if t < 0x80 && t > 2 {
-            return Err(format!("transaction type {t} is not supported (legacy, 1 and 2 are)"));
+/// One EIP-7702 authorization, explained.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct AuthorizationPreview {
+    /// 0: valid on every chain.
+    pub chain_id: String,
+    /// The delegate (EIP-55): the contract whose code the account runs.
+    pub address: String,
+    pub nonce: u64,
+    /// The account delegated (recovered from the signature).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub authority: Option<String>,
+    /// False: still to be signed (a zero signature stands in for it).
+    pub signed: bool,
+    /// Delegation to the zero address: it clears the delegation.
+    pub revocation: bool,
+}
+
+/// Warnings about authorization `i`: what it delegates, for which chain,
+/// whether the network would skip it. `chain` and `(from, tx_nonce)` are
+/// the transaction's when it is in one.
+fn authorization_warnings(i: usize, a: &EvmAuthorization, chain: Option<u64>, sender: Option<(&str, u64)>) -> Vec<Warning> {
+    let mut w = Vec::new();
+    let unsigned = a.r == [0; 32] && a.s == [0; 32];
+    let authority = if unsigned { None } else { a.recover_authority().ok().map(|x| checksum(&x)) };
+    let who = authority.clone().unwrap_or_else(|| "the signer's account".into());
+    let chain_text = if a.chain_id.is_zero() { "EVERY chain".to_string() } else { format!("chain {}", a.chain_id) };
+    if unsigned {
+        w.push(Warning { code: "unsignedAuthorization", message: format!("authorization {i} is not signed yet: the signing hash shown changes once it is") });
+    } else if authority.is_none() {
+        w.push(Warning { code: "badAuthorization", message: format!("authorization {i} has an invalid signature: the network skips it") });
+    }
+    if a.address == [0; 20] {
+        w.push(Warning { code: "revokeDelegation", message: format!("authorization {i} clears the delegation of {who} on {chain_text}: it becomes a plain account again") });
+    } else {
+        w.push(Warning {
+            code: "delegation",
+            message: format!(
+                "authorization {i} DELEGATES {who} to the contract {} on {chain_text}: that code then controls the account and can move everything it holds. Only sign for a contract you trust",
+                checksum(&a.address)
+            ),
+        });
+    }
+    if a.chain_id.is_zero() {
+        w.push(Warning {
+            code: "delegationAnyChain",
+            message: format!("authorization {i} has chainId 0: it is valid on EVERY EVM chain, where anyone can submit it while the account's nonce there is {}", a.nonce),
+        });
+    } else if let Some(c) = chain.filter(|c| a.chain_id != U256::from(*c)) {
+        w.push(Warning { code: "authorizationWrongChain", message: format!("authorization {i} is for chain {}, not this transaction's chain {c}: the network skips it", a.chain_id) });
+    }
+    if let (Some(auth), Some((from, n))) = (&authority, sender) {
+        if auth.eq_ignore_ascii_case(from) && n.checked_add(1) != Some(a.nonce) {
+            w.push(Warning {
+                code: "authorizationNonce",
+                message: format!("authorization {i} is signed by the sender with nonce {}: it needs the transaction's nonce + 1 ({}), or the network skips it", a.nonce, n.saturating_add(1)),
+            });
         }
     }
-    let mut tx = EvmTx::from_bytes(&raw).map_err(|e| format!("not an EVM transaction: {e}"))?;
+    w
+}
+
+/// Preview a raw transaction (`0x` hex): signed, or an unsigned encoding
+/// (including the EIP-155 legacy preimage that carries `chainId, 0, 0`). A
+/// blob transaction may be in its network form (with its sidecar).
+pub(crate) fn preview_raw(raw_hex: &str, opts: &PreviewOptions) -> Result<TxPreview, String> {
+    let raw = hex_decode(raw_hex)?;
+    let mut tx = match EvmTx::from_bytes(&raw) {
+        Ok(t) => t,
+        Err(e) if raw.first() == Some(&3) => EvmTx::parse_network_transaction(&raw).map_err(|_| format!("not an EVM transaction: {e}"))?,
+        Err(e) => return Err(format!("not an EVM transaction: {e}")),
+    };
     // An EIP-155 signing preimage parses as a "signed" legacy tx whose v is
     // the chain id and r = s = 0.
     if tx.signed && tx.tx_type == EvmTxType::Legacy && tx.r.is_zero() && tx.s.is_zero() {
@@ -826,7 +1401,7 @@ pub(crate) fn preview_raw(raw_hex: &str, opts: &PreviewOptions) -> Result<TxPrev
 /// Preview what `spec` builds (unsigned; the sender is the spec's `from`, if
 /// given, for the balance and contract-address lines).
 pub(crate) fn preview_spec(spec: &EvmTxSpec, opts: &PreviewOptions) -> Result<TxPreview, String> {
-    let tx = spec.build()?;
+    let tx = spec.build_unsigned_authorizations()?;
     let mut p = preview_tx(&tx, opts)?;
     // The addresses as typed (the built tx only has bytes): one without an
     // EIP-55 checksum was accepted, but a typo in it would have gone unseen.
@@ -849,6 +1424,15 @@ pub(crate) fn preview_spec(spec: &EvmTxSpec, opts: &PreviewOptions) -> Result<Tx
         p.from = Some(checksum(&a));
         if p.to.is_none() {
             p.contract_address = Some(create_address(&a, tx.nonce));
+        }
+        // now that the sender is known: its own authorizations' nonces
+        let from = checksum(&a);
+        for (i, (auth, ap)) in tx.authorization_list.iter().zip(p.authorizations.iter_mut()).enumerate() {
+            if !ap.signed {
+                ap.authority = spec.authorization_list[i].authority.as_deref().and_then(|x| parse_address(x).ok()).map(|x| checksum(&x));
+            }
+            let w = authorization_warnings(i, auth, Some(tx.chain_id), Some((&from, tx.nonce)));
+            p.warnings.extend(w.into_iter().filter(|w| w.code == "authorizationNonce"));
         }
     }
     Ok(p)
@@ -910,14 +1494,23 @@ fn preview_tx(tx: &EvmTx, opts: &PreviewOptions) -> Result<TxPreview, String> {
     };
 
     let (gas_price, max_fee, max_tip) = match kind {
-        TxKind::Eip1559 => (None, Some(tx.gas_fee_cap.to_string()), Some(tx.gas_tip_cap.to_string())),
+        k if k.dynamic_fee() => (None, Some(tx.gas_fee_cap.to_string()), Some(tx.gas_tip_cap.to_string())),
         _ => (Some(tx.gas_fee_cap.to_string()), None, None),
     };
-    if kind == TxKind::Eip1559 && tx.gas_tip_cap > tx.gas_fee_cap {
+    if kind.dynamic_fee() && tx.gas_tip_cap > tx.gas_fee_cap {
         warn("tipAboveMaxFee", "maxPriorityFeePerGas is above maxFeePerGas: nodes refuse this".into());
     }
     let fee = tx.gas_fee_cap.checked_mul(U256::from(tx.gas));
-    let total = fee.and_then(|f| f.checked_add(tx.value));
+    let blob = kind == TxKind::Eip4844;
+    let blob_gas = (tx.blob_versioned_hashes.len() as u64).saturating_mul(GAS_PER_BLOB);
+    let blob_fee = if blob { tx.max_fee_per_blob_gas.checked_mul(U256::from(blob_gas)) } else { Some(U256::ZERO) };
+    let total = fee.and_then(|f| f.checked_add(tx.value)).and_then(|t| blob_fee.and_then(|b| t.checked_add(b)));
+    if blob && tx.blob_sidecar.is_none() {
+        warn(
+            "noBlobSidecar",
+            "a blob transaction is broadcast with its blobs, commitments and proofs: this is its canonical form, which nodes do not take as is (give the BlobSidecar)".into(),
+        );
+    }
     if total.is_none() {
         warn("costOverflow", "value plus the maximum fee does not fit 256 bits".into());
     }
@@ -962,6 +1555,21 @@ fn preview_tx(tx: &EvmTx, opts: &PreviewOptions) -> Result<TxPreview, String> {
         })
         .collect();
 
+    let sender = from.as_deref().map(|f| (f, tx.nonce));
+    let mut authorizations = Vec::with_capacity(tx.authorization_list.len());
+    for (i, a) in tx.authorization_list.iter().enumerate() {
+        let signed = !(a.r == [0; 32] && a.s == [0; 32]);
+        warnings.extend(authorization_warnings(i, a, Some(tx.chain_id), sender));
+        authorizations.push(AuthorizationPreview {
+            chain_id: a.chain_id.to_string(),
+            address: checksum(&a.address),
+            nonce: a.nonce,
+            authority: if signed { a.recover_authority().ok().map(|x| checksum(&x)) } else { None },
+            signed,
+            revocation: a.address == [0; 20],
+        });
+    }
+
     let explorer_url = match (&hash, chain) {
         (Some(h), Some(c)) => c.transaction_url(h),
         _ => None,
@@ -989,6 +1597,12 @@ fn preview_tx(tx: &EvmTx, opts: &PreviewOptions) -> Result<TxPreview, String> {
         data: hex_encode(&tx.data),
         access_list,
         call,
+        max_fee_per_blob_gas: blob.then(|| tx.max_fee_per_blob_gas.to_string()),
+        blob_versioned_hashes: tx.blob_versioned_hashes.iter().map(|h| hex_encode(h)).collect(),
+        blob_gas: blob.then_some(blob_gas),
+        max_blob_fee_cost: if blob { blob_fee.map(|b| b.to_string()) } else { None },
+        blob_sidecar_version: tx.blob_sidecar.as_ref().map(|s| s.version),
+        authorizations,
         max_fee_cost: fee.map(|f| f.to_string()),
         max_total_cost: total.map(|t| t.to_string()),
         warnings,

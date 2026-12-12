@@ -142,17 +142,17 @@ fn geth_eip2930_vector_with_external_signature() {
     }));
     assert_eq!(prepare(&s).unwrap().signing_hash, "0x49b486f0ec0a60dfbbca2d30cb07c9e8ffb2a2ff41f29a1ab6737475f6ff69f3");
     let sig = hex_decode("c9519f4f2b30335884581971573fadf60c6204f59a911df35ee8a540456b266032f1e8e2c5dd761f9e4f88f41c8310aeaba26a8bfcdacfedfa12ec3862d3752101").unwrap();
-    let t = attach_signature(&s, &sig, None).unwrap();
+    let t = attach_signature(&s, &sig, None, None).unwrap();
     assert_eq!(
         t.raw,
         "0x01f8630103018261a894b94f5374fce5edbc8e2a8697c15331677e6ebf0b0a825544c001a0c9519f4f2b30335884581971573fadf60c6204f59a911df35ee8a540456b2660a032f1e8e2c5dd761f9e4f88f41c8310aeaba26a8bfcdacfedfa12ec3862d37521"
     );
     // naming another sender refuses it
-    assert!(attach_signature(&s, &sig, Some("0x3535353535353535353535353535353535353535")).is_err());
+    assert!(attach_signature(&s, &sig, Some("0x3535353535353535353535353535353535353535"), None).is_err());
     // the right sender with a wrong v hint is still found
     let mut wrong_v = sig.clone();
     wrong_v[64] = 0;
-    assert_eq!(attach_signature(&s, &wrong_v, Some(&t.from)).unwrap().raw, t.raw);
+    assert_eq!(attach_signature(&s, &wrong_v, Some(&t.from), None).unwrap().raw, t.raw);
 }
 
 #[test]
@@ -168,7 +168,7 @@ fn external_signature_round_trip() {
     let mut sig = r.to_vec();
     sig.extend_from_slice(&ss);
     sig.push(27 + parity);
-    let ext = attach_signature(&s, &sig, Some("0x9d8A62f656a8d1615C1294fd71e9CFb3E4855A4F")).unwrap();
+    let ext = attach_signature(&s, &sig, Some("0x9d8A62f656a8d1615C1294fd71e9CFb3E4855A4F"), None).unwrap();
     assert_eq!(ext.raw, sign(&keys, &s).unwrap().raw);
 }
 
@@ -194,7 +194,11 @@ fn spec_validation() {
     assert!(with("value", json!(1.5)).is_err());
     assert!(with("data", json!("0xabc")).is_err());
     assert!(with("typo", json!(1)).is_err());
-    assert!(with("type", json!("eip4844")).is_err());
+    // a blob or set-code type needs its own fields
+    assert!(with("type", json!("eip4844")).unwrap_err().contains("gasPrice"));
+    assert!(with("type", json!("eip7702")).unwrap_err().contains("gasPrice"));
+    assert!(with("type", json!(5)).unwrap_err().contains("unsupported transaction type"));
+    assert!(with("blobVersionedHashes", json!([BLOB_HASH])).unwrap_err().contains("gasPrice")); // → eip4844
     assert!(with("accessList", json!([{"address": "0x3535353535353535353535353535353535353535"}])).is_ok()); // → eip2930
     assert!(with("type", json!("legacy")).is_ok());
     let mut legacy_al = ok.clone();
@@ -305,7 +309,8 @@ fn preview_of_mainnet_vectors() {
     assert!(p.from.is_some());
     assert!(p.warnings.is_empty(), "{:?}", p.warnings);
     assert_eq!(p.chain_name.as_deref().map(|n| n.contains("Ethereum")), Some(true));
-    assert!(preview_raw("0x03f8", &Default::default()).unwrap_err().contains("not supported"));
+    assert!(preview_raw("0x03f8", &Default::default()).unwrap_err().contains("not an EVM transaction"));
+    assert!(preview_raw("0x05c0", &Default::default()).is_err());
     assert!(preview_raw("0xzz", &Default::default()).is_err());
 }
 
@@ -402,4 +407,325 @@ fn eip55_rule_matches_the_wallet_signers() {
     let mut abi = base(token);
     abi["call"] = json!({ "kind": "abi", "signature": "transfer(address,uint256)", "args": [bad, "1"] });
     assert!(build(abi).unwrap_err().contains("bad EIP-55 checksum"));
+}
+
+// --- EIP-4844 and EIP-7702 ---
+
+const BLOB_HASH: &str = "0x012a14620978049bf8f016dc98f214d0361f37422aa3fa5fe3b32ddb587f782c";
+
+/// outscript's testdata/evm_typed_mainnet.json "eip4844": mainnet
+/// 0xb5d8606d…, as eth_getRawTransactionByHash gives it (canonical form).
+const MAINNET_4844: &str = "0x03f893018242f8843b9aca0084b2d05e00825208945a2a0698355d06cd5c4e3872d2bc6b9f6a89d39b8080c0843b9aca00e1a0012a14620978049bf8f016dc98f214d0361f37422aa3fa5fe3b32ddb587f782c01a07453fc1d43435827c55dc39b70f15283f6764ca669c2b3bdb2d67d60c1b4f6f4a00ac3648b4d76ab1befaad05b6d9f33681c388a5580ab06ccc7f6f582c1c81917";
+
+/// outscript's testdata/evm_typed_mainnet.json "eip7702": mainnet
+/// 0x0bf666df…, a sponsored delegation of 0xe8a6… to 0x69e6….
+const MAINNET_7702: &str = "0x04f903d10182f3cf8452cf8b558452cf8b558303b34494e8a606ebcf5cca7c4e830a5612cb38efbf0e29d180b9030432fba9bb000000000000000000000000000000000000000000000000000000000000006000000000000000000000000000000000000000000000000000000000000000010000000000000000000000000000000000000000000000000000000000000280000000000000000000000000000000000000000000000000000000000000000200000000000000000000000000000000000000000000000000000000000000400000000000000000000000000000000000000000000000000000000000000120000000000000000000000000dac17f958d2ee523a2206206994597c13d831ec7000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000600000000000000000000000000000000000000000000000000000000000000044a9059cbb00000000000000000000000033e2458cf217cad842a3054f11755a45fba5c429000000000000000000000000000000000000000000000000000000000c380d4000000000000000000000000000000000000000000000000000000000000000000000000000000000dac17f958d2ee523a2206206994597c13d831ec7000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000600000000000000000000000000000000000000000000000000000000000000044a9059cbb0000000000000000000000009968f86863cd0b7ce2f965fba2ed2749aa36416f00000000000000000000000000000000000000000000000000000000000887e8000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000041364e0188f4a2b4e59a9a0347427d223d87d1611684008c11d7d0ca416cf37be854ee1d11a475543f0123d43003ddbdb34e0cdca4ae9bcf26a793a29bcfec0ec31b00000000000000000000000000000000000000000000000000000000000000c0f85cf85a019469e6bd1c4082403fc7917a61f6216552fc1a541d8001a0d17723ce6e9d25625444efe201f3d00df50c0bcd8544b2515f6e264efa3b46bea015cc0086b5c478d9cb714267953d0b84392686efe865edd388031d820b00a1d180a0fc8080e7b23652935a9484e1468f07008cc965485869417b131fb99f99fedaa5a02acd2c9d8bf486c2dcc3e3eb14ca77a7f708559bb7c2fd5c47072096c4d74dc0";
+const MAINNET_7702_INPUT: &str = "0x32fba9bb000000000000000000000000000000000000000000000000000000000000006000000000000000000000000000000000000000000000000000000000000000010000000000000000000000000000000000000000000000000000000000000280000000000000000000000000000000000000000000000000000000000000000200000000000000000000000000000000000000000000000000000000000000400000000000000000000000000000000000000000000000000000000000000120000000000000000000000000dac17f958d2ee523a2206206994597c13d831ec7000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000600000000000000000000000000000000000000000000000000000000000000044a9059cbb00000000000000000000000033e2458cf217cad842a3054f11755a45fba5c429000000000000000000000000000000000000000000000000000000000c380d4000000000000000000000000000000000000000000000000000000000000000000000000000000000dac17f958d2ee523a2206206994597c13d831ec7000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000600000000000000000000000000000000000000000000000000000000000000044a9059cbb0000000000000000000000009968f86863cd0b7ce2f965fba2ed2749aa36416f00000000000000000000000000000000000000000000000000000000000887e8000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000041364e0188f4a2b4e59a9a0347427d223d87d1611684008c11d7d0ca416cf37be854ee1d11a475543f0123d43003ddbdb34e0cdca4ae9bcf26a793a29bcfec0ec31b00000000000000000000000000000000000000000000000000000000000000";
+
+fn mainnet_4844_spec() -> Value {
+    json!({
+        "key": "", "chainId": 1, "type": "eip4844", "nonce": "0x42f8", "gas": "0x5208",
+        "maxFeePerGas": "0xb2d05e00", "maxPriorityFeePerGas": "0x3b9aca00",
+        "to": "0x5a2a0698355d06cd5c4e3872d2bc6b9f6a89d39b", "value": "0x0",
+        "maxFeePerBlobGas": "0x3b9aca00", "blobVersionedHashes": [BLOB_HASH]
+    })
+}
+
+fn mainnet_7702_spec() -> Value {
+    json!({
+        "key": "", "chainId": 1, "nonce": "0xf3cf", "gas": "0x3b344",
+        "maxFeePerGas": "0x52cf8b55", "maxPriorityFeePerGas": "0x52cf8b55",
+        "to": "0xe8a606ebcf5cca7c4e830a5612cb38efbf0e29d1", "value": "0x0", "data": MAINNET_7702_INPUT,
+        "authorizationList": [{
+            "chainId": "0x1", "address": "0x69e6bd1c4082403fc7917a61f6216552fc1a541d", "nonce": "0x0", "yParity": "0x1",
+            "r": "0xd17723ce6e9d25625444efe201f3d00df50c0bcd8544b2515f6e264efa3b46be",
+            "s": "0x15cc0086b5c478d9cb714267953d0b84392686efe865edd388031d820b00a1d1"
+        }]
+    })
+}
+
+/// `r ‖ s ‖ yParity` of a node's JSON.
+fn sig_of(r: &str, s: &str, y: u8) -> Vec<u8> {
+    let mut sig = word32(r, "r").unwrap().to_vec();
+    sig.extend_from_slice(&word32(s, "s").unwrap());
+    sig.push(y);
+    sig
+}
+
+#[test]
+fn mainnet_4844_and_7702_rebuild_from_a_spec() {
+    // the spec + the mainnet signature = the mainnet bytes
+    let s = spec(mainnet_4844_spec());
+    let sig = sig_of("0x7453fc1d43435827c55dc39b70f15283f6764ca669c2b3bdb2d67d60c1b4f6f4", "0xac3648b4d76ab1befaad05b6d9f33681c388a5580ab06ccc7f6f582c1c81917", 1);
+    let t = attach_signature(&s, &sig, Some("0x9fb23129982c993743eb9bb156af8cc8fa2ac761"), None).unwrap();
+    assert_eq!(t.raw, MAINNET_4844);
+    assert_eq!(t.tx_type, "eip4844");
+    assert_eq!(t.hash, "0xb5d8606dd497ee6318b3e14fde9c945b28ccc38dc19b3f8faeb39a47dd83e456");
+    assert!(t.network_raw.is_none());
+
+    let s = spec(mainnet_7702_spec());
+    assert_eq!(s.kind(), Some(TxKind::Eip7702), "inferred from the authorization list");
+    let sig = sig_of("0xfc8080e7b23652935a9484e1468f07008cc965485869417b131fb99f99fedaa5", "0x2acd2c9d8bf486c2dcc3e3eb14ca77a7f708559bb7c2fd5c47072096c4d74dc0", 0);
+    let t = attach_signature(&s, &sig, Some("0xe3abed9c348aecb545b3d717f4c7b0694741d98b"), None).unwrap();
+    assert_eq!(t.raw, MAINNET_7702);
+    assert_eq!(t.tx_type, "eip7702");
+    assert_eq!(t.hash, "0x0bf666dfbcde3c27f46a0b709708783b1a0fb2d3718c5f699a8f9cf0fffac5af");
+    assert_eq!(prepare(&s).unwrap().signing_hash, t.signing_hash);
+
+    // a signed authorization naming another authority is refused
+    let mut v = mainnet_7702_spec();
+    v["authorizationList"][0]["authority"] = json!("0x3535353535353535353535353535353535353535");
+    assert!(spec(v).build().unwrap_err().contains("not the expected authority"));
+    // a malleable (high-s) authorization is refused
+    let mut v = mainnet_7702_spec();
+    v["authorizationList"][0]["s"] = json!("0xea33ff794a3b87263480bd986ac2f47a8128564fc6e2ba67378b40aac535a4b0");
+    assert!(spec(v).build().unwrap_err().contains("recovers no authority"));
+}
+
+#[test]
+fn mainnet_4844_and_7702_preview() {
+    let p = preview_raw(MAINNET_4844, &Default::default()).unwrap();
+    assert_eq!(p.tx_type, "eip4844");
+    assert_eq!(p.from.as_deref().map(str::to_lowercase).as_deref(), Some("0x9fb23129982c993743eb9bb156af8cc8fa2ac761"));
+    assert_eq!(p.blob_versioned_hashes, vec![BLOB_HASH.to_string()]);
+    assert_eq!(p.blob_gas, Some(131_072));
+    assert_eq!(p.max_fee_per_blob_gas.as_deref(), Some("1000000000"));
+    assert_eq!(p.max_blob_fee_cost.as_deref(), Some("131072000000000"));
+    // gas × max fee + blob gas × max blob fee
+    assert_eq!(p.max_total_cost.as_deref(), Some((21_000u128 * 3_000_000_000 + 131_072_000_000_000).to_string().as_str()));
+    let codes: Vec<&str> = p.warnings.iter().map(|w| w.code).collect();
+    assert_eq!(codes, ["noBlobSidecar"]);
+
+    let p = preview_raw(MAINNET_7702, &Default::default()).unwrap();
+    assert_eq!(p.tx_type, "eip7702");
+    assert_eq!(p.max_fee_per_gas.as_deref(), Some("1389333333"));
+    let [a] = p.authorizations.as_slice() else { panic!("{:?}", p.authorizations) };
+    assert_eq!(a.address, checksum(&parse_address("0x69e6bd1c4082403fc7917a61f6216552fc1a541d").unwrap()));
+    assert_eq!((a.chain_id.as_str(), a.nonce, a.signed, a.revocation), ("1", 0, true, false));
+    // the authority is the account the transaction calls
+    assert_eq!(a.authority, p.to);
+    let codes: Vec<&str> = p.warnings.iter().map(|w| w.code).collect();
+    assert_eq!(codes, ["delegation"]);
+    assert!(p.warnings[0].message.contains(p.to.as_deref().unwrap()) && p.warnings[0].message.contains(&a.address));
+}
+
+const DELEGATE: &str = "0x69e6bd1c4082403fc7917a61f6216552fc1a541d";
+const KEY46: &str = "0x4646464646464646464646464646464646464646464646464646464646464646";
+const ADDR46: &str = "0x9d8A62f656a8d1615C1294fd71e9CFb3E4855A4F";
+
+fn delegation(auth: Value) -> EvmTxSpec {
+    spec(json!({
+        "key": "k", "chainId": 1, "nonce": 7, "gas": 100000, "maxFeePerGas": "1000000000", "maxPriorityFeePerGas": "1",
+        "to": ADDR46, "authorizationList": [auth]
+    }))
+}
+
+fn opts(delegate: bool, any_chain: bool) -> SignOptions<'static> {
+    SignOptions { confirm_delegation: delegate, confirm_any_chain: any_chain, sidecar: None }
+}
+
+#[test]
+fn authorizations_signed_here_need_confirmation() {
+    let keys = keys_with("k", KEY46);
+    let s = delegation(json!({ "chainId": 1, "address": DELEGATE, "key": "k" }));
+    // plain sign, prepare and attach never sign an authorization
+    assert!(sign(&keys, &s).unwrap_err().contains("ConfirmDelegation"));
+    assert!(prepare(&s).unwrap_err().contains("evmSign"));
+    let e = sign_with(&keys, &s, &opts(false, true)).unwrap_err();
+    assert!(e.contains("ConfirmDelegation") && e.contains(ADDR46) && e.contains(&checksum(&parse_address(DELEGATE).unwrap())), "{e}");
+
+    let t = sign_with(&keys, &s, &opts(true, false)).unwrap();
+    assert_eq!(t.tx_type, "eip7702");
+    assert_eq!(t.from, ADDR46);
+    let tx = EvmTx::from_bytes(&hex_decode(&t.raw).unwrap()).unwrap();
+    let [auth] = tx.authorization_list.as_slice() else { panic!() };
+    // the sender's own authorization: the transaction's nonce + 1
+    assert_eq!((auth.nonce, auth.chain_id), (8, U256::ONE));
+    assert_eq!(checksum(&auth.recover_authority().unwrap()), ADDR46);
+    // the same signature as outscript's own signer (RFC 6979)
+    let mut theirs = EvmAuthorization::new(1u64, parse_address(DELEGATE).unwrap(), 8);
+    theirs.sign(&outscript::crypto::secp256k1::SecpPrivateKey::from_bytes(&key_from_hex(KEY46)).unwrap()).unwrap();
+    assert_eq!(*auth, theirs);
+    let p = preview_raw(&t.raw, &Default::default()).unwrap();
+    let codes: Vec<&str> = p.warnings.iter().map(|w| w.code).collect();
+    assert_eq!(codes, ["delegation"]);
+
+    // the sender's authorization at another nonce would be skipped: refused
+    let bad = delegation(json!({ "chainId": 1, "address": DELEGATE, "key": "k", "nonce": 7 }));
+    assert!(sign_with(&keys, &bad, &opts(true, false)).unwrap_err().contains("+ 1 (8)"));
+    // and so is a pre-signed one, once the sender is known
+    let mut at7 = EvmAuthorization::new(1u64, parse_address(DELEGATE).unwrap(), 7);
+    at7.sign(&outscript::crypto::secp256k1::SecpPrivateKey::from_bytes(&key_from_hex(KEY46)).unwrap()).unwrap();
+    let mut pre = serde_json::to_value(&s).unwrap();
+    pre["authorizationList"][0] = json!({
+        "chainId": 1, "address": DELEGATE, "nonce": 7, "yParity": at7.y_parity, "r": hex_encode(&at7.r), "s": hex_encode(&at7.s)
+    });
+    assert!(spec(pre.clone()).build().is_ok(), "the sender is not known yet");
+    assert!(sign(&keys, &spec(pre.clone())).unwrap_err().contains("+ 1 (8)"));
+    // the preview of it says so, once it knows the sender
+    let mut ps = spec(pre);
+    ps.from = Some(ADDR46.into());
+    let codes: Vec<&str> = preview_spec(&ps, &Default::default()).unwrap().warnings.iter().map(|w| w.code).collect();
+    assert!(codes.contains(&"authorizationNonce"), "{codes:?}");
+    // another key's authorization needs its nonce
+    let mut keys2 = keys_with("k", KEY46);
+    keys2.add_secp256k1("other", [7; 32]);
+    let other = delegation(json!({ "chainId": 1, "address": DELEGATE, "key": "other" }));
+    assert!(sign_with(&keys2, &other, &opts(true, false)).unwrap_err().contains("nonce is missing"));
+    let other = delegation(json!({ "chainId": 1, "address": DELEGATE, "key": "other", "nonce": 0 }));
+    let t = sign_with(&keys2, &other, &opts(true, false)).unwrap();
+    let p = preview_raw(&t.raw, &Default::default()).unwrap();
+    assert_ne!(p.authorizations[0].authority, p.from);
+
+    // chain id 0: valid everywhere, a confirmation of its own
+    let any = delegation(json!({ "chainId": 0, "address": DELEGATE, "key": "k" }));
+    assert!(sign_with(&keys, &any, &opts(true, false)).unwrap_err().contains("ConfirmAnyChain"));
+    let t = sign_with(&keys, &any, &opts(true, true)).unwrap();
+    let codes: Vec<&str> = preview_raw(&t.raw, &Default::default()).unwrap().warnings.iter().map(|w| w.code).collect();
+    assert_eq!(codes, ["delegation", "delegationAnyChain"]);
+    // another chain's authorization would be skipped: refused
+    let foreign = delegation(json!({ "chainId": 10, "address": DELEGATE, "key": "k" }));
+    assert!(sign_with(&keys, &foreign, &opts(true, true)).unwrap_err().contains("chain 10"));
+    // chainId has no default
+    let mut v = serde_json::to_value(&delegation(json!({ "chainId": 1, "address": DELEGATE, "key": "k" }))).unwrap();
+    v["authorizationList"][0].as_object_mut().unwrap().remove("chainId");
+    assert!(serde_json::from_value::<EvmTxSpec>(v).unwrap_err().to_string().contains("chainId"));
+
+    // revoking (the zero address) needs no delegation confirmation
+    let revoke = delegation(json!({ "chainId": 1, "address": "0x0000000000000000000000000000000000000000", "key": "k" }));
+    let t = sign_with(&keys, &revoke, &SignOptions::default()).unwrap();
+    let p = preview_raw(&t.raw, &Default::default()).unwrap();
+    assert!(p.authorizations[0].revocation);
+    let codes: Vec<&str> = p.warnings.iter().map(|w| w.code).collect();
+    assert_eq!(codes, ["revokeDelegation"]);
+    // ...but a revocation on every chain still needs ConfirmAnyChain
+    let revoke_any = delegation(json!({ "chainId": 0, "address": "0x0000000000000000000000000000000000000000", "key": "k" }));
+    assert!(sign_with(&keys, &revoke_any, &SignOptions::default()).unwrap_err().contains("ConfirmAnyChain"));
+}
+
+#[test]
+fn set_code_and_blob_shapes_are_checked() {
+    let keys = keys_with("k", KEY46);
+    // a set-code or blob transaction cannot create a contract
+    let mut v = serde_json::to_value(&delegation(json!({ "chainId": 1, "address": DELEGATE, "key": "k" }))).unwrap();
+    v.as_object_mut().unwrap().remove("to");
+    v["data"] = json!("0x6000");
+    assert!(spec(v).build_unsigned_authorizations().unwrap_err().contains("cannot create a contract"));
+    // an empty list, or a list on another type
+    let mut v = serde_json::to_value(&delegation(json!({ "chainId": 1, "address": DELEGATE, "key": "k" }))).unwrap();
+    v["type"] = json!("eip1559");
+    assert!(spec(v.clone()).build_unsigned_authorizations().unwrap_err().contains("for an eip7702"));
+    v["type"] = json!("eip7702");
+    v["authorizationList"] = json!([]);
+    assert!(spec(v).build().unwrap_err().contains("at least one authorization"));
+    // both a key and a signature
+    let both = delegation(json!({ "chainId": 1, "address": DELEGATE, "key": "k", "nonce": 8, "yParity": 0, "r": "0x01", "s": "0x01" }));
+    assert!(sign_with(&keys, &both, &opts(true, true)).unwrap_err().contains("not both"));
+    // the preview of a spec with an authorization still to sign
+    let mut s = delegation(json!({ "chainId": 1, "address": DELEGATE, "key": "k", "authority": ADDR46 }));
+    s.from = Some(ADDR46.into());
+    let p = preview_spec(&s, &Default::default()).unwrap();
+    assert_eq!((p.authorizations[0].nonce, p.authorizations[0].signed), (8, false));
+    assert_eq!(p.authorizations[0].authority.as_deref(), Some(ADDR46));
+    let codes: Vec<&str> = p.warnings.iter().map(|w| w.code).collect();
+    assert!(codes.contains(&"unsignedAuthorization") && codes.contains(&"delegation"), "{codes:?}");
+
+    // blobs: version 0x01 hashes, a max blob fee, a `to`
+    let mut b = mainnet_4844_spec();
+    b["blobVersionedHashes"] = json!(["0x022a14620978049bf8f016dc98f214d0361f37422aa3fa5fe3b32ddb587f782c"]);
+    assert!(spec(b).build().unwrap_err().contains("version 0x02"));
+    let mut b = mainnet_4844_spec();
+    b["blobVersionedHashes"] = json!([]);
+    assert!(spec(b).build().unwrap_err().contains("at least one blob"));
+    let mut b = mainnet_4844_spec();
+    b.as_object_mut().unwrap().remove("maxFeePerBlobGas");
+    assert!(spec(b).build().unwrap_err().contains("maxFeePerBlobGas"));
+    let mut b = mainnet_4844_spec();
+    b["type"] = json!("eip1559");
+    assert!(spec(b).build().unwrap_err().contains("for an eip4844"));
+}
+
+/// The zero blob, whose KZG commitment (and proof) is the point at
+/// infinity: a sidecar that needs no KZG library to write.
+fn zero_blob_sidecar(proofs: usize) -> BlobSidecarSpec {
+    let mut infinity = vec![0u8; 48];
+    infinity[0] = 0xc0;
+    BlobSidecarSpec {
+        blobs: vec![hex_encode(&vec![0u8; 131_072])],
+        commitments: vec![hex_encode(&infinity)],
+        proofs: vec![hex_encode(&infinity); proofs],
+        version: None,
+    }
+}
+
+#[test]
+fn blob_sidecar_gives_the_network_form() {
+    let keys = keys_with("k", KEY46);
+    let sc = zero_blob_sidecar(1);
+    let hash = hex_encode(&EvmBlobSidecar::versioned_hash(&word48(&sc.commitments[0])));
+    let mut v = mainnet_4844_spec();
+    v["key"] = json!("k");
+    v["blobVersionedHashes"] = json!([hash]);
+    let s = spec(v);
+    for (sidecar, version) in [(zero_blob_sidecar(1), 0u8), (zero_blob_sidecar(CELL_PROOFS_PER_BLOB), 1)] {
+        let t = sign_with(&keys, &s, &SignOptions { sidecar: Some(&sidecar), ..Default::default() }).unwrap();
+        let net = t.network_raw.clone().unwrap();
+        assert_eq!(t.broadcast_raw(), net);
+        let back = EvmTx::parse_network_transaction(&hex_decode(&net).unwrap()).unwrap();
+        assert_eq!(hex_encode(&back.hash().unwrap()), t.hash);
+        assert_eq!(back.blob_sidecar.as_ref().unwrap().version, version);
+        // the canonical form is the one signed and hashed
+        assert_eq!(t.raw, sign(&keys, &s).unwrap().raw);
+        let p = preview_raw(&net, &Default::default()).unwrap();
+        assert_eq!((p.blob_sidecar_version, p.hash.as_deref()), (Some(version), Some(t.hash.as_str())));
+        assert!(p.warnings.is_empty(), "{:?}", p.warnings);
+        assert!(online::parse_for_broadcast(&hex_decode(&net).unwrap()).is_ok());
+    }
+    // nodes do not take the canonical form
+    let canonical = sign(&keys, &s).unwrap().raw;
+    assert!(online::parse_for_broadcast(&hex_decode(&canonical).unwrap()).unwrap_err().contains("network form"));
+    // a sidecar of other blobs is refused
+    let e = sign_with(&keys, &spec(mainnet_4844_spec()).with_key("k"), &SignOptions { sidecar: Some(&sc), ..Default::default() }).unwrap_err();
+    assert!(e.contains("does not match"), "{e}");
+    // and one on another type
+    let plain = spec(json!({"key": "k", "chainId": 1, "nonce": 0, "gas": 21000, "gasPrice": "1", "to": ADDR46}));
+    assert!(sign_with(&keys, &plain, &SignOptions { sidecar: Some(&sc), ..Default::default() }).unwrap_err().contains("eip4844"));
+}
+
+fn word48(h: &str) -> [u8; 48] {
+    hex_decode(h).unwrap().try_into().unwrap()
+}
+
+impl EvmTxSpec {
+    fn with_key(mut self, k: &str) -> Self {
+        self.key = k.into();
+        self
+    }
+}
+
+#[test]
+fn a_lone_authorization() {
+    let keys = keys_with("k", KEY46);
+    let a = |v: Value| serde_json::from_value::<AuthorizationSpec>(v).unwrap();
+    let want = a(json!({ "chainId": 1, "address": DELEGATE, "nonce": 3 }));
+    assert!(sign_authorization(&keys, "k", &want, &SignOptions::default()).unwrap_err().contains("ConfirmDelegation"));
+    let out = sign_authorization(&keys, "k", &want, &opts(true, false)).unwrap();
+    assert_eq!(out.authority, ADDR46);
+    assert!(!out.revocation);
+    assert_eq!(out.warnings.iter().map(|w| w.code).collect::<Vec<_>>(), ["delegation"]);
+    // the output is an authorizationList entry that checks out
+    let back = out.authorization.to_signed(0).unwrap();
+    assert_eq!(hex_encode(&back.signing_hash()), out.signing_hash);
+    assert_eq!(checksum(&back.recover_authority().unwrap()), ADDR46);
+    // a sponsor carries it: the authority is not the sender
+    let mut s = delegation(serde_json::to_value(&out.authorization).unwrap());
+    s.key = "sponsor".into();
+    let mut keys2 = keys_with("k", KEY46);
+    keys2.add_secp256k1("sponsor", [9; 32]);
+    let t = sign(&keys2, &s).unwrap();
+    let p = preview_raw(&t.raw, &Default::default()).unwrap();
+    assert_eq!(p.authorizations[0].authority.as_deref(), Some(ADDR46));
+    // no nonce, no default
+    let no_nonce = a(json!({ "chainId": 1, "address": DELEGATE }));
+    assert!(sign_authorization(&keys, "k", &no_nonce, &opts(true, true)).unwrap_err().contains("nonce"));
 }
