@@ -19,21 +19,45 @@ QR or pastes a `wc:…` URI).
 ## Step 1 — start the relay
 
 ```dart
-await client.walletConnect.start(
-  projectId: myProjectId,
-  relayUrl: 'ws://relay.internal:8080',
-);
+final clientId = await client.walletConnect.start(projectId: myProjectId);
 ```
 
-This opens the WebSocket and starts the reader that turns relay
-traffic into `wc_session_propose` / `wc_session_request` events. Call
-it once at app startup.
+This connects to the public relay (`wss://relay.walletconnect.org`),
+authenticates, and starts the reader that turns relay traffic into
+`wc_session_propose` / `wc_session_request` events. Call it once at app
+startup.
 
-> **Current limitation.** The Rust core dials plain `ws://` relays
-> only: no TLS and no project-id authentication. The public
-> `wss://relay.walletconnect.com` cannot be reached yet; use a relay
-> you run (or a local proxy that adds TLS and auth). `relayUrl` is
-> required in practice.
+- **TLS.** `wss://` runs over libwallet's pure-Rust TLS stack (rsurl's
+  purecrypto backend, TLS 1.2/1.3). The certificate chain must lead to
+  one of the Mozilla-derived roots libwallet embeds (the `cacrt` bundle
+  every libwallet HTTPS request uses; the OS store is not read) and must
+  name the relay's host. Verification cannot be turned off.
+- **Authentication.** The relay requires the `projectId` and an `auth`
+  token on the connection URL. libwallet signs that token (an EdDSA
+  did-jwt: issuer `did:key` of the relay client key, audience the relay
+  URL, one-day lifetime, a fresh random `sub` per connection) with an
+  Ed25519 key it generates on first use and keeps in its config store.
+  `start` returns that key's `did:key`, the wallet's relay client id.
+- **Other relays.** Pass `relayUrl` to use another relay: `wss://` for
+  a real one, `ws://` for a local or test relay. With an explicit
+  `relayUrl` and an empty `projectId`, libwallet dials the URL without
+  any authentication.
+
+```dart
+// Local test relay, no authentication.
+await client.walletConnect.start(projectId: '', relayUrl: 'ws://127.0.0.1:5555');
+```
+
+> **The relay client id is linkable.** The relay sees the same client id
+> on every connection, whatever the project id or dApp. It addresses the
+> wallet's offline mailbox, and it lets the relay operator tie all of
+> this wallet's WalletConnect sessions together. To start over with a new
+> id, call `start(projectId: …, rotateClientId: true)`. Messages the relay
+> was holding for the old id are then lost, so rotate between sessions,
+> not during them.
+
+Only the native builds have a relay connection. The web wallet (wasm)
+has no WalletConnect support.
 
 ## Step 2 — pair
 
@@ -176,20 +200,28 @@ that lists both WebView sites and `wc:` sessions.
 
 | Symptom | Cause |
 |---|---|
-| `ProjectID is required` | No projectId passed; register at cloud.walletconnect.com |
-| dApp QR shows "trying to connect" forever | Relay dial failed — check your projectId is valid for the chosen relayUrl |
+| `ProjectId required for the public relay` | No projectId passed; register at cloud.walletconnect.com |
+| `ws handshake: HTTP error: 401 Unauthorized` | The relay refused the projectId or token: check the projectId (and any allow-list on it in WalletConnect Cloud) |
+| `relay TLS …: UnknownIssuer` / `BadCertificate` | The relay's certificate does not chain to a trusted root or does not name the relay's host (a TLS-intercepting proxy does this). libwallet will not connect |
+| dApp QR shows "trying to connect" forever | Wallet and dApp are on different relays, or the wallet's relay connection dropped; restart with `stop()` / `start()` |
 | Proposals arrive but session never settles | dApp rejected your accounts — inspect the `requiredNamespaces` field and make sure your CAIP-10 accounts match every `eip155:*` / `solana:*` chain the dApp asked for |
 | `unknown topic` on `respond` | Session expired (7-day default) or was disconnected — fetch with `sessions()` to confirm |
 | `handle` fails with 4100 | The session is no longer active, or its `wc:` connection was revoked |
 | `handle` fails with 4901 | The request's `chainId` is not the wallet's current network: switch networks (`Network:setCurrent`) and let the dApp retry |
 | `handle` fails with 400 "no such pending WalletConnect request" | Already handled, never received on that session, or dropped (more than 32 unhandled requests queue per session) |
-| `relay URL must be ws://` | The core does not dial `wss://` yet; see Step 1 |
+| `relay URL … must start with ws:// or wss://` | Malformed `relayUrl` |
 
 ## Security notes
 
-- libwallet's stored Ed25519 relay identity key lets the same wallet
+- libwallet's stored Ed25519 relay client key lets the same wallet
   re-authenticate with the relay after restart. It's never shared with
-  dApps and never leaves the device.
+  dApps and never leaves the device; only its public key (the client id)
+  is sent to the relay. It controls no funds and is stored in the config
+  store, not the vault. The client id is linkable across sessions; see
+  Step 1 for rotation.
+- The relay connection carries no `Origin`, bundle id or user-agent, so
+  a projectId restricted to an allow-list in WalletConnect Cloud may be
+  refused (untested); leave the wallet's projectId unrestricted.
 - Session symmetric keys are stored in the SQL database alongside the
   rest of libwallet's state. Protect that directory at the OS level.
 - `sessions()` lists active rows; one can be past its expiry until its

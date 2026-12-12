@@ -89,7 +89,11 @@ A dApp reaches libwallet in two ways:
   Approving one records its accounts as the connection of the synthetic
   origin `wc:<sessionTopic>`; each session request is then passed to
   `WalletConnect:handle {Topic, Id}`, which runs it through the same
-  `Web3:request` pipeline under that origin. See
+  `Web3:request` pipeline under that origin. The relay connection is
+  `wss://` (verified TLS) authenticated with the app's projectId and a
+  per-wallet Ed25519 relay key, whose `did:key` client id the relay sees
+  on every connection (linkable; rotate with `RotateClientId`). Native
+  only: the web build has no WalletConnect. See
   [walletconnect_integration.md](../dart/doc/walletconnect_integration.md).
 
 Anything privileged becomes a **pending request**: libwallet stores it,
@@ -432,16 +436,25 @@ Other properties that matter for a test setup:
   [webview_integration.md](../dart/doc/webview_integration.md): yes**, for
   the extension campaign and `WSR-PERM-010~Mobile`. Nothing in the dApp
   depends on a particular wallet brand.
-- **WalletConnect (mobile campaign): not yet, now because of the relay
-  transport.** Request routing works: approved sessions are connected as
-  `wc:<topic>` and `WalletConnect:handle` sends their requests through the
-  normal prompts, so `WSR-PERM-007~Mobile` and the WalletConnect transport
-  of the other checks can be exercised once a session exists. But the core
-  dials plain `ws://` relays only (`walletconnect::connect_ws`): no TLS and
-  no project-id authentication, so it cannot reach the public relay that
-  the campaign's Reown AppKit dApp uses. A TLS-terminating, authenticating
-  proxy in front of it, or `wss://` + project-id support in `connect_ws`,
-  is what is left.
+- **WalletConnect (mobile campaign): unblocked in the core, not yet run.**
+  Request routing works: approved sessions are connected as `wc:<topic>`
+  and `WalletConnect:handle` sends their requests through the normal
+  prompts. The relay transport now reaches the public relay:
+  `WalletConnect:start {ProjectId}` (Dart `start(projectId:)`) dials
+  `wss://relay.walletconnect.org` over TLS (rsurl's purecrypto backend,
+  certificate chain and host name verified against the embedded `cacrt`
+  roots) and authenticates with the `projectId` and an Ed25519 did-jwt, as
+  the relay's client-auth spec requires (`walletconnect::connect_relay`,
+  `authenticated_relay_url`). Verified: the JWT matches the WalletConnect
+  specs' test vector byte for byte, a local `wss://` relay with a test CA
+  works end to end, an untrusted issuer and a host mismatch are refused,
+  and a TLS 1.3 handshake with the real relay succeeds (it answers 401
+  without a projectId). Not verified: an authenticated session against
+  the real relay with a real projectId, and a pass of the mobile campaign.
+  The relay connection does not reconnect on its own: if it drops, call
+  `stop()` and `start()` again (stored sessions are resubscribed).
+  The relay sees one stable client id (`did:key`) per wallet, which links
+  its sessions; `RotateClientId` replaces it.
 
 ### Steps a human can follow today
 
@@ -458,13 +471,17 @@ Other properties that matter for a test setup:
    `https://wsf.tools/wizard/mobile/WSR-PERM-010`.
 5. For each step, do what the wizard says (usually reject). Take screenshots
    of your app's prompts; they are the evidence the WSR needs.
-6. Skip the WalletConnect-only mobile checks (`WSR-PERM-002~Mobile`,
-   `WSR-PERM-007~Mobile`, and the mobile transport of the others) until the
-   core can reach the public WalletConnect relay (see above). The routing
-   they test is in place: wire `WalletConnect:handle` as in
-   [walletconnect_integration.md](../dart/doc/walletconnect_integration.md),
-   and keep Polygon current, since requests for another chain are refused
-   with 4901.
+6. For the WalletConnect mobile checks (`WSR-PERM-002~Mobile`,
+   `WSR-PERM-007~Mobile`, and the mobile transport of the others), wire
+   WalletConnect as in
+   [walletconnect_integration.md](../dart/doc/walletconnect_integration.md):
+   `start(projectId:)` with your WalletConnect Cloud project id (no
+   `relayUrl`, so the public relay the dApp's Reown AppKit uses), a QR / URI
+   entry that calls `pair`, a proposal sheet, and `WalletConnect:handle`
+   for every request. Open `https://wsf.tools/wizard/mobile/` on another
+   device, scan its QR code, and keep Polygon current, since requests for
+   another chain are refused with 4901. This path has not been run against
+   the real relay yet; report what fails.
 
 What to expect from libwallet itself:
 

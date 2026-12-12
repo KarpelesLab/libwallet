@@ -52,6 +52,20 @@
   the backfilled history, whose rows name token accounts: a destination that
   is the associated token account of the checked address (or of a contact
   or own account) counts as a send to that wallet.
+- **WalletConnect reaches the public relay.** **(change)**
+  `walletConnect.start(projectId:)` now connects to
+  `wss://relay.walletconnect.org` by default: TLS through libwallet's
+  pure-Rust stack with the certificate chain and host name always
+  verified, and the relay's client authentication (`projectId` plus an
+  EdDSA did-jwt signed by an Ed25519 relay key libwallet generates once
+  and keeps). `start` now returns the relay client id (a `did:key`, or
+  null when unauthenticated) instead of `void`. The relay sees that id on
+  every connection, so it can link the wallet's sessions; the new
+  `rotateClientId: true` replaces the key. `relayUrl` still overrides
+  the relay (`wss://`, or `ws://` for local and test relays; with an
+  empty `projectId` that URL is dialled without authentication). Stored
+  active sessions are resubscribed on `start`. Before this, the core only
+  dialled `ws://` and ignored `projectId`. Native only, as before.
 - **EIP-55 checks on every EVM signing path.** **(change)** A recipient
   written in mixed case must be its exact EIP-55 checksum on every EVM
   signer: the Ledger, air-gap, CatCard and Bitfi flows used to sign such a
