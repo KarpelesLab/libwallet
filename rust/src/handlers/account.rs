@@ -1873,12 +1873,14 @@ pub(crate) fn account_json(env: &Env, a: &crate::models::account::Account) -> Va
     v
 }
 
-/// [`account_json`] for each of an import reply's `accounts`.
+/// [`account_json`] for each of an import reply's `accounts` and `existing`.
 pub(crate) fn with_account_chains(env: &Env, reply: &mut Value) {
-    if let Some(list) = reply.get_mut("accounts").and_then(Value::as_array_mut) {
-        for a in list.iter_mut() {
-            if let Ok(acct) = serde_json::from_value::<crate::models::account::Account>(a.clone()) {
-                *a = account_json(env, &acct);
+    for key in ["accounts", "existing"] {
+        if let Some(list) = reply.get_mut(key).and_then(Value::as_array_mut) {
+            for a in list.iter_mut() {
+                if let Ok(acct) = serde_json::from_value::<crate::models::account::Account>(a.clone()) {
+                    *a = account_json(env, &acct);
+                }
             }
         }
     }
