@@ -328,7 +328,7 @@ fn elementary(w: &str) -> Result<AbiType, String> {
             return None;
         }
         let b: u32 = n.parse().ok()?;
-        (b % 8 == 0 && (8..=256).contains(&b)).then_some(b)
+        (b.is_multiple_of(8) && (8..=256).contains(&b)).then_some(b)
     };
     let t = match w {
         "address" => AbiType::Address,
@@ -617,9 +617,9 @@ fn decode_word(t: &AbiType, w: &[u8; 32]) -> Result<Value, String> {
             let mag = if neg { (!n).wrapping_add(U256::ONE) } else { n };
             // sign-extension check: the value must fit `bits`
             let fits = if neg {
-                mag.bits() <= bits - 1 || mag == pow2(bits - 1)
+                mag.bits() < *bits || mag == pow2(bits - 1)
             } else {
-                mag.bits() <= bits - 1
+                mag.bits() < *bits
             };
             if !fits {
                 return Err(format!("int{bits} out of range"));

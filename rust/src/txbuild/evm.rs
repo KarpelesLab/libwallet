@@ -76,7 +76,7 @@ pub(crate) fn hex_encode(b: &[u8]) -> String {
 /// Hex with an optional `0x` prefix, an even number of digits.
 pub(crate) fn hex_decode(s: &str) -> Result<Vec<u8>, String> {
     let h = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")).unwrap_or(s);
-    if h.len() % 2 != 0 {
+    if !h.len().is_multiple_of(2) {
         return Err(format!("odd-length hex {s:?}"));
     }
     let nib = |c: u8| -> Result<u8, String> {
@@ -508,9 +508,12 @@ fn kind_name(tx: &EvmTx) -> &'static str {
     TxKind::of(tx.tx_type).map(TxKind::name).unwrap_or("unknown")
 }
 
-/// Sign `digest` with the key `key`: `(r, s, recovery id 0/1, address)`. The
-/// secret only lives inside the KeySource closure.
-pub(crate) fn sign_digest(keys: &dyn KeySource, key: &str, digest: &[u8; 32]) -> Result<([u8; 32], [u8; 32], u8, [u8; 20]), String> {
+/// `(r, s, recovery id 0/1, signer address)`.
+pub(crate) type DigestSignature = ([u8; 32], [u8; 32], u8, [u8; 20]);
+
+/// Sign `digest` with the key `key`. The secret only lives inside the
+/// KeySource closure.
+pub(crate) fn sign_digest(keys: &dyn KeySource, key: &str, digest: &[u8; 32]) -> Result<DigestSignature, String> {
     let mut out = None;
     keys.with_secp256k1(key, &mut |secret| {
         let sk = Secp256k1EcdsaPrivateKey::from_bytes(secret).map_err(|_| "not a valid secp256k1 private key".to_string())?;
