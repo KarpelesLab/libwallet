@@ -7,9 +7,10 @@
 //!   `structuredPrimaryType` / `structuredDomain`, `verifyingContractLabel`,
 //!   and a `message_not_text` warning for a message that is not readable text;
 //! - `transaction_sign`: `from`, `network` / `networkId` / `networkName`,
-//!   `sizeBytes`, `evmTransaction`, and a best-effort simulation (decoded call,
-//!   `effects`, `balanceChanges`, `willRevert`, fee, warnings) bounded in time;
-//!   when it fails or runs out of time, `effectsUnavailable` says why;
+//!   `sizeBytes`, `evmTransaction`, the recipient checks of `Recipient:check`
+//!   as warnings, and a best-effort simulation (decoded call, `effects`,
+//!   `balanceChanges`, `willRevert`, fee, warnings) bounded in time; when it
+//!   fails or runs out of time, `effectsUnavailable` says why;
 //! - `chain_switch`: `currentNetwork` / `targetNetwork` as Network objects,
 //!   `isNewNetwork`, `candidateAccounts`;
 //! - `add_network`: `isKnown` / `knownName` / `alreadyExists`.
@@ -17,7 +18,7 @@
 //! Enrichment only ever ADDS display fields. It never writes the fields the
 //! approve arms read (see [`protected`]) and never touches the request's
 //! `Transaction` or `Account`, so what is signed is the same with or without it.
-//! Every warning lands in the one `warnings` list, de-duplicated.
+//! Every warning lands in the one `warnings` list, each once.
 
 use std::time::Duration;
 
@@ -101,7 +102,7 @@ pub(crate) fn enrich(env: &Env, req: &mut Request) {
 }
 
 /// Merge `fields` into `value`, skipping the protected keys, and append
-/// `warnings` to `value.warnings` (one per code + field).
+/// `warnings` to `value.warnings`, each once.
 fn merge(value: &mut Value, protected: &[&str], fields: Map<String, Value>, warnings: Vec<Value>) {
     let Some(obj) = value.as_object_mut() else { return };
     for (k, v) in fields {
@@ -119,8 +120,9 @@ fn merge(value: &mut Value, protected: &[&str], fields: Map<String, Value>, warn
     }
     let Some(list) = list.as_array_mut() else { return };
     for w in warnings {
-        let same = |e: &Value| e.get("code") == w.get("code") && e.get("field").unwrap_or(&Value::Null) == w.get("field").unwrap_or(&Value::Null);
-        if !list.iter().any(same) {
+        // The same check can report twice (the builder and the simulation
+        // both flag a missing checksum; recipient checks run in both).
+        if !list.contains(&w) {
             list.push(w);
         }
     }
@@ -246,14 +248,15 @@ fn transaction_sign(env: &Env, req: &Request) -> (Map<String, Value>, Vec<Value>
         out.insert("evmTransaction".into(), tx.clone());
     }
 
-    // HOOK(G5, recipient checks): when `Recipient:check` (rust/src/recipient.rs)
-    // lands, add its first-time / lookalike / denylist results for the
-    // transaction's recipient here, as `recipient_first_time`,
-    // `recipient_lookalike` and `recipient_denylisted` warnings.
-    warnings.extend(recipient_warnings(env, req));
-
     // The simulation: best-effort and bounded in time.
-    let sim = match simulation_params(req, net.as_ref(), evm, raw) {
+    let params = simulation_params(req, net.as_ref(), evm, raw);
+    // Recipient checks (first time, lookalike, denylisted) are local lookups:
+    // they run whether or not the simulation does, so a slow node never hides
+    // a denylisted payee. The simulation repeats them; the merge keeps one.
+    if let Ok(p) = &params {
+        warnings.extend(recipient_warnings(env, p));
+    }
+    let sim = match params {
         Err(reason) => Err(reason),
         Ok(params) => simulate_bounded(env, &params, simulation_timeout(env)),
     };
@@ -275,10 +278,16 @@ fn transaction_sign(env: &Env, req: &Request) -> (Map<String, Value>, Vec<Value>
     (out, warnings)
 }
 
-/// Recipient checks for the transaction's recipient (G5). Not available yet:
-/// see the HOOK comment in [`transaction_sign`].
-fn recipient_warnings(_env: &Env, _req: &Request) -> Vec<Value> {
-    Vec::new()
+/// The `Recipient:check` warnings (`recipient_first_time`,
+/// `recipient_lookalike`, `recipient_denylisted`) for the payee of the
+/// transaction described by the simulation `params`.
+fn recipient_warnings(env: &Env, params: &Value) -> Vec<Value> {
+    let mut out = json!({});
+    super::recipient::add_simulate_warnings(env, params, &mut out);
+    match out.get_mut("warnings").map(Value::take) {
+        Some(Value::Array(list)) => list,
+        _ => Vec::new(),
+    }
 }
 
 /// Byte length of the raw transaction (hex for bitcoin, base64 for solana).

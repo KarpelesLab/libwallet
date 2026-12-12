@@ -229,6 +229,26 @@ fn simulation_timeout_yields_effects_unavailable() {
     assert_eq!(set_simulation_timeout(&env, &json!({})).unwrap_err().code, 400);
 }
 
+/// Recipient checks are local: a denylisted payee is flagged even when the
+/// node never answers, and reported once when the simulation runs too.
+#[test]
+fn recipient_checks_do_not_depend_on_the_simulation() {
+    let payee = "0x2222222222222222222222222222222222222222";
+    for (rpc, timeout) in [(silent_node(), 200), (mock_node(), 5000)] {
+        let env = env_with(&rpc);
+        set_simulation_timeout(&env, &json!({ "Ms": timeout })).unwrap();
+        super::super::recipient::set_denylist(&env, &json!({ "Addresses": [payee] })).unwrap();
+        let (_, addr, _) = connected_account(&env);
+        let body = json!({ "origin": HOST, "query": { "method": "eth_sendTransaction", "params": [{ "from": addr, "to": payee, "value": "0x1" }] } });
+        with_pending(&env, body, |r| {
+            let v = r.value.as_ref().unwrap();
+            let c = codes(v);
+            assert_eq!(c.iter().filter(|c| *c == "recipient_denylisted").count(), 1, "{rpc}: {v}");
+            assert_eq!(v.get("simulated").is_some(), timeout == 5000, "{v}");
+        });
+    }
+}
+
 #[test]
 fn chain_switch_prompt_carries_network_objects_and_still_switches() {
     let env = env_with("https://rpc.invalid");
@@ -381,11 +401,13 @@ fn merge_skips_protected_fields_and_dedups_warnings() {
     let mut fields = Map::new();
     fields.insert("method".into(), json!("eth_sign"));
     fields.insert("from".into(), json!("0x1"));
-    merge(&mut v, protected("message_sign"), fields, vec![json!({ "code": "a", "field": "to" }), json!({ "code": "b", "field": "" })]);
+    let other_a = json!({ "code": "a", "field": "to", "lookalike": "0x2" });
+    merge(&mut v, protected("message_sign"), fields, vec![json!({ "code": "a", "field": "to" }), json!({ "code": "b", "field": "" }), other_a.clone(), other_a]);
     assert_eq!(v["method"], "personal_sign");
     assert_eq!(v["from"], "0x1");
     let codes: Vec<&str> = v["warnings"].as_array().unwrap().iter().map(|w| w["code"].as_str().unwrap()).collect();
-    assert_eq!(codes, ["a", "b"]);
+    // Exact repeats go; two different findings with one code both stay.
+    assert_eq!(codes, ["a", "b", "a"]);
 }
 
 // ── provider events (G11) ────────────────────────────────────────────────
@@ -528,7 +550,7 @@ fn provider_js_only_takes_events_for_its_own_origin() {
         .to_owned();
     let harness = format!(
         r#"
-var window = {{ location: {{ origin: 'https://dapp.example' }}, bridge: {{ postMessage: function () {{}} }},
+var window = {{ location: {{ origin: 'https://dapp.example', protocol: 'https:', hostname: 'dapp.example' }}, isSecureContext: true, bridge: {{ postMessage: function () {{}} }},
   addEventListener: function () {{}}, dispatchEvent: function () {{}} }};
 window.top = window; window.self = window;
 var CustomEvent = function (n, d) {{ this.type = n; this.detail = d && d.detail; }};
