@@ -351,16 +351,38 @@ impl Env {
     /// attempt}` on start (attempt 0) and after a reconnect (the attempt that
     /// succeeded), `{state: "reconnecting", attempt, delayMs}` before each
     /// attempt, and `{state: "stopped", attempt: 0}` from `wc_stop`.
+    ///
+    /// Keepalive runs with [`crate::walletconnect::KeepaliveConfig::default`]
+    /// (see [`Self::wc_start_with_keepalive`]).
     pub fn wc_start_with_dialer(
         self: &Arc<Self>,
         transport: Box<dyn RelayTransport + Send>,
         dialer: Option<crate::walletconnect::RelayDialer>,
     ) -> Result<()> {
+        self.wc_start_with_keepalive(transport, dialer, crate::walletconnect::KeepaliveConfig::default())
+    }
+
+    /// [`Self::wc_start_with_dialer`] with an explicit keepalive: the reader
+    /// pings the relay every `keepalive.interval`, and a connection that
+    /// stays silent (no pong, no frame at all) for `keepalive.timeout` is
+    /// treated as dropped and goes through the same reconnect path as a
+    /// closed one. This catches a half-open TCP connection or an expired
+    /// NAT mapping, which never produce a Close frame or a socket error.
+    /// The ping is written by the reader under the manager lock, like every
+    /// other frame, so it never interleaves with one.
+    pub fn wc_start_with_keepalive(
+        self: &Arc<Self>,
+        transport: Box<dyn RelayTransport + Send>,
+        dialer: Option<crate::walletconnect::RelayDialer>,
+        keepalive: crate::walletconnect::KeepaliveConfig,
+    ) -> Result<()> {
         let mut guard = self.wc.lock().unwrap();
         if guard.is_some() {
             return Err(Error::Env("walletconnect already started".into()));
         }
-        let manager = Arc::new(Mutex::new(WcManager::new(transport)));
+        let mut manager = WcManager::new(transport);
+        manager.set_keepalive(keepalive);
+        let manager = Arc::new(Mutex::new(manager));
         let stop = Arc::new(AtomicBool::new(false));
         let weak: Weak<Env> = Arc::downgrade(self);
         let (mgr, stop2) = (manager.clone(), stop.clone());
@@ -377,6 +399,7 @@ impl Env {
                 let (got, closed) = {
                     let mut m = mgr.lock().unwrap();
                     let got = m.pump(&env);
+                    m.keepalive(std::time::Instant::now());
                     (got, m.transport_closed())
                 };
                 if let Ok(Some((topic, msg))) = got {

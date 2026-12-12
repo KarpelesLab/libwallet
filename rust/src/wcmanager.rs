@@ -61,6 +61,9 @@ pub struct WcManager<T: wc::RelayTransport> {
     /// `wc_sessionRequest`s that passed the namespace checks and wait for
     /// `WalletConnect:handle`, per session topic. In-memory only.
     pending_requests: std::collections::HashMap<String, std::collections::VecDeque<PendingWcRequest>>,
+    /// Keepalive pings and idle detection for the relay connection (see
+    /// [`Self::keepalive`]).
+    keepalive: wc::KeepaliveConfig,
 }
 
 impl<T: wc::RelayTransport> WcManager<T> {
@@ -70,7 +73,33 @@ impl<T: wc::RelayTransport> WcManager<T> {
             pending_proposals: std::collections::HashMap::new(),
             seen_ids: std::collections::HashMap::new(),
             pending_requests: std::collections::HashMap::new(),
+            keepalive: wc::KeepaliveConfig::default(),
         }
+    }
+
+    /// Set the keepalive ping interval and idle timeout (the default is
+    /// [`wc::KeepaliveConfig::default`]; [`wc::KeepaliveConfig::disabled`]
+    /// turns both off). Applies to this and every later connection.
+    pub fn set_keepalive(&mut self, cfg: wc::KeepaliveConfig) {
+        self.keepalive = cfg;
+    }
+
+    pub fn keepalive_config(&self) -> wc::KeepaliveConfig {
+        self.keepalive
+    }
+
+    /// One keepalive tick (the relay reader runs it after every poll): ping
+    /// the relay when due, and mark the connection dropped once it has been
+    /// silent past the timeout, so [`Self::transport_closed`] reports it and
+    /// the reader reconnects. Returns whether the connection is dropped.
+    pub fn keepalive(&mut self, now: std::time::Instant) -> bool {
+        self.client.keepalive(&self.keepalive, now)
+    }
+
+    /// Whether the connection was dropped for silence (rather than closed
+    /// by the relay or a socket error).
+    pub fn idle_timed_out(&self) -> bool {
+        self.client.idle_timed_out()
     }
 
     /// Subscribe to the topic of every stored, unexpired active session (on
@@ -89,7 +118,8 @@ impl<T: wc::RelayTransport> WcManager<T> {
         Ok(n)
     }
 
-    /// Whether the relay connection is gone and a new one must be dialled.
+    /// Whether the relay connection is gone and a new one must be dialled:
+    /// closed by the relay, failed, or silent past the keepalive timeout.
     pub fn transport_closed(&self) -> bool {
         self.client.is_closed()
     }

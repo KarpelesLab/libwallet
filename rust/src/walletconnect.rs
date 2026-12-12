@@ -307,6 +307,79 @@ pub trait RelayTransport {
     fn is_closed(&self) -> bool {
         false
     }
+    /// Send a keepalive ping (a WebSocket Ping frame). Transports without
+    /// one do nothing.
+    fn send_ping(&mut self) -> Result<()> {
+        Ok(())
+    }
+    /// When the last inbound frame of any kind (data, ping, pong) arrived,
+    /// so the owner can tell a silent connection from a quiet one. `None`
+    /// when nothing has arrived yet, or when the transport cannot tell;
+    /// see [`RelayTransport::tracks_inbound`].
+    fn last_inbound(&self) -> Option<std::time::Instant> {
+        None
+    }
+    /// Whether [`RelayTransport::last_inbound`] reports real traffic. Idle
+    /// detection only runs over a transport that does.
+    fn tracks_inbound(&self) -> bool {
+        false
+    }
+}
+
+/// Keepalive and idle detection for a relay connection: send a ping every
+/// `interval`, and treat the connection as dropped when nothing at all (a
+/// pong, a relay ping, a data frame) has arrived for `timeout`. This is
+/// what catches a connection that died without a Close frame or a socket
+/// error (a half-open TCP connection, a NAT mapping that timed out).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeepaliveConfig {
+    /// Time between two pings. Zero disables keepalive and idle detection.
+    pub interval: std::time::Duration,
+    /// Silence after which the connection counts as dropped. Kept above
+    /// `interval`, so a healthy relay always has a ping to answer in time.
+    pub timeout: std::time::Duration,
+}
+
+/// Default time between two keepalive pings.
+pub const DEFAULT_PING_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
+
+impl KeepaliveConfig {
+    /// Ping every `interval`; the connection drops after `timeout` without
+    /// any inbound frame, two intervals when `None`. A `timeout` not above
+    /// `interval` is raised to two intervals. A zero `interval` disables.
+    pub fn new(interval: std::time::Duration, timeout: Option<std::time::Duration>) -> Self {
+        let twice = interval.saturating_mul(2);
+        let timeout = match timeout {
+            Some(t) if t > interval => t,
+            _ => twice,
+        };
+        KeepaliveConfig { interval, timeout }
+    }
+
+    /// No pings, no idle detection.
+    pub fn disabled() -> Self {
+        KeepaliveConfig { interval: std::time::Duration::ZERO, timeout: std::time::Duration::ZERO }
+    }
+
+    pub fn enabled(&self) -> bool {
+        !self.interval.is_zero()
+    }
+}
+
+impl Default for KeepaliveConfig {
+    /// A ping every 30 s; dropped after 60 s without any inbound frame.
+    fn default() -> Self {
+        KeepaliveConfig::new(DEFAULT_PING_INTERVAL, None)
+    }
+}
+
+/// Per-connection keepalive clock (see [`RelayClient::keepalive`]).
+#[derive(Debug, Clone, Copy)]
+struct KeepaliveClock {
+    /// First keepalive tick on this connection: silence is measured from
+    /// here until something arrives.
+    since: std::time::Instant,
+    last_ping: std::time::Instant,
 }
 
 /// A JSON-RPC relay client over a [`RelayTransport`] (Go `RelayClient`): assigns
@@ -315,11 +388,61 @@ pub trait RelayTransport {
 pub struct RelayClient<T: RelayTransport> {
     transport: T,
     next_id: i64,
+    /// Started on the first [`Self::keepalive`] tick (not in `new`, which
+    /// must not read the clock on wasm).
+    keepalive: Option<KeepaliveClock>,
+    /// Set once the connection went silent for longer than the keepalive
+    /// timeout: it is treated as closed from then on.
+    idle_timed_out: bool,
 }
 
 impl<T: RelayTransport> RelayClient<T> {
     pub fn new(transport: T) -> Self {
-        RelayClient { transport, next_id: 0 }
+        RelayClient { transport, next_id: 0, keepalive: None, idle_timed_out: false }
+    }
+
+    fn check_open(&self) -> Result<()> {
+        if self.idle_timed_out {
+            return Err(Error::Env("relay connection timed out".into()));
+        }
+        Ok(())
+    }
+
+    /// One keepalive tick at `now` (the reader calls it after every poll):
+    /// send a ping when `cfg.interval` has passed since the last one, and
+    /// once nothing has arrived for `cfg.timeout` mark the connection
+    /// dropped, so [`Self::is_closed`] reports it and the owner reconnects.
+    /// Silence is measured from the last inbound frame, or from the first
+    /// tick when nothing arrived since. Over a transport that does not
+    /// track inbound traffic only the pings are sent. Returns whether the
+    /// connection is now considered dropped. A failed ping write closes the
+    /// transport (so this returns true) rather than erroring.
+    pub fn keepalive(&mut self, cfg: &KeepaliveConfig, now: std::time::Instant) -> bool {
+        if !cfg.enabled() || self.is_closed() {
+            return self.is_closed();
+        }
+        let clock = self.keepalive.get_or_insert(KeepaliveClock { since: now, last_ping: now });
+        if self.transport.tracks_inbound() {
+            let heard = match self.transport.last_inbound() {
+                Some(t) if t > clock.since => t,
+                _ => clock.since,
+            };
+            if now.saturating_duration_since(heard) >= cfg.timeout {
+                self.idle_timed_out = true;
+                return true;
+            }
+        }
+        if now.saturating_duration_since(clock.last_ping) >= cfg.interval {
+            clock.last_ping = now;
+            let _ = self.transport.send_ping();
+        }
+        self.is_closed()
+    }
+
+    /// Whether the last [`Self::keepalive`] tick found the connection silent
+    /// past its timeout.
+    pub fn idle_timed_out(&self) -> bool {
+        self.idle_timed_out
     }
 
     fn next_id(&mut self) -> i64 {
@@ -329,6 +452,7 @@ impl<T: RelayTransport> RelayClient<T> {
 
     /// `irn_subscribe(topic)` — returns the request id sent.
     pub fn subscribe(&mut self, topic: &str) -> Result<i64> {
+        self.check_open()?;
         let id = self.next_id();
         self.transport.send_text(&build_subscribe(id, topic).to_string())?;
         Ok(id)
@@ -336,6 +460,7 @@ impl<T: RelayTransport> RelayClient<T> {
 
     /// `irn_publish(topic, message, tag, ttl)` — returns the request id sent.
     pub fn publish(&mut self, topic: &str, message: &str, tag: i64, ttl: i64) -> Result<i64> {
+        self.check_open()?;
         let id = self.next_id();
         self.transport.send_text(&build_publish(id, topic, message, tag, ttl).to_string())?;
         Ok(id)
@@ -344,6 +469,7 @@ impl<T: RelayTransport> RelayClient<T> {
     /// Receive and parse the next relay frame, auto-acking subscription events
     /// (so the relay stops redelivering). Returns `None` when no frame is ready.
     pub fn poll(&mut self) -> Result<Option<RelayFrame>> {
+        self.check_open()?;
         let raw = match self.transport.recv_text()? {
             Some(r) => r,
             None => return Ok(None),
@@ -356,9 +482,10 @@ impl<T: RelayTransport> RelayClient<T> {
     }
 
     /// Whether the underlying connection is gone (see
-    /// [`RelayTransport::is_closed`]).
+    /// [`RelayTransport::is_closed`]), or went silent past the keepalive
+    /// timeout ([`Self::keepalive`]).
     pub fn is_closed(&self) -> bool {
-        self.transport.is_closed()
+        self.idle_timed_out || self.transport.is_closed()
     }
 
     /// Consume the client, returning the underlying transport.
@@ -377,11 +504,13 @@ pub struct WsTransport<S: std::io::Read + std::io::Write> {
     /// Set once a read or write failed for a reason other than "no data yet",
     /// or the peer sent a Close frame: the socket is not used again.
     closed: bool,
+    /// When the last frame of any kind was read.
+    last_inbound: Option<std::time::Instant>,
 }
 
 impl<S: std::io::Read + std::io::Write> WsTransport<S> {
     pub fn new(socket: tungstenite::WebSocket<S>) -> Self {
-        WsTransport { socket, closed: false }
+        WsTransport { socket, closed: false, last_inbound: None }
     }
 }
 
@@ -396,6 +525,15 @@ impl RelayTransport for Box<dyn RelayTransport + Send> {
     }
     fn is_closed(&self) -> bool {
         (**self).is_closed()
+    }
+    fn send_ping(&mut self) -> Result<()> {
+        (**self).send_ping()
+    }
+    fn last_inbound(&self) -> Option<std::time::Instant> {
+        (**self).last_inbound()
+    }
+    fn tracks_inbound(&self) -> bool {
+        (**self).tracks_inbound()
     }
 }
 
@@ -661,18 +799,35 @@ impl std::io::Read for RelayStream {
     }
 }
 
+/// Writes are blocking (bounded by the 20 s write timeout) and a write that
+/// fails is fatal: the TLS stream has already encrypted (and may have half
+/// sent) the record, so tungstenite retrying the same bytes, as it does after
+/// `WouldBlock`, would put a duplicate or torn record on the wire. A timed
+/// out write is therefore reported as `BrokenPipe`, which tungstenite does
+/// not retry and the transport treats as the end of the connection.
 impl std::io::Write for RelayStream {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        match self {
+        let r = match self {
             RelayStream::Plain(s) => s.write(buf),
             RelayStream::Tls(s) => s.write(buf),
-        }
+        };
+        r.map_err(fatal_write_error)
     }
     fn flush(&mut self) -> std::io::Result<()> {
-        match self {
+        let r = match self {
             RelayStream::Plain(s) => s.flush(),
             RelayStream::Tls(s) => s.flush(),
+        };
+        r.map_err(fatal_write_error)
+    }
+}
+
+fn fatal_write_error(e: std::io::Error) -> std::io::Error {
+    match e.kind() {
+        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut => {
+            std::io::Error::new(std::io::ErrorKind::BrokenPipe, format!("relay write stalled: {e}"))
         }
+        _ => e,
     }
 }
 
@@ -806,8 +961,24 @@ impl<S: std::io::Read + std::io::Write> RelayTransport for WsTransport<S> {
         if self.closed {
             return Err(Error::Env("ws read: relay connection closed".into()));
         }
-        match self.socket.read() {
+        let msg = self.socket.read();
+        if msg.is_ok() {
+            self.last_inbound = Some(std::time::Instant::now());
+        }
+        match msg {
             Ok(tungstenite::Message::Text(t)) => Ok(Some(t.as_str().to_owned())),
+            Ok(tungstenite::Message::Ping(_)) => {
+                // tungstenite queued the Pong; send it now rather than on the
+                // next read. Same lock, same blocking write as any other frame.
+                match self.socket.flush() {
+                    Ok(()) => Ok(None),
+                    Err(tungstenite::Error::Io(e)) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
+                    Err(e) => {
+                        self.closed = true;
+                        Err(Error::Env(format!("ws pong: {e}")))
+                    }
+                }
+            }
             Ok(tungstenite::Message::Close(_)) => {
                 // tungstenite has queued the closing reply; nothing more will
                 // arrive on this connection.
@@ -815,7 +986,7 @@ impl<S: std::io::Read + std::io::Write> RelayTransport for WsTransport<S> {
                 let _ = self.socket.flush();
                 Ok(None)
             }
-            Ok(_) => Ok(None), // ping/pong/binary — no payload for the client
+            Ok(_) => Ok(None), // pong/binary — no payload for the client
             // No bytes within the read timeout (or on a non-blocking socket).
             Err(tungstenite::Error::Io(e))
                 if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) =>
@@ -831,6 +1002,26 @@ impl<S: std::io::Read + std::io::Write> RelayTransport for WsTransport<S> {
 
     fn is_closed(&self) -> bool {
         self.closed
+    }
+
+    fn send_ping(&mut self) -> Result<()> {
+        if self.closed {
+            return Err(Error::Env("ws ping: relay connection closed".into()));
+        }
+        // `send` writes and flushes the whole frame before returning (the
+        // caller holds the manager lock, so no other frame interleaves).
+        self.socket.send(tungstenite::Message::Ping(Default::default())).map_err(|e| {
+            self.closed = true;
+            Error::Env(format!("ws ping: {e}"))
+        })
+    }
+
+    fn last_inbound(&self) -> Option<std::time::Instant> {
+        self.last_inbound
+    }
+
+    fn tracks_inbound(&self) -> bool {
+        true
     }
 }
 
