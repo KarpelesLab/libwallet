@@ -17,6 +17,8 @@ use purecrypto::zeroize::Zeroizing;
 #[derive(Debug)]
 pub enum KeystoreError {
     PasswordTooShort,
+    /// A NEW password failed [`crate::password_policy`] (the text lists why).
+    WeakPassword(String),
     Decode(String),
     /// A vault reference could not be resolved (locked, cancelled, expired).
     Vault(String),
@@ -27,6 +29,7 @@ impl std::fmt::Display for KeystoreError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             KeystoreError::PasswordTooShort => write!(f, "password is too short"),
+            KeystoreError::WeakPassword(s) => write!(f, "{s}"),
             KeystoreError::Decode(s) => write!(f, "decode error: {s}"),
             KeystoreError::Vault(s) => write!(f, "{s}"),
             KeystoreError::Bottle(e) => write!(f, "bottle error: {e:?}"),
@@ -240,11 +243,31 @@ impl PasswordKdf {
 }
 
 /// The key a NEW Password share is sealed to, with [`PasswordKdf::CURRENT`].
-/// Refuses passwords shorter than [`MIN_SEAL_PASSWORD_LEN`]. Seal the share
+/// Refuses passwords shorter than [`MIN_SEAL_PASSWORD_LEN`] and passwords
+/// the [`crate::password_policy`] refuses (common, trivial). Seal the share
 /// with [`seal_to`] and the returned KDF so the share records it.
+///
+/// Opening an existing share never comes here ([`password_unlock_key`]), so
+/// a share sealed under a password the policy now refuses still opens.
 ///
 /// `password` may also be a vault reference to a password entry.
 pub fn password_to_ed25519(password: &str, salt: &[u8]) -> Result<PrivateKey, KeystoreError> {
+    let bytes = password_bytes(password)?;
+    if bytes.len() < MIN_SEAL_PASSWORD_LEN {
+        return Err(KeystoreError::PasswordTooShort);
+    }
+    if let Ok(text) = std::str::from_utf8(&bytes) {
+        crate::password_policy::enforce(text, &[]).map_err(KeystoreError::WeakPassword)?;
+    }
+    PasswordKdf::CURRENT.derive(&bytes, salt)
+}
+
+/// [`password_to_ed25519`] without the [`crate::password_policy`] check, for
+/// re-sealing a share under the password it is ALREADY sealed to (a KDF
+/// upgrade through `Wallet/Key:recrypt` with the same old and new password):
+/// that password is not new, and refusing it would leave the share on its
+/// old KDF. The length floor still applies.
+pub fn password_to_ed25519_reseal(password: &str, salt: &[u8]) -> Result<PrivateKey, KeystoreError> {
     let bytes = password_bytes(password)?;
     if bytes.len() < MIN_SEAL_PASSWORD_LEN {
         return Err(KeystoreError::PasswordTooShort);

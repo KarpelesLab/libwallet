@@ -329,3 +329,114 @@ fn expired_secrets_are_purged_on_any_cache_access() {
     assert!(!session::is_unlocked(scope, &e.id));
     assert!(session::secret(&e, scope, None, "").is_err(), "expired: a real unseal, which needs the password");
 }
+
+#[test]
+fn new_vault_passwords_follow_the_policy() {
+    let env = env();
+    for weak in ["password", "12345678", "qwertyui", "Password1!", "short"] {
+        let err = create(&env, new(Kind::Data, "password", Policy::default(), Some(weak))).unwrap_err().to_string();
+        assert!(err.contains("password"), "{weak}: {err}");
+    }
+    // Not the entry's own label.
+    let labelled = NewEntry { label: "Savings Wallet", ..new(Kind::Data, "password", Policy::default(), Some("savingswallet1")) };
+    assert!(create(&env, labelled).is_err());
+
+    // A Password secret is a share password: 8 characters (6 before).
+    let seven = decode_secret(Kind::Password, "abc-xyz", None).unwrap();
+    assert!(create(&env, NewEntry { secret: Some(seven), ..new(Kind::Password, "password", Policy::default(), Some("correct horse")) }).is_err());
+    let eight = decode_secret(Kind::Password, "abc-xyz9", None).unwrap();
+    assert!(create(&env, NewEntry { secret: Some(eight), ..new(Kind::Password, "password", Policy::default(), Some("correct horse")) }).is_ok());
+
+    // changePassword: the new password must pass the policy.
+    let e = create(&env, new(Kind::Data, "password", Policy::default(), Some("correct horse"))).unwrap();
+    let err = change_password(&env, &e.id, "correct horse", "password1", FAST).unwrap_err().to_string();
+    assert!(err.contains("password policy"), "{err}");
+    assert!(unseal(&fetch(&env, &e.id).unwrap().unwrap(), Some("correct horse"), "").is_ok(), "unchanged");
+}
+
+/// An entry sealed (before the policy) under a password the policy now
+/// refuses still unlocks with it, and can move to a strong one.
+#[test]
+fn old_weak_vault_password_still_unlocks() {
+    let env = env();
+    let mut e = create(&env, new(Kind::Data, "password", Policy { cache_seconds: 60, ..Default::default() }, Some("correct horse"))).unwrap();
+    let secret = unseal(&e, Some("correct horse"), "").unwrap();
+    e.data = blob::seal_password(&e.meta(), b"123456", &secret, FAST).unwrap();
+    store(&env, &e).unwrap();
+
+    let e = fetch(&env, &e.id).unwrap().unwrap();
+    let scope = env.vault_scope();
+    session::unlock(&e, scope, Some("123456"), "").unwrap();
+    assert_eq!(*session::secret(&e, scope, None, "").unwrap(), *secret);
+    session::lock_scope(scope);
+
+    let moved = change_password(&env, &e.id, "123456", "a much better passphrase", FAST).unwrap();
+    assert_eq!(*unseal(&moved, Some("a much better passphrase"), "").unwrap(), *secret);
+}
+
+#[test]
+fn backoff_schedule() {
+    use session::{backoff_ms, Throttle};
+    assert_eq!((1..=6).map(backoff_ms).collect::<Vec<_>>(), [0, 0, 1_000, 2_000, 4_000, 8_000]);
+    assert_eq!(backoff_ms(40), session::MAX_DELAY_MS);
+    assert_eq!(backoff_ms(u32::MAX), session::MAX_DELAY_MS);
+
+    let mut t = Throttle::default();
+    let t0 = 1_000_000;
+    assert_eq!(t.fail("a", t0), (1, t0));
+    assert_eq!(t.fail("a", t0), (2, t0));
+    assert!(t.check("a", t0).is_ok(), "two free attempts");
+    assert_eq!(t.fail("a", t0), (3, t0 + 1_000));
+    assert_eq!(t.check("a", t0 + 999), Err(t0 + 1_000));
+    assert!(t.check("a", t0 + 1_000).is_ok());
+    assert!(t.check("b", t0).is_ok(), "per entry");
+    assert_eq!(t.fail("a", t0 + 1_000), (4, t0 + 3_000));
+    t.succeed("a");
+    assert!(t.check("a", t0 + 1_000).is_ok());
+    assert_eq!(t.fail("a", t0 + 1_000), (1, t0 + 1_000), "reset on success");
+}
+
+/// Wrong passwords on `Vault:unlock` back off (with a fake clock: no sleep),
+/// a refused attempt fails fast without trying the password, and the right
+/// password after the window unlocks and resets the count.
+#[test]
+fn unlock_backs_off_after_wrong_passwords() {
+    let env = env();
+    let e = create(&env, new(Kind::Data, "password", Policy { cache_seconds: 60, ..Default::default() }, Some("correct horse"))).unwrap();
+    let scope = env.vault_scope();
+    let skew = |ms: i64| session::THROTTLE_SKEW_MS.with(|c| c.set(ms));
+    skew(0);
+
+    for _ in 0..2 {
+        let err = session::unlock(&e, scope, Some("wrong horse"), "").unwrap_err().to_string();
+        assert!(!err.contains("try again"), "{err}");
+    }
+    let err = session::unlock(&e, scope, Some("wrong horse"), "").unwrap_err().to_string();
+    assert!(err.contains("try again in 1 s"), "{err}");
+    assert!(!err.contains("wrong horse"));
+
+    // Inside the window even the right password is refused, at once.
+    let err = session::unlock(&e, scope, Some("correct horse"), "").unwrap_err().to_string();
+    assert!(err.contains("locked for 1 s"), "{err}");
+    assert!(!session::is_unlocked(scope, &e.id));
+
+    // The window grows: 4th wrong password → 2 s.
+    skew(1_000);
+    let err = session::unlock(&e, scope, Some("wrong horse"), "").unwrap_err().to_string();
+    assert!(err.contains("try again in 2 s"), "{err}");
+
+    // After it, the right password unlocks and the count starts over.
+    skew(3_000);
+    session::unlock(&e, scope, Some("correct horse"), "").unwrap();
+    assert!(session::is_unlocked(scope, &e.id));
+    let err = session::unlock(&e, scope, Some("wrong horse"), "").unwrap_err().to_string();
+    assert!(!err.contains("try again"), "{err}");
+
+    // Vault:changePassword goes through the same backoff.
+    for _ in 0..2 {
+        let _ = change_password(&env, &e.id, "wrong horse", "a new long passphrase", FAST);
+    }
+    let err = change_password(&env, &e.id, "correct horse", "a new long passphrase", FAST).unwrap_err().to_string();
+    assert!(err.contains("locked for"), "{err}");
+    skew(0);
+}

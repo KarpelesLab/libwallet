@@ -288,7 +288,9 @@ fn check_secret(kind: Kind, secret: &[u8]) -> Result<()> {
     match kind {
         Kind::StoreKey if secret.len() != 64 => Err(Error::Env(format!("a storekey secret is 64 bytes, got {}", secret.len()))),
         Kind::Password if std::str::from_utf8(secret).is_err() => Err(Error::Env("a password secret must be UTF-8".into())),
-        Kind::Password if secret.len() < 6 => Err(Error::Env("password is too short".into())),
+        // A password a new share will be sealed to: the same 8-character
+        // floor as `keystore::password_to_ed25519` (6 up to 0.5.16).
+        Kind::Password if secret.len() < crate::password_policy::MIN_LEN => Err(Error::Env("password is too short".into())),
         Kind::Data if secret.is_empty() || secret.len() > MAX_SECRET => Err(Error::Env(format!("a data secret is 1..={MAX_SECRET} bytes"))),
         _ => Ok(()),
     }
@@ -337,9 +339,9 @@ pub fn create(env: &Env, n: NewEntry<'_>) -> Result<Entry> {
     match n.backend {
         "password" => {
             let pw = n.password.filter(|p| !p.is_empty()).ok_or_else(|| Error::Env("the password backend needs a Password".into()))?;
-            if pw.len() < 8 {
-                return Err(Error::Env("vault password must be at least 8 characters".into()));
-            }
+            // A new password: the password policy applies (8 characters,
+            // not common or trivial, not the entry's label).
+            crate::password_policy::enforce(pw, &[n.label]).map_err(Error::Env)?;
             // User presence is a platform notion; a password entry's presence
             // check is the password itself.
             e.policy.user_presence = false;
@@ -431,10 +433,10 @@ pub fn change_password(env: &Env, id: &str, old: &str, new: &str, kdf: blob::Kdf
     if e.backend != "password" {
         return Err(Error::Env("only password entries have a password".into()));
     }
-    if new.len() < 8 {
-        return Err(Error::Env("vault password must be at least 8 characters".into()));
-    }
-    let secret = unseal(&e, Some(old), "")?;
+    // The new password must pass the password policy; the old one only has
+    // to open the entry, however weak it is.
+    crate::password_policy::enforce(new, &[&e.label]).map_err(Error::Env)?;
+    let secret = session::unseal_throttled(&e, Some(old), "")?;
     e.data = blob::seal_password(&e.meta(), new.as_bytes(), &secret, kdf).map_err(Error::Env)?;
     store(env, &e)?;
     // The old envelope opened (authenticating its Public) and the new one

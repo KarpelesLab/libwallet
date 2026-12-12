@@ -230,7 +230,7 @@ pub fn secret(e: &Entry, scope: u64, password: Option<&str>, reason: &str) -> Re
             None => {}
         }
     }
-    let s = super::unseal(e, password, reason)?;
+    let s = unseal_throttled(e, password, reason)?;
     note_verified(e);
     keep(e, key, &s);
     Ok(s)
@@ -288,6 +288,114 @@ pub fn forget(scope: u64, id: &str) {
 pub fn forget_everywhere(id: &str) {
     cache().retain(|(_, e), _| e != id);
     VERIFIED.lock().unwrap().remove(id);
+    THROTTLE.lock().unwrap().succeed(id);
+}
+
+// ── Wrong-password backoff ───────────────────────────────────────────────────
+
+/// Wrong passwords allowed on an entry before the backoff starts.
+pub const FREE_ATTEMPTS: u32 = 3;
+/// First backoff delay; it doubles with each further wrong password.
+pub const BASE_DELAY_MS: i64 = 1_000;
+/// Longest backoff delay.
+pub const MAX_DELAY_MS: i64 = 5 * 60 * 1_000;
+
+/// How long to wait after `failures` consecutive wrong passwords: nothing for
+/// the first [`FREE_ATTEMPTS`], then 1 s, 2 s, 4 s, … up to [`MAX_DELAY_MS`].
+pub fn backoff_ms(failures: u32) -> i64 {
+    if failures < FREE_ATTEMPTS {
+        return 0;
+    }
+    let doublings = (failures - FREE_ATTEMPTS).min(20);
+    BASE_DELAY_MS.saturating_mul(1 << doublings).min(MAX_DELAY_MS)
+}
+
+/// Consecutive wrong passwords per password-backend entry, in memory only
+/// (a restart forgets them). Keyed by entry id across every session scope,
+/// so opening another session doesn't reset it. Time is passed in, so tests
+/// drive it with a fake clock.
+#[derive(Default)]
+pub struct Throttle {
+    failures: HashMap<String, (u32, i64)>,
+}
+
+impl Throttle {
+    /// `Err(retry_at_ms)` while `id` is inside its backoff window at `now_ms`.
+    pub fn check(&self, id: &str, now_ms: i64) -> std::result::Result<(), i64> {
+        match self.failures.get(id) {
+            Some(&(_, retry_at)) if retry_at > now_ms => Err(retry_at),
+            _ => Ok(()),
+        }
+    }
+
+    /// Record a wrong password at `now_ms`; returns the consecutive count and
+    /// when the next attempt is allowed.
+    pub fn fail(&mut self, id: &str, now_ms: i64) -> (u32, i64) {
+        let f = self.failures.entry(id.to_owned()).or_insert((0, 0));
+        f.0 = f.0.saturating_add(1);
+        f.1 = now_ms.saturating_add(backoff_ms(f.0));
+        *f
+    }
+
+    /// The right password (or the entry is gone): start over.
+    pub fn succeed(&mut self, id: &str) {
+        self.failures.remove(id);
+    }
+}
+
+static THROTTLE: LazyLock<Mutex<Throttle>> = LazyLock::new(Default::default);
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: shift the backoff clock of this thread (no real sleeps).
+    pub(crate) static THROTTLE_SKEW_MS: std::cell::Cell<i64> = const { std::cell::Cell::new(0) };
+}
+
+fn throttle_now() -> i64 {
+    #[cfg(test)]
+    return now_ms() + THROTTLE_SKEW_MS.with(|c| c.get());
+    #[cfg(not(test))]
+    now_ms()
+}
+
+/// [`super::unseal`] with the wrong-password backoff for password entries:
+/// inside the backoff window it fails at once, without deriving anything,
+/// with an error saying when to retry. It never sleeps, so no worker thread
+/// is held. The lock isn't held during the (slow) key derivation.
+///
+/// Only new attempts are delayed: a correct password after the window opens
+/// unlocks as always and resets the count. Secure-backend entries are left
+/// to the OS, which throttles its own prompts.
+pub(crate) fn unseal_throttled(e: &Entry, password: Option<&str>, reason: &str) -> Result<Zeroizing<Vec<u8>>> {
+    if e.backend != "password" || password.is_none() {
+        return super::unseal(e, password, reason);
+    }
+    let now = throttle_now();
+    if let Err(retry_at) = THROTTLE.lock().unwrap().check(&e.id, now) {
+        let secs = (retry_at - now + 999) / 1000;
+        return Err(Error::Env(format!(
+            "vault entry {} is locked for {secs} s after too many wrong passwords (retry after {retry_at} Unix ms)",
+            e.id
+        )));
+    }
+    match super::unseal(e, password, reason) {
+        Ok(s) => {
+            THROTTLE.lock().unwrap().succeed(&e.id);
+            Ok(s)
+        }
+        Err(err) => {
+            let (count, retry_at) = THROTTLE.lock().unwrap().fail(&e.id, now);
+            if retry_at > now {
+                let msg = match err {
+                    Error::Env(m) => m,
+                    other => other.to_string(),
+                };
+                let secs = (retry_at - now + 999) / 1000;
+                return Err(Error::Env(format!("{msg} ({count} wrong passwords: try again in {secs} s)")));
+            }
+            Err(err)
+        }
+    }
 }
 
 /// `Vault:lock` without an id, or the session closing: drop every cached

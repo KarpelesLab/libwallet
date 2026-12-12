@@ -624,7 +624,7 @@ fn native_asset_follows_the_account_chain_via_ffi() {
     let h = new_env();
     let w = request(
         h,
-        r#"{"path":"Wallet:importPrivateKey","params":{"Curve":"ed25519","PrivateKey":"0707070707070707070707070707070707070707070707070707070707070707","Format":"seed","Keys":[{"Type":"Password","Key":"password1"}]}}"#,
+        r#"{"path":"Wallet:importPrivateKey","params":{"Curve":"ed25519","PrivateKey":"0707070707070707070707070707070707070707070707070707070707070707","Format":"seed","Keys":[{"Type":"Password","Key":"test password 1"}]}}"#,
     );
     let wallet_id = w["data"]["Id"].as_str().unwrap().to_string();
     let a = request(
@@ -2353,7 +2353,7 @@ fn promote_imported_wallet_to_mpc_in_place() {
     let m = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
     let src = request(
         h,
-        &format!(r#"{{"path":"Wallet:importMnemonic","params":{{"Name":"Seed","Curve":"secp256k1","Mnemonic":"{m}","Keys":[{{"Type":"Password","Key":"password1"}}]}}}}"#),
+        &format!(r#"{{"path":"Wallet:importMnemonic","params":{{"Name":"Seed","Curve":"secp256k1","Mnemonic":"{m}","Keys":[{{"Type":"Password","Key":"test password 1"}}]}}}}"#),
     );
     assert_eq!(src["result"], "success", "{src}");
     let src_id = src["data"]["Id"].as_str().unwrap().to_string();
@@ -2365,7 +2365,7 @@ fn promote_imported_wallet_to_mpc_in_place() {
         h,
         &format!(
             r#"{{"path":"Wallet/{src_id}:promote","verb":"POST","params":{{
-                "Old":[{{"Type":"Password","Id":"{src_wk}","Key":"password1"}}],
+                "Old":[{{"Type":"Password","Id":"{src_wk}","Key":"test password 1"}}],
                 "New":[{{"Type":"Password","Key":"passworda"}},{{"Type":"Password","Key":"passwordb"}},{{"Type":"Password","Key":"passwordc"}}],
                 "Threshold":1}}}}"#
         ),
@@ -2609,7 +2609,7 @@ fn wallet_import_mnemonic_via_ffi() {
     let h = new_env();
     let m = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
     let body = format!(
-        r#"{{"path":"Wallet:importMnemonic","params":{{"Name":"M","Curve":"secp256k1","Mnemonic":"{m}","Keys":[{{"Type":"Password","Key":"password1"}}]}}}}"#
+        r#"{{"path":"Wallet:importMnemonic","params":{{"Name":"M","Curve":"secp256k1","Mnemonic":"{m}","Keys":[{{"Type":"Password","Key":"test password 1"}}]}}}}"#
     );
     let w = request(h, &body);
     assert_eq!(w["result"], "success", "{w}");
@@ -2627,12 +2627,12 @@ fn wallet_import_mnemonic_via_ffi() {
 
     // A passphrase changes the derived key.
     let with_pass = format!(
-        r#"{{"path":"Wallet:importMnemonic","params":{{"Curve":"secp256k1","Mnemonic":"{m}","Passphrase":"TREZOR","Keys":[{{"Type":"Password","Key":"password1"}}]}}}}"#
+        r#"{{"path":"Wallet:importMnemonic","params":{{"Curve":"secp256k1","Mnemonic":"{m}","Passphrase":"TREZOR","Keys":[{{"Type":"Password","Key":"test password 1"}}]}}}}"#
     );
     assert_ne!(request(h, &with_pass)["data"]["Pubkey"], pubkey);
 
     // A bad-checksum mnemonic errors.
-    let bad = r#"{"path":"Wallet:importMnemonic","params":{"Curve":"secp256k1","Mnemonic":"abandon abandon abandon","Keys":[{"Type":"Password","Key":"password1"}]}}"#;
+    let bad = r#"{"path":"Wallet:importMnemonic","params":{"Curve":"secp256k1","Mnemonic":"abandon abandon abandon","Keys":[{"Type":"Password","Key":"test password 1"}]}}"#;
     assert_eq!(request(h, bad)["result"], "error");
     LibwalletDestroy(h);
 }
@@ -2644,7 +2644,7 @@ fn mnemonic_import_account_sign_ecrecover_roundtrip() {
     // Import as a mnemonic-keep wallet.
     let w = request(
         h,
-        &format!(r#"{{"path":"Wallet:importMnemonic","params":{{"Name":"M","Curve":"secp256k1","Mnemonic":"{m}","Keys":[{{"Type":"Password","Key":"password1"}}]}}}}"#),
+        &format!(r#"{{"path":"Wallet:importMnemonic","params":{{"Name":"M","Curve":"secp256k1","Mnemonic":"{m}","Keys":[{{"Type":"Password","Key":"test password 1"}}]}}}}"#),
     );
     assert_eq!(w["data"]["Protocol"], "mnemonic", "{w}");
     let wallet_id = w["data"]["Id"].as_str().unwrap().to_string();
@@ -2659,7 +2659,7 @@ fn mnemonic_import_account_sign_ecrecover_roundtrip() {
     // Derive the ethereum account at the standard MetaMask path and sign.
     let a = request(
         h,
-        &format!(r#"{{"path":"Account","verb":"POST","params":{{"Wallet":"{wallet_id}","Type":"ethereum","Index":0,"Keys":[{{"Type":"Password","Id":"{wk}","Key":"password1"}}]}}}}"#),
+        &format!(r#"{{"path":"Account","verb":"POST","params":{{"Wallet":"{wallet_id}","Type":"ethereum","Index":0,"Keys":[{{"Type":"Password","Id":"{wk}","Key":"test password 1"}}]}}}}"#),
     );
     let account_id = a["data"]["Id"].as_str().unwrap().to_string();
     let address = a["data"]["Address"].as_str().unwrap().to_string();
@@ -2668,7 +2668,7 @@ fn mnemonic_import_account_sign_ecrecover_roundtrip() {
 
     let signed = request(
         h,
-        &format!(r#"{{"path":"Account:signMessage","params":{{"Id":"{account_id}","Message":"aGVsbG8=","Keys":[{{"Type":"Password","Id":"{wk}","Key":"password1"}}]}}}}"#),
+        &format!(r#"{{"path":"Account:signMessage","params":{{"Id":"{account_id}","Message":"aGVsbG8=","Keys":[{{"Type":"Password","Id":"{wk}","Key":"test password 1"}}]}}}}"#),
     );
     assert_eq!(signed["result"], "success", "sign failed: {signed}");
     let sig = signed["data"]["signature"].as_str().unwrap().to_string();
@@ -2690,7 +2690,7 @@ fn promote_mnemonic_to_mpc_wallet_and_sign() {
     // Source mnemonic-keep wallet.
     let src = request(
         h,
-        &format!(r#"{{"path":"Wallet:importMnemonic","params":{{"Name":"Seed","Curve":"secp256k1","Mnemonic":"{m}","Keys":[{{"Type":"Password","Key":"password1"}}]}}}}"#),
+        &format!(r#"{{"path":"Wallet:importMnemonic","params":{{"Name":"Seed","Curve":"secp256k1","Mnemonic":"{m}","Keys":[{{"Type":"Password","Key":"test password 1"}}]}}}}"#),
     );
     let src_id = src["data"]["Id"].as_str().unwrap().to_string();
     let src_wk = src["data"]["Keys"][0]["Id"].as_str().unwrap().to_string();
@@ -2700,7 +2700,7 @@ fn promote_mnemonic_to_mpc_wallet_and_sign() {
         h,
         &format!(
             r#"{{"path":"Wallet/{src_id}:promoteMnemonic","verb":"POST","params":{{
-                "Old":[{{"Type":"Password","Id":"{src_wk}","Key":"password1"}}],
+                "Old":[{{"Type":"Password","Id":"{src_wk}","Key":"test password 1"}}],
                 "Chains":[{{"network":"ethereum","derivationPath":"m/44'/60'/0'/0/0","curve":"secp256k1"}}],
                 "New":[{{"Type":"Password","Key":"passworda"}},{{"Type":"Password","Key":"passwordb"}},{{"Type":"Password","Key":"passwordc"}}],
                 "Threshold":1}}}}"#
@@ -2912,12 +2912,12 @@ fn wallet_import_private_key_via_ffi() {
 
     // A different key -> a different pubkey.
     let other = format!(
-        r#"{{"path":"Wallet:importPrivateKey","params":{{"Curve":"secp256k1","PrivateKey":"0b22222222222222222222222222222222222222222222222222222222222222","Keys":[{{"Type":"Password","Key":"password1"}}]}}}}"#
+        r#"{{"path":"Wallet:importPrivateKey","params":{{"Curve":"secp256k1","PrivateKey":"0b22222222222222222222222222222222222222222222222222222222222222","Keys":[{{"Type":"Password","Key":"test password 1"}}]}}}}"#
     );
     assert_ne!(request(h, &other)["data"]["Pubkey"], pubkey);
 
     // Bad length is rejected.
-    let bad = request(h, r#"{"path":"Wallet:importPrivateKey","params":{"Curve":"secp256k1","PrivateKey":"0x1234","Keys":[{"Type":"Password","Key":"password1"}]}}"#);
+    let bad = request(h, r#"{"path":"Wallet:importPrivateKey","params":{"Curve":"secp256k1","PrivateKey":"0x1234","Keys":[{"Type":"Password","Key":"test password 1"}]}}"#);
     assert_eq!(bad["result"], "error");
     LibwalletDestroy(h);
 }
@@ -2931,7 +2931,7 @@ fn wallet_import_private_key_formats_via_ffi() {
     let import = |curve: &str, key: &str, format: &str| {
         let body = serde_json::json!({
             "path": "Wallet:importPrivateKey",
-            "params": {"Curve": curve, "PrivateKey": key, "Format": format, "Keys": [{"Type": "Password", "Key": "password1"}]},
+            "params": {"Curve": curve, "PrivateKey": key, "Format": format, "Keys": [{"Type": "Password", "Key": "test password 1"}]},
         });
         request(h, &body.to_string())
     };
@@ -2996,7 +2996,7 @@ fn wallet_inspect_and_import_new_formats_via_ffi() {
     use base64::Engine;
     let h = new_env();
     let call = |path: &str, params: serde_json::Value| request(h, &serde_json::json!({"path": path, "params": params}).to_string());
-    let pw = serde_json::json!([{"Type": "Password", "Key": "password1"}]);
+    let pw = serde_json::json!([{"Type": "Password", "Key": "test password 1"}]);
     let key_hex = "0c28fca386c7a227600b2fe50b7cae11ec86d3bf1fbe471be89827e19d72aa1d";
     let key: Vec<u8> = (0..64).step_by(2).map(|i| u8::from_str_radix(&key_hex[i..i + 2], 16).unwrap()).collect();
     let pubkey_of = |pk: &str, extra: serde_json::Value| {
@@ -3048,7 +3048,7 @@ fn wallet_inspect_and_import_new_formats_via_ffi() {
 fn wallet_export_secret_via_ffi() {
     let h = new_env();
     let call = |path: &str, params: serde_json::Value| request(h, &serde_json::json!({"path": path, "params": params}).to_string());
-    let pw = serde_json::json!([{"Type": "Password", "Key": "password1"}]);
+    let pw = serde_json::json!([{"Type": "Password", "Key": "test password 1"}]);
     let export = |id: &serde_json::Value, key: &str| {
         request(h, &serde_json::json!({"path": format!("Wallet/{}:exportSecret", id.as_str().unwrap()), "params": {"Keys": [{"Type": "Password", "Key": key}]}}).to_string())
     };
@@ -3058,7 +3058,7 @@ fn wallet_export_secret_via_ffi() {
     keypair.extend_from_slice(&purecrypto::ec::ed25519::Ed25519PrivateKey::from_bytes(seed).public_key().to_bytes());
     let kp58 = bs58::encode(&keypair).into_string();
     let w = call("Wallet:importPrivateKey", serde_json::json!({"Curve": "ed25519", "PrivateKey": kp58, "Keys": pw}));
-    let e = export(&w["data"]["Id"], "password1");
+    let e = export(&w["data"]["Id"], "test password 1");
     assert_eq!(e["result"], "success", "{e}");
     assert_eq!(e["data"]["format"], "keypair");
     assert_eq!(e["data"]["privateKey"], kp58);
@@ -3069,23 +3069,23 @@ fn wallet_export_secret_via_ffi() {
     let wk = w["data"]["Keys"][0]["Id"].clone();
     let sig = call(
         "Account:signMessage",
-        serde_json::json!({"Id": a["data"]["Id"], "Message": "aGVsbG8=", "Keys": [{"Type": "Password", "Key": "password1", "Id": wk}]}),
+        serde_json::json!({"Id": a["data"]["Id"], "Message": "aGVsbG8=", "Keys": [{"Type": "Password", "Key": "test password 1", "Id": wk}]}),
     );
     assert_eq!(sig["result"], "success", "{sig}");
 
     let scalar = "0x0101010101010101010101010101010101010101010101010101010101010101";
     let w = call("Wallet:importPrivateKey", serde_json::json!({"Curve": "ed25519", "PrivateKey": scalar, "Keys": pw}));
-    let e = export(&w["data"]["Id"], "password1");
+    let e = export(&w["data"]["Id"], "test password 1");
     assert_eq!((e["data"]["format"].as_str(), e["data"]["privateKey"].as_str()), (Some("scalar"), Some(scalar)), "{e}");
 
     let w = call("Wallet:importPrivateKey", serde_json::json!({"Curve": "secp256k1", "PrivateKey": "KwdMAjGmerYanjeui5SHS7JkmpZvVipYvB2LJGU1ZxJwYvP98617", "Keys": pw}));
-    let e = export(&w["data"]["Id"], "password1");
+    let e = export(&w["data"]["Id"], "test password 1");
     assert_eq!(e["data"]["privateKey"], "0x0c28fca386c7a227600b2fe50b7cae11ec86d3bf1fbe471be89827e19d72aa1d", "{e}");
     assert_eq!(e["data"]["wif"], "KwdMAjGmerYanjeui5SHS7JkmpZvVipYvB2LJGU1ZxJwYvP98617");
 
     let m = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
     let w = call("Wallet:importMnemonic", serde_json::json!({"Curve": "secp256k1", "Mnemonic": m, "Passphrase": "TREZOR", "Keys": pw}));
-    let e = export(&w["data"]["Id"], "password1");
+    let e = export(&w["data"]["Id"], "test password 1");
     assert_eq!(e["data"]["type"], "mnemonic", "{e}");
     assert_eq!(e["data"]["mnemonic"], m);
     assert_eq!(e["data"]["passphrase"], "TREZOR");
@@ -3109,7 +3109,7 @@ fn wallet_export_secret_via_ffi() {
 fn account_export_private_key_via_ffi() {
     let h = new_env();
     let call = |path: &str, params: serde_json::Value| request(h, &serde_json::json!({"path": path, "params": params}).to_string());
-    let pw = serde_json::json!([{"Type": "Password", "Key": "password1"}]);
+    let pw = serde_json::json!([{"Type": "Password", "Key": "test password 1"}]);
     let m = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
     let account = |wallet: &serde_json::Value, typ: &str, index: i64| {
         let a = request(h, &serde_json::json!({"path": "Account", "verb": "POST", "params": {"Wallet": wallet, "Type": typ, "Index": index, "Keys": pw}}).to_string());
@@ -3134,7 +3134,7 @@ fn account_export_private_key_via_ffi() {
     let sol0 = account(&we["data"]["Id"], "solana", 0);
     let sol1 = account(&we["data"]["Id"], "solana", 1);
 
-    let e = export(&eth0, "password1");
+    let e = export(&eth0, "test password 1");
     assert_eq!(e["result"], "success", "{e}");
     assert_eq!(e["data"]["format"], "hex");
     assert_eq!(e["data"]["address"], "0x9858EfFD232B4033E47d90003D41EC34EcaEda94");
@@ -3142,13 +3142,13 @@ fn account_export_private_key_via_ffi() {
     assert!(!e.to_string().contains("abandon"), "the phrase must not leak: {e}");
 
     for a in [&eth0, &eth1] {
-        let e = export(a, "password1");
+        let e = export(a, "test password 1");
         assert_eq!(e["result"], "success", "{e}");
         let addr = reimported_address("secp256k1", "ethereum", e["data"]["privateKey"].as_str().unwrap());
         assert_eq!(addr.to_lowercase(), a["Address"].as_str().unwrap().to_lowercase(), "{}", a["Path"]);
     }
     for a in [&sol0, &sol1] {
-        let e = export(a, "password1");
+        let e = export(a, "test password 1");
         assert_eq!(e["result"], "success", "{e}");
         assert_eq!(e["data"]["format"], "keypair");
         assert_eq!(e["data"]["address"], a["Address"]);
@@ -3156,13 +3156,13 @@ fn account_export_private_key_via_ffi() {
         let addr = reimported_address("ed25519", "solana", e["data"]["privateKey"].as_str().unwrap());
         assert_eq!(addr, a["Address"].as_str().unwrap(), "{}", a["Path"]);
     }
-    assert_ne!(export(&eth0, "password1")["data"]["privateKey"], export(&eth1, "password1")["data"]["privateKey"]);
+    assert_ne!(export(&eth0, "test password 1")["data"]["privateKey"], export(&eth1, "test password 1")["data"]["privateKey"]);
 
     // Tron: the same secp256k1 derivation as Ethereum, bare hex for TronLink.
     let trx0 = account(&ws["data"]["Id"], "tron", 0);
     let trx1 = account(&ws["data"]["Id"], "tron", 1);
     for a in [&trx0, &trx1] {
-        let e = export(a, "password1");
+        let e = export(a, "test password 1");
         assert_eq!(e["result"], "success", "{e}");
         assert_eq!(e["data"]["format"], "hex");
         assert_eq!(e["data"]["address"], a["Address"]);
@@ -3174,7 +3174,7 @@ fn account_export_private_key_via_ffi() {
 
     assert_eq!(export(&sol0, "wrong-password")["result"], "error");
     let btc = account(&ws["data"]["Id"], "bitcoin", 0);
-    assert_eq!(export(&btc, "password1")["result"], "error");
+    assert_eq!(export(&btc, "test password 1")["result"], "error");
 
     // MPC accounts have no single key.
     let w = request(
@@ -3610,7 +3610,7 @@ fn wallet_generate_and_validate_mnemonic_via_ffi() {
         assert_eq!(valid(&m), true, "{m}");
         assert!(seen.insert(m.clone()), "phrases must not repeat");
         let w = request(h, &format!(
-            r#"{{"path":"Wallet:importMnemonic","params":{{"Curve":"secp256k1","Mnemonic":"{m}","Keys":[{{"Type":"Password","Key":"password1"}}]}}}}"#
+            r#"{{"path":"Wallet:importMnemonic","params":{{"Curve":"secp256k1","Mnemonic":"{m}","Keys":[{{"Type":"Password","Key":"test password 1"}}]}}}}"#
         ));
         assert_eq!(w["result"], "success", "{w}");
     }

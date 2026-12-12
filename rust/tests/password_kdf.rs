@@ -347,3 +347,40 @@ fn verify_endpoint_checks_vault_and_password_shares() {
     assert!(c.get("Entry").is_none());
     LibwalletDestroy(h);
 }
+
+/// The password policy (G9) applies to NEW passwords only: a share sealed
+/// under a password it now refuses still opens and signs, can be moved to the
+/// current KDF under that same password, and can move to a strong password,
+/// but no new share is sealed to a weak one.
+#[test]
+fn weak_passwords_are_refused_for_new_shares_only() {
+    let env = env();
+    for weak in ["password", "12345678", "qwertyui", "Password1!", "aaaaaaaa"] {
+        let e = wallet::import_private_key(&env, "k", "secp256k1", &[0x71u8; 32], &pw(weak)).unwrap_err().to_string();
+        assert!(e.contains("password policy"), "{weak}: {e}");
+        assert!(keystore::password_to_ed25519(weak, b"salt").is_err());
+    }
+
+    let w = wallet::import_private_key(&env, "k", "secp256k1", &[0x72u8; 32], &pw(PW)).unwrap();
+    let a = account::create(&env, &w.id, "", "ethereum", 0).unwrap();
+    let id = w.keys[0].id.clone();
+    // As if sealed before the policy: legacy PBKDF2 under "password1".
+    make_legacy(&env, &id, PW, "password1");
+    assert!(signs(&env, &a.id, &a.address, &id, "password1"), "an existing weak password keeps working");
+    assert!(wallet::verify_key(&env, &id, Some(&pw("password1"))).unwrap().valid);
+
+    // Same password, new KDF: allowed (not a new password).
+    wallet::recrypt_key(&env, &id, &pw("password1"), &pw("password1")).unwrap();
+    assert_eq!(header(&env, &id).as_deref(), Some("argon2id$v=19$m=65536,t=3,p=1"));
+    assert!(signs(&env, &a.id, &a.address, &id, "password1"));
+
+    // To another weak password: refused, share untouched.
+    let e = wallet::recrypt_key(&env, &id, &pw("password1"), &pw("12345678")).unwrap_err().to_string();
+    assert!(e.contains("password policy"), "{e}");
+    assert!(signs(&env, &a.id, &a.address, &id, "password1"));
+
+    // To a strong one: fine.
+    wallet::recrypt_key(&env, &id, &pw("password1"), &pw("a long new passphrase")).unwrap();
+    assert!(signs(&env, &a.id, &a.address, &id, "a long new passphrase"));
+    assert!(!signs(&env, &a.id, &a.address, &id, "password1"));
+}

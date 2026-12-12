@@ -164,7 +164,18 @@ pub fn derive_addresses(mnemonic: &str, passphrase: &str) -> R<Addresses> {
 /// Encrypt `plaintext` (typically the mnemonic) under `password`. Returns a
 /// base64 string: `MAGIC ‖ salt(16) ‖ nonce(24) ‖ tag(16) ‖ ciphertext`.
 /// PBKDF2-HMAC-SHA256 → 32-byte key → XChaCha20-Poly1305.
+///
+/// `password` is a NEW password, so it must pass
+/// [`crate::password_policy`]; [`decrypt`] applies no policy, so a vault
+/// encrypted under a password the policy now refuses still opens.
 pub fn encrypt(plaintext: &str, password: &str) -> R<String> {
+    crate::password_policy::enforce(password, &[])?;
+    seal_vault(plaintext, password)
+}
+
+/// [`encrypt`] without the password policy (what every vault before the
+/// policy was made with; tests build such vaults with it).
+fn seal_vault(plaintext: &str, password: &str) -> R<String> {
     let mut salt = [0u8; 16];
     fill_random(&mut salt)?;
     let mut nonce = [0u8; 24];
@@ -464,7 +475,24 @@ mod tests {
         assert_eq!(decrypt(&blob, "correct horse battery staple").unwrap(), M);
         assert!(decrypt(&blob, "wrong password").is_err());
         // Two encryptions differ (random salt+nonce).
-        assert_ne!(encrypt(M, "pw").unwrap(), encrypt(M, "pw").unwrap());
+        let pw = "another long passphrase";
+        assert_ne!(encrypt(M, pw).unwrap(), encrypt(M, pw).unwrap());
+    }
+
+    #[test]
+    fn vault_password_policy_applies_to_new_vaults_only() {
+        for weak in ["pw", "password", "12345678", "qwertyui", "Password1!"] {
+            let err = encrypt(M, weak).unwrap_err();
+            assert!(err.contains("password policy"), "{weak}: {err}");
+            if weak.len() >= 8 && weak != "password" {
+                assert!(!err.contains(weak), "the refusal never echoes the password");
+            }
+        }
+        // A vault sealed before the policy under a now-refused password
+        // still opens with it.
+        let old = seal_vault(M, "12345678").unwrap();
+        assert_eq!(decrypt(&old, "12345678").unwrap(), M);
+        assert!(decrypt(&old, "123456789").is_err());
     }
 
     #[test]

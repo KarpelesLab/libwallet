@@ -28,7 +28,7 @@ fn mnemonic_wallet_signs_evm_tx_recovering_to_account() {
     let wk_id = Xuid::new("wkey").to_string();
     let xid: Xuid = wk_id.parse().unwrap();
     let uuid = xid.uuid().as_bytes().to_vec();
-    let priv_key = libwallet::keystore::password_to_ed25519("password1", &uuid).unwrap();
+    let priv_key = libwallet::keystore::password_to_ed25519_reseal("password1", &uuid).unwrap();
     let pkix = libwallet::keystore::public_key_to_pkix_b64(&priv_key.public()).unwrap();
     let entropy_b64 = base64::engine::general_purpose::STANDARD.encode([0u8; 16]);
     let share = format!(r#"{{"curve":"secp256k1","entropy":"{entropy_b64}","language":"english","passphrase":""}}"#);
@@ -90,7 +90,7 @@ fn mnemonic_wallet_signs_solana_message_verifying_under_account() {
     let wk_id = Xuid::new("wkey").to_string();
     let xid: Xuid = wk_id.parse().unwrap();
     let uuid = xid.uuid().as_bytes().to_vec();
-    let priv_key = libwallet::keystore::password_to_ed25519("password1", &uuid).unwrap();
+    let priv_key = libwallet::keystore::password_to_ed25519_reseal("password1", &uuid).unwrap();
     let pkix = libwallet::keystore::public_key_to_pkix_b64(&priv_key.public()).unwrap();
     let entropy_b64 = base64::engine::general_purpose::STANDARD.encode([0u8; 16]);
     let share = format!(r#"{{"curve":"ed25519","entropy":"{entropy_b64}","language":"english","passphrase":""}}"#);

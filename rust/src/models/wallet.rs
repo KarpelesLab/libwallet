@@ -161,6 +161,11 @@ pub fn recrypt_key(env: &Env, key_id: &str, old: &KeyDescription, new: &KeyDescr
             // need to unseal (and prompt for) the entry just to derive it.
             let (pub_key, kdf) = if new.kind == "StoreKey" && crate::vault::session::is_token(&new.key) {
                 (keystore::public_key_from_pkix_b64(&new.key).map_err(|e| Error::Env(e.to_string()))?, None)
+            } else if new.kind == "Password" && old.kind == "Password" && new.key == old.key {
+                // Same password (a KDF upgrade): not a new password, so the
+                // password policy doesn't apply. It just opened the share.
+                let k = keystore::password_to_ed25519_reseal(&new.key, &uuid).map_err(|e| Error::Env(e.to_string()))?;
+                (k.public(), Some(keystore::PasswordKdf::CURRENT))
             } else {
                 let (k, kdf) = resolve_seal_key(&new.kind, &new.key, &uuid)?;
                 (k.public(), kdf)
