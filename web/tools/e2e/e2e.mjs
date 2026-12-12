@@ -3,14 +3,18 @@
 // and the KeyTool page (web/keytool/), driven over the DevTools protocol with
 // no dependency beyond Node (>= 22: global WebSocket and fetch) and Chrome.
 //
-//   node web/tools/e2e/e2e.mjs [--chrome PATH] [--web DIR] [--artifacts DIR] [--only NAME,…] [--verbose]
+//   node web/tools/e2e/e2e.mjs [--chrome PATH] [--web DIR] [--artifacts DIR] [--only NAME,…] [--verbose] [--no-sandbox]
 //
-// It serves web/ (with a built web/pkg) from `python3 -m http.server` bound to
-// 127.0.0.1 on a free port, starts Chrome headless with a fresh profile in a
-// temporary directory, runs the scenarios below, then stops Chrome and the
-// server by the process groups it started (never by name: other Chrome
-// instances on the machine are left alone) and deletes the temporary
-// directory. Exit code 0 when every check passed.
+// It serves web/ (with a built web/pkg) from a small static server of its own
+// bound to 127.0.0.1 on a free port, starts Chrome headless with a fresh
+// profile in a temporary directory, runs the scenarios below, then stops
+// Chrome by the process group it started (never by name: other Chrome
+// instances on the machine are left alone), closes the server and deletes
+// the temporary directory. Exit code 0 when every check passed.
+//
+// --no-sandbox (or E2E_NO_SANDBOX=1) starts Chrome without its sandbox: for CI
+// runners whose kernel refuses it the user namespaces it needs (Ubuntu 24.04's
+// AppArmor restriction). Never the default.
 //
 // Everything is offline: every request that isn't to the local server is
 // failed through the Fetch domain (and WebSockets through Network blocking),
@@ -25,18 +29,26 @@
 //            lock, auto-lock.
 //   migrate  an old PBKDF2 (v1) vault is re-sealed as Argon2id on unlock;
 //            the backup is kept, then dropped at the next unlock.
+//   create   a new phrase wallet with a passphrase; the unlock preview's
+//            unwrapped vault is short-lived (idle, blur, hide, password edit).
+//   solkey   a Solana private-key wallet; tour: the other screens, framing.
 //   keytool  three keys imported, an EVM EIP-1559 transfer and a Solana
 //            transfer with a separate fee payer built and signed offline,
 //            and the go-online confirmation naming its hosts.
+//   kt-types EIP-7702 delegation (confirmations, chain id 0, authorization
+//            only) and EIP-4844 blob transactions, offline.
+//   kt-watch watch-only EVM sender (build unsigned, attach the owner's
+//            signature) and Solana fee payer (add its signature).
 // Across all: no CSP violation, no uncaught exception, no request off the
 // local server unless a scenario expects it.
 
 import { spawn } from 'node:child_process';
-import { createPrivateKey, createPublicKey } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { createServer } from 'node:net';
+import { createPrivateKey, createPublicKey, sign } from 'node:crypto';
+import { existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { createServer as createHttpServer } from 'node:http';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { extname, join, resolve, sep } from 'node:path';
+import { pathToFileURL } from 'node:url';
 
 // ── Options ─────────────────────────────────────────────────────────────────
 
@@ -46,6 +58,7 @@ const WEB = resolve(opt('--web', new URL('../..', import.meta.url).pathname));
 const ARTIFACTS = opt('--artifacts', null);
 const ONLY = opt('--only', '').split(',').filter(Boolean);
 const VERBOSE = args.includes('--verbose');
+const NO_SANDBOX = args.includes('--no-sandbox') || process.env.E2E_NO_SANDBOX === '1';
 
 function findChrome() {
   const env = opt('--chrome', process.env.CHROME);
@@ -109,12 +122,36 @@ const solAddr = seedHex => b58(edPub(Buffer.from(seedHex, 'hex')));
 const TMP = mkdtempSync(join(tmpdir(), 'libwallet-e2e-'));
 const children = [];
 
-function freePort() {
-  return new Promise((ok, fail) => {
-    const s = createServer();
-    s.once('error', fail);
-    s.listen(0, '127.0.0.1', () => { const { port } = s.address(); s.close(() => ok(port)); });
+// The static server: web/ as GitHub Pages serves it (index.html for a
+// directory, a redirect to add its slash), with the MIME types module scripts
+// and wasm streaming need, and nothing outside WEB.
+const MIME = {
+  '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.mjs': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8', '.json': 'application/json', '.wasm': 'application/wasm', '.svg': 'image/svg+xml',
+  '.png': 'image/png', '.jpg': 'image/jpeg', '.ico': 'image/x-icon', '.webmanifest': 'application/manifest+json',
+  '.woff2': 'font/woff2', '.md': 'text/plain; charset=utf-8', '.txt': 'text/plain; charset=utf-8',
+};
+
+function serve(port) {
+  const server = createHttpServer((req, res) => {
+    const reply = (status, headers, body) => { res.writeHead(status, { 'Cache-Control': 'no-store', ...headers }); res.end(req.method === 'HEAD' ? undefined : body); };
+    if (req.method !== 'GET' && req.method !== 'HEAD') return reply(405, { Allow: 'GET, HEAD' }, '');
+    let path;
+    try { path = decodeURIComponent(new URL(req.url, 'http://x').pathname); } catch { return reply(400, {}, 'bad request'); }
+    let file = resolve(WEB, '.' + path);
+    if (file !== WEB && !file.startsWith(WEB + sep)) return reply(404, {}, 'not found');
+    try {
+      if (statSync(file).isDirectory()) {
+        if (!path.endsWith('/')) return reply(301, { Location: path + '/' }, '');
+        file = join(file, 'index.html');
+      }
+      const body = readFileSync(file);
+      reply(200, { 'Content-Type': MIME[extname(file).toLowerCase()] || 'application/octet-stream' }, body);
+    } catch {
+      reply(404, { 'Content-Type': 'text/plain' }, 'not found');
+    }
   });
+  return new Promise((ok, fail) => { server.once('error', fail); server.listen(port, '127.0.0.1', () => ok(server)); });
 }
 
 // Started in its own process group (detached), so the group can be stopped
@@ -653,6 +690,42 @@ async function createScenario(page, check, origin) {
   await page.ev(`set($('#pwUnlock'), ${JSON.stringify(VAULT_PW)}); set($('#passphraseUnlock'), 'e2e passphrase'); return 1`);
   const peeked = await page.until(`return $('#unlockPeek .peek-row[data-chain="evm"] .peek-addr')?.title`, 'passphrase preview', 60000);
   check(peeked === addrs[0], 'passphrase preview shows the wallet\'s EVM address', peeked);
+
+  // The preview keeps the unwrapped vault only briefly. With the vault blob
+  // set aside, a preview can only come from that memo: 'addr' means it was
+  // still held, 'pending' that it was dropped.
+  const vaultBlob = await page.ev(`return localStorage.getItem('libwallet.vault.v1')`);
+  let n = 0;
+  const peekNow = async () => {
+    await page.ev(`$('#unlockPeek').innerHTML = ''; set($('#passphraseUnlock'), 'e2e memo probe ${++n}'); return 1`);
+    return page.until(`const r = $('#unlockPeek'); return r.querySelector('.peek-row[data-chain="evm"] .peek-addr') ? 'addr' : /Enter your password/.test(r.textContent) ? 'pending' : null`, 'preview', 60000);
+  };
+  const hideBlob = () => page.ev(`localStorage.removeItem('libwallet.vault.v1'); return 1`);
+  // Blob back, and the password re-entered (its edit drops the memo of the blobless try).
+  const rearm = async () => {
+    await page.ev(`localStorage.setItem('libwallet.vault.v1', ${JSON.stringify(vaultBlob)}); set($('#pwUnlock'), ${JSON.stringify(VAULT_PW)}); return 1`);
+    return peekNow();
+  };
+  await hideBlob();
+  check(await peekNow() === 'addr', 'unlock preview: the unwrapped vault is memoised while in use');
+  await page.ev(`window.__e2eSkew = 61 * 1000; return 1`);
+  check(await peekNow() === 'pending', 'unlock preview: dropped after a minute unused');
+  await page.ev(`window.__e2eSkew = 0; return 1`);
+  for (const [what, js] of [
+    ['the window loses focus', `window.dispatchEvent(new Event('blur'));`],
+    ['the page is hidden', `let hidden = true; Object.defineProperty(document, 'hidden', { configurable: true, get: () => hidden });
+      document.dispatchEvent(new Event('visibilitychange')); hidden = false; delete document.hidden;`],
+    ['the page is left (pagehide)', `window.dispatchEvent(new Event('pagehide'));`],
+    ['the password is cleared and retyped', `const e = $('#pwUnlock'); e.value = ''; e.dispatchEvent(new Event('input', { bubbles: true }));
+      e.value = ${JSON.stringify(VAULT_PW)}; e.dispatchEvent(new Event('input', { bubbles: true }));`],
+  ]) {
+    const armed = await rearm();
+    await hideBlob();
+    await page.ev(`${js} return 1`);
+    const after = await peekNow();
+    check(armed === 'addr' && after === 'pending', `unlock preview: dropped when ${what}`, { armed, after });
+  }
+  await page.ev(`localStorage.setItem('libwallet.vault.v1', ${JSON.stringify(vaultBlob)}); set($('#pwUnlock'), ${JSON.stringify(VAULT_PW)}); set($('#passphraseUnlock'), 'e2e passphrase'); return 1`);
   await page.ev(`$('#unlockForm').requestSubmit(); return 1`);
   await page.until(`return $('#screen-dashboard.active') && $('#assetList [data-chain="solana"] .addr')`, 'dashboard after unlock', 60000);
   const again = await page.ev(`return ['evm', 'bitcoin', 'solana'].map(c => $('#assetList [data-chain="' + c + '"] .addr').textContent)`);
@@ -756,21 +829,81 @@ async function tourScenario(page, check, origin) {
 
 // ── Scenario: KeyTool, offline signing ──────────────────────────────────────
 
-async function keytoolScenario(page, check, origin) {
-  await page.goto(origin + '/keytool/');
-  await page.until(`return !$('#pkSubmit').disabled`, 'key tool ready');
-  // Three keys: one secp256k1, two Ed25519 seeds (sender and fee payer).
-  const want = [['11'.repeat(32), /^secp256k1/], ['22'.repeat(32), /^Ed25519 seed/], ['33'.repeat(32), /^Ed25519 seed/]];
-  for (const [hex, reading] of want) {
-    await page.ev(`$('#pkError').textContent = ''; $('#addStatus').textContent = ''; set($('#pkKey'), '${hex}'); $('#pkSubmit').click(); return 1`);
-    await page.until(`return shown($('#pkCandidates')) || /Added|already/.test($('#addStatus').textContent) || $('#pkError').textContent`, 'import reply');
-    const err = await page.ev(`return $('#pkError').textContent`);
-    if (err) throw new Error(`import ${hex.slice(0, 4)}…: ${err}`);
+// Import a 64-hex private key on the Keys tab, picking the reading `reading`
+// (a RegExp source matched against the candidate's heading).
+async function ktImportKey(page, hex, reading) {
+  await page.ev(`$('#tab-keys').click(); $('#addMode button[data-mode="privateKey"]').click(); return 1`);
+  await page.ev(`$('#pkError').textContent = ''; $('#addStatus').textContent = ''; set($('#pkKey'), '${hex}'); $('#pkSubmit').click(); return 1`);
+  await page.until(`return shown($('#pkCandidates')) || /Added|already/.test($('#addStatus').textContent) || $('#pkError').textContent`, 'import reply');
+  const err = await page.ev(`return $('#pkError').textContent`);
+  if (err) throw new Error(`import ${hex.slice(0, 4)}…: ${err}`);
+  if (await page.ev(`return shown($('#pkCandidates'))`)) {
     const picked = await page.ev(`const c = [...$$('.kt-cand')].find(c => ${reading}.test(c.querySelector('.kt-cand-head span').textContent));
       if (!c) return [...$$('.kt-cand-head span')].map(s => s.textContent).join(' | ');
       btn(c, 'Import this one').click(); return true`);
     if (picked !== true) throw new Error(`no ${reading} reading: ${picked}`);
-    await page.until(`return /Added|already/.test($('#addStatus').textContent)`, 'key added');
+  }
+  await page.until(`return /Added|already/.test($('#addStatus').textContent)`, 'key added');
+}
+
+// Add a watch-only entry (an address or a public key) on the Keys tab.
+async function ktWatch(page, key) {
+  await page.ev(`$('#tab-keys').click(); $('#addMode button[data-mode="watch"]').click(); $('#wError').textContent = ''; $('#addStatus').textContent = '';
+    set($('#wKey'), ${JSON.stringify(key)}); $('#wSubmit').click(); return 1`);
+  await page.until(`return /Added|already/.test($('#addStatus').textContent) || $('#wError').textContent`, 'watch-only reply');
+  const err = await page.ev(`return $('#wError').textContent`);
+  if (err) throw new Error(`watch ${key}: ${err}`);
+}
+
+// The libwallet wasm in Node, for what an "other signer" computes outside the
+// page: a KeyTool session of its own (keys imported there never reach the page).
+let nodeKeyTool = null;
+async function otherSigner() {
+  if (nodeKeyTool) return nodeKeyTool;
+  const wasm = await import(pathToFileURL(join(WEB, 'pkg', 'libwallet.js')).href);
+  await wasm.default({ module_or_path: readFileSync(join(WEB, 'pkg', 'libwallet_bg.wasm')) });
+  const handle = wasm.libwallet_init();
+  const call = async (action, params) => {
+    const reply = JSON.parse(await wasm.libwallet_request(handle, JSON.stringify({ path: `KeyTool:${action}`, verb: 'POST', params })));
+    if (reply.result === 'error') throw new Error(`${action}: ${reply.error}`);
+    return reply.data;
+  };
+  const { Session } = await call('open', {});
+  nodeKeyTool = (action, params = {}) => call(action, { Session, ...params });
+  return nodeKeyTool;
+}
+
+// The items of an RLP list (Buffers, or arrays for nested lists).
+function rlp(b, i = 0) {
+  const p = b[i];
+  const len = (at, n) => Number(BigInt('0x' + (b.subarray(at, at + n).toString('hex') || '0')));
+  if (p < 0x80) return { v: b.subarray(i, i + 1), end: i + 1 };
+  if (p < 0xb8) return { v: b.subarray(i + 1, i + 1 + p - 0x80), end: i + 1 + p - 0x80 };
+  if (p < 0xc0) { const n = p - 0xb7, l = len(i + 1, n); return { v: b.subarray(i + 1 + n, i + 1 + n + l), end: i + 1 + n + l }; }
+  const [start, l] = p < 0xf8 ? [i + 1, p - 0xc0] : [i + 1 + (p - 0xf7), len(i + 1, p - 0xf7)];
+  const items = [];
+  for (let j = start; j < start + l;) { const r = rlp(b, j); items.push(r.v); j = r.end; }
+  return { v: items, end: start + l };
+}
+// "r, s, yParity" of a signed typed (EIP-2718) transaction.
+function typedTxSignature(raw) {
+  const items = rlp(Buffer.from(raw.slice(4), 'hex')).v;
+  const [y, r, sig] = items.slice(-3);
+  const word = x => '0x' + x.toString('hex').padStart(64, '0');
+  return `${word(r)}, ${word(sig)}, ${y.length ? y[0] : 0}`;
+}
+// An Ed25519 signature of `message` by a 32-byte seed, with Node's own crypto.
+function edSign(seedHex, message) {
+  const der = Buffer.concat([Buffer.from('302e020100300506032b657004220420', 'hex'), Buffer.from(seedHex, 'hex')]);
+  return b58(sign(null, message, createPrivateKey({ key: der, format: 'der', type: 'pkcs8' })));
+}
+
+async function keytoolScenario(page, check, origin) {
+  await page.goto(origin + '/keytool/');
+  await page.until(`return !$('#pkSubmit').disabled`, 'key tool ready');
+  // Three keys: one secp256k1, two Ed25519 seeds (sender and fee payer).
+  for (const [hex, reading] of [['11'.repeat(32), /^secp256k1/], ['22'.repeat(32), /^Ed25519 seed/], ['33'.repeat(32), /^Ed25519 seed/]]) {
+    await ktImportKey(page, hex, reading);
   }
   await page.until(`return $$('.kt-key').length === 3`, 'three keys listed');
   const sol2 = solAddr('22'.repeat(32)), sol3 = solAddr('33'.repeat(32));
@@ -854,24 +987,233 @@ async function keytoolScenario(page, check, origin) {
   check(await page.ev(`return /Offline/.test($('#netLabel').textContent)`), 'Go offline turns it off without asking');
 }
 
+// ── Scenario: KeyTool, EIP-7702 delegations and EIP-4844 blobs ──────────────
+
+async function ktTypesScenario(page, check, origin) {
+  await page.goto(origin + '/keytool/');
+  await page.until(`return !$('#pkSubmit').disabled`, 'key tool ready');
+  const node = await otherSigner();
+  const a1 = (await node('import', { Key: '11'.repeat(32), Curve: 'secp256k1' })).Keys[0].Addresses.evm;
+  const a2 = (await node('import', { Key: '66'.repeat(32), Curve: 'secp256k1' })).Keys[0].Addresses.evm;
+  await ktImportKey(page, '11'.repeat(32), /^secp256k1/);
+  await ktImportKey(page, '66'.repeat(32), /^secp256k1/);
+  await page.until(`return $$('.kt-key').length === 2`, 'two keys listed');
+  const delegate = '0x' + '5e'.repeat(20);
+
+  await page.ev(`$('#tab-tx').click(); $('#txtab-evm').click(); return 1`);
+  await page.until(`return byLabel($('#txEvm'), 'Nonce')`, 'EVM form');
+  await page.ev(`const f = $('#txEvm');
+    set(byLabel(f, 'From'), byLabel(f, 'From').options[0].value);
+    set(byLabel(f, 'Type'), 'eip7702');
+    set(byLabel(f, 'To'), '${a1}'); set(byLabel(f, 'Nonce'), '7'); set(byLabel(f, 'Gas limit'), '100000');
+    set(byLabel(f, 'Max fee (gwei)'), '30'); set(byLabel(f, 'Priority fee (gwei)'), '1.5');
+    set(byLabel(f, 'Account delegated (held key)'), [...byLabel(f, 'Account delegated (held key)').options].find(o => o.textContent.includes('${a1}')).value);
+    set(byLabel(f, 'Action'), 'delegate');
+    set(byLabel(f, 'Delegate contract'), '${delegate}'); return 1`);
+  const danger = await page.ev(`const d = $('#txEvm .kt-danger'); return d && { shown: shown(d), text: d.innerText }`);
+  check(danger?.shown && danger.text.includes(a1) && danger.text.includes(delegate) && /on chain 1\b/.test(danger.text),
+    'EIP-7702: the red box names the account, the delegate and the chain', danger?.text);
+  check(await page.ev(`const d = $('#txEvm .kt-danger'); return getComputedStyle(d).borderColor !== getComputedStyle($('#txEvm')).borderColor`), 'EIP-7702: the box has its own (red) edge');
+
+  // The confirmations: what is ticked, what the result is.
+  const boxes = `const d = $('#txEvm .kt-danger'); const [del, any] = [...d.querySelectorAll('label.kt-check')];`;
+  const ticked = () => page.ev(`${boxes} return { del: del.querySelector('input').checked, any: any.querySelector('input').checked, anyShown: shown(any) }`);
+  const tick = which => page.ev(`${boxes} const b = (${which === 'any' ? 'any' : 'del'}).querySelector('input'); if (!b.checked) b.click(); return 1`);
+  const outcome = async () => {
+    await page.ev(`const f = $('#txEvm'); f.querySelectorAll('.err-inline').forEach(e => e.textContent = ''); $('#txEvmOutput').querySelectorAll('.kt-result').forEach(e => e.remove()); btn(f, 'Sign').click(); return 1`);
+    return page.until(`const f = $('#txEvm'); const raw = outOf(f, 'Raw transaction (hex)');
+      const e = [...f.querySelectorAll('.err-inline')].map(e => e.textContent).filter(Boolean).join(' ');
+      return raw ? { raw, review: f.querySelector('.kt-review')?.innerText } : (e ? { err: e } : null)`, 'EVM sign outcome');
+  };
+
+  const unconfirmed = await outcome();
+  check(!unconfirmed.raw && !!unconfirmed.err, 'EIP-7702: Sign without the confirmation is refused', unconfirmed.err || unconfirmed.raw?.slice(0, 12));
+
+  // Each change to what the box shows clears the ticks.
+  const changes = [
+    ['the delegate', `set(byLabel(f, 'Delegate contract'), '0x' + '5f'.repeat(20)); set(byLabel(f, 'Delegate contract'), '${delegate}');`],
+    ['the chain', `set(byLabel(f, 'Chain'), '10'); set(byLabel(f, 'Chain'), '1');`],
+    ['the action', `set(byLabel(f, 'Action'), 'revoke'); set(byLabel(f, 'Action'), 'delegate');`],
+    ['the key', `const s = byLabel(f, 'Account delegated (held key)'); const was = s.value; set(s, [...s.options].find(o => o.value !== was).value); set(s, was);`],
+  ];
+  for (const [what, js] of changes) {
+    await tick('del');
+    const before = await ticked();
+    await page.ev(`const f = $('#txEvm'); ${js} return 1`);
+    const after = await ticked();
+    check(before.del && !after.del, `EIP-7702: changing ${what} clears the confirmation`, { before, after });
+  }
+
+  // Chain id 0: a second confirmation.
+  await page.ev(`${boxes} const f = $('#txEvm'); [...f.querySelectorAll('label.kt-check')].find(l => /Valid on every chain/.test(l.textContent)).querySelector('input').click(); return 1`);
+  const anyState = await ticked();
+  const anyText = await page.ev(`return $('#txEvm .kt-danger').innerText`);
+  check(anyState.anyShown && /EVERY EVM chain/.test(anyText), 'chain id 0: the box says every chain and asks a second confirmation', anyText);
+  await tick('del');
+  const anyOnlyOne = await outcome();
+  check(!anyOnlyOne.raw && !!anyOnlyOne.err, 'chain id 0: refused with only the delegation confirmed', anyOnlyOne.err || 'signed');
+  await tick('any');
+  const anySigned = await outcome();
+  check(/^0x04f[89]/.test(anySigned.raw || '') && /EVERY chain/.test(anySigned.review || ''), 'chain id 0: signed once both are confirmed; the review says every chain', anySigned.err || (anySigned.review || '').slice(0, 300));
+  await page.ev(`const f = $('#txEvm'); [...f.querySelectorAll('label.kt-check')].find(l => /Valid on every chain/.test(l.textContent)).querySelector('input').click(); return 1`);
+  check(!(await ticked()).del, 'leaving chain id 0 clears the confirmation');
+
+  // On chain 1, confirmed: an offline type-4 transaction.
+  await tick('del');
+  const signed = await outcome();
+  check(!signed.err && /^0x04f[89]/.test(signed.raw || ''), 'EIP-7702: signed offline once confirmed (0x04…)', signed.err || (signed.raw || '').slice(0, 20));
+  const reviewBox = await page.ev(`const d = $('#txEvm .kt-review .kt-danger'); return d && d.innerText`);
+  check(!!reviewBox && reviewBox.includes(a1) && reviewBox.toLowerCase().includes(delegate) && /chain 1\b/.test(reviewBox) && /Signed\s+yes/.test(reviewBox),
+    'EIP-7702 review: the authorization in a red box (account, delegate, chain, signed)', reviewBox);
+
+  // Sign this authorization only (for a sponsor): nonce required, confirmation required.
+  const solo = async () => {
+    await page.ev(`const f = $('#txEvm'); f.querySelectorAll('.err-inline').forEach(e => e.textContent = ''); btn(f, 'Sign this authorization only (for a sponsor)').click(); return 1`);
+    return page.until(`const f = $('#txEvm'); const o = outOf(f, 'Signed authorization (for the sponsor’s authorizationList)');
+      const e = [...f.querySelectorAll('.err-inline')].map(e => e.textContent).filter(Boolean).join(' ');
+      return o ? { out: o } : (e ? { err: e } : null)`, 'authorization outcome');
+  };
+  const noNonce = await solo();
+  check(/nonce/i.test(noNonce.err || ''), 'authorization only: asks for the nonce', noNonce);
+  await page.ev(`set(byLabel($('#txEvm'), 'Authorization nonce'), '3'); return 1`);
+  await page.ev(`set(byLabel($('#txEvm'), 'Account delegated (held key)'), [...byLabel($('#txEvm'), 'Account delegated (held key)').options].find(o => o.textContent.includes('${a2}')).value); return 1`);
+  const notConfirmed = await solo();
+  check(!notConfirmed.out && !!notConfirmed.err, 'authorization only: refused without the confirmation (cleared by the key change)', notConfirmed);
+  await tick('del');
+  const auth = await solo();
+  let entry = null;
+  try { entry = JSON.parse(auth.out); } catch { /* checked below */ }
+  check(entry && String(entry.chainId) === '1' && entry.address?.toLowerCase() === delegate && String(entry.nonce) === '3' && entry.r && entry.s && entry.yParity != null,
+    'authorization only: a signed {chainId, address, nonce, yParity, r, s} entry', auth.err || auth.out);
+
+  // The delegated account's key removed: the box now names another account,
+  // so the tick given for the old one goes.
+  check((await ticked()).del, 'confirmation still ticked before the key is removed');
+  await page.ev(`$('#tab-keys').click(); btn([...$$('.kt-key')].find(c => c.textContent.includes('${a2}')), 'Remove').click(); return 1`);
+  await page.until(`return $('#confirmDialog').open`, 'remove confirmation');
+  await page.ev(`$('#confirmOk').click(); return 1`);
+  await page.until(`return $$('.kt-key').length === 1`, 'key removed');
+  await page.ev(`$('#tab-tx').click(); $('#txtab-evm').click(); return 1`);
+  const afterRemove = await ticked();
+  const removedText = await page.ev(`return $('#txEvm .kt-danger').innerText`);
+  check(!afterRemove.del && removedText.includes(a1) && !removedText.includes(a2), 'removing the delegated account\'s key clears the confirmation', { afterRemove, removedText });
+
+  // EIP-4844: blob hashes from the caller, a type-3 transaction offline.
+  const vh = '0x01' + 'ab'.repeat(31);
+  await page.ev(`const f = $('#txEvm'); set(byLabel(f, 'Type'), 'eip4844'); set(byLabel(f, 'To'), '${a2}');
+    set(byLabel(f, 'Blob versioned hashes'), '0x02' + 'ab'.repeat(31)); set(byLabel(f, 'Max fee per blob gas (gwei)'), '2'); return 1`);
+  const badHash = await outcome();
+  check(!badHash.raw && /versioned hash/i.test(badHash.err || ''), 'EIP-4844: a hash not starting 0x01 is refused', badHash.err);
+  await page.ev(`set(byLabel($('#txEvm'), 'Blob versioned hashes'), '${vh}'); return 1`);
+  const blob = await outcome();
+  check(!blob.err && /^0x03f[89]/.test(blob.raw || ''), 'EIP-4844: signed offline (0x03…)', blob.err || (blob.raw || '').slice(0, 20));
+  check(/Blob fee at most/.test(blob.review || '') && /Blobs \(1\)/.test(blob.review || ''), 'EIP-4844 review: blob fee and the blob listed', (blob.review || '').slice(0, 400));
+  check(blob.raw && blob.raw.includes(vh.slice(2)), 'EIP-4844: the versioned hash is in the transaction');
+}
+
+// ── Scenario: KeyTool, watch-only EVM sender and Solana fee payer ───────────
+
+async function ktWatchScenario(page, check, origin) {
+  await page.goto(origin + '/keytool/');
+  await page.until(`return !$('#pkSubmit').disabled`, 'key tool ready');
+  const node = await otherSigner();
+  const owner = (await node('import', { Key: '11'.repeat(32), Curve: 'secp256k1' })).Keys[0];
+  const stranger = (await node('import', { Key: '66'.repeat(32), Curve: 'secp256k1' })).Keys[0];
+
+  // EVM: the owner's address, watch-only.
+  await ktWatch(page, owner.Addresses.evm);
+  await page.until(`return $$('.kt-key').length === 1`, 'watch-only key listed');
+  const card = await page.ev(`const c = $('.kt-key'); const cs = getComputedStyle(c); return { watch: c.classList.contains('watch'), border: cs.borderTopStyle, tag: c.textContent.includes('watch-only: no secret') }`);
+  check(card.watch && card.border === 'dashed' && card.tag, 'watch-only card: .watch, a dashed edge, tagged', card);
+
+  await page.ev(`$('#tab-tx').click(); $('#txtab-evm').click(); return 1`);
+  await page.until(`return byLabel($('#txEvm'), 'Nonce')`, 'EVM form');
+  const from = await page.ev(`const s = byLabel($('#txEvm'), 'From'); return { text: s.selectedOptions[0]?.textContent, sign: btn($('#txEvm'), 'Build unsigned (watch-only)') ? 'build' : 'sign' }`);
+  check(/watch-only/.test(from.text || '') && from.text.includes(owner.Addresses.evm) && from.sign === 'build', 'watch-only sender offered; Sign reads "Build unsigned"', from);
+  await page.ev(`const f = $('#txEvm');
+    set(byLabel(f, 'Type'), 'eip1559');
+    set(byLabel(f, 'To'), '0x${'ab'.repeat(20)}'); set(byLabel(f, 'Value (ETH)'), '0.02');
+    set(byLabel(f, 'Nonce'), '4'); set(byLabel(f, 'Gas limit'), '21000');
+    set(byLabel(f, 'Max fee (gwei)'), '20'); set(byLabel(f, 'Priority fee (gwei)'), '1');
+    btn(f, 'Build unsigned (watch-only)').click(); return 1`);
+  const built = await page.until(`const f = $('#txEvm'); const h = outOf(f, 'Signing hash');
+    const e = [...f.querySelectorAll('.err-inline')].map(e => e.textContent).filter(Boolean).join(' ');
+    return h ? { hash: h, spec: byLabel(f, 'Transaction spec').value, from: byLabel(f, 'Signer address').value, raw: outOf(f, 'Raw transaction (hex)') } : (e ? { err: e } : null)`, 'unsigned build');
+  check(!built.err && /^0x[0-9a-f]{64}$/.test(built.hash || '') && !built.raw, 'watch-only: built unsigned, signing hash shown, nothing signed', built.err || built.hash);
+  check(built.from === owner.Addresses.evm && /"from"/.test(built.spec || ''), 'watch-only: "Attach a signature" filled with the spec and the signer');
+
+  // The owner signs the same transaction elsewhere (here: the wasm in Node).
+  const spec = JSON.parse(built.spec);
+  const theirs = await node('evmSign', { Tx: { ...spec, key: owner.Id } });
+  check(theirs.Signed.signingHash === built.hash, 'the owner\'s signing hash is the one shown', { page: built.hash, owner: theirs.Signed.signingHash });
+  const wrong = await node('evmSign', { Tx: { ...spec, key: stranger.Id, from: stranger.Addresses.evm } });
+  const attach = async sig => {
+    await page.ev(`const f = $('#txEvm'); f.querySelectorAll('.err-inline').forEach(e => e.textContent = ''); $('#txEvmOutput').querySelectorAll('.kt-result').forEach(e => e.remove());
+      set(byLabel(f, 'Signature'), ${JSON.stringify(sig)}); btn(f, 'Attach the signature').click(); return 1`);
+    return page.until(`const f = $('#txEvm'); const raw = outOf(f, 'Raw transaction (hex)');
+      const e = [...f.querySelectorAll('.err-inline')].map(e => e.textContent).filter(Boolean).join(' ');
+      return raw ? { raw } : (e ? { err: e } : null)`, 'attach outcome');
+  };
+  const refused = await attach(typedTxSignature(wrong.Signed.raw));
+  check(!refused.raw && !!refused.err, 'a signature by another key is refused', refused.err || 'accepted');
+  const accepted = await attach(typedTxSignature(theirs.Signed.raw));
+  check(accepted.raw === theirs.Signed.raw, 'the owner\'s signature attached: the raw transaction the owner signed', accepted.err || accepted.raw?.slice(0, 20));
+
+  // Solana: a watch-only fee payer leaves its slot empty; its signature is added.
+  const payerSeed = '77'.repeat(32), payer = solAddr(payerSeed);
+  await ktImportKey(page, '22'.repeat(32), /^Ed25519 seed/);
+  await ktWatch(page, payer);
+  const sender = solAddr('22'.repeat(32));
+  await page.until(`return $$('.kt-key').length === 3`, 'three entries listed');
+  check(await page.ev(`return $$('.kt-key.watch').length === 2`), 'both watch-only entries styled as such');
+  await page.ev(`$('#tab-tx').click(); $('#txtab-solana').click(); return 1`);
+  await page.until(`return byLabel($('#txSolana'), 'Fee payer')`, 'Solana form');
+  await page.ev(`const f = $('#txSolana');
+    set(byLabel(f, 'Fee payer'), '${payer}');
+    set(byLabel(f, 'From'), '${sender}'); set(byLabel(f, 'To'), '${solAddr('44'.repeat(32))}'); set(byLabel(f, 'Amount (SOL)'), '0.002');
+    set(byLabel(f, 'Recent blockhash'), '${b58(Buffer.alloc(32, 9))}');
+    btn(f, 'Build and sign').click(); return 1`);
+  const part = await page.until(`const f = $('#txSolana'); const r = $('#txSolanaOutput .kt-result');
+    const e = [...f.querySelectorAll('.err-inline')].map(e => e.textContent).filter(Boolean).join(' ');
+    return r ? { text: r.innerText, message: outOf(r, 'Message to sign (base64)'),
+      rows: [...f.querySelectorAll('.kt-more .kt-row')].map(row => [...row.querySelectorAll('input')].map(i => i.value)) } : (e ? { err: e } : null)`, 'Solana build');
+  check(!part.err && /Partly signed: 1 signature missing/.test(part.text || '') && part.text.includes(payer) && /watch-only/.test(part.text),
+    'watch-only fee payer: partly signed, its slot left empty and named', part.err || (part.text || '').slice(0, 400));
+  check((part.rows || []).some(r => r[0] === payer && r[1] === ''), 'its row under "Signatures made elsewhere" is pre-filled', part.rows);
+  const message = Buffer.from(part.message || '', 'base64');
+  const addSig = async sig => {
+    await page.ev(`const f = $('#txSolana'); f.querySelectorAll('.err-inline').forEach(e => e.textContent = '');
+      const row = [...f.querySelectorAll('.kt-more .kt-row')].find(r => r.querySelector('input')?.value === '${payer}');
+      set(row.querySelectorAll('input')[1], ${JSON.stringify(sig)}); btn(f, 'Add the signatures').click(); return 1`);
+    return page.until(`const f = $('#txSolana'); const r = [...f.querySelectorAll('.kt-more .kt-result')].find(r => /With the added signatures/.test(r.textContent));
+      const e = [...f.querySelectorAll('.err-inline')].map(e => e.textContent).filter(Boolean).join(' ');
+      return r ? { text: r.innerText, send: btn(r, 'Send (online)')?.disabled } : (e ? { err: e } : null)`, 'add signatures');
+  };
+  const badSol = await addSig(edSign('78'.repeat(32), message));
+  check(!badSol.text && !!badSol.err, 'Solana: a signature by another key is refused', badSol.err || 'accepted');
+  const goodSol = await addSig(edSign(payerSeed, message));
+  check(/Fully signed/.test(goodSol.text || '') && goodSol.send === false, 'Solana: the owner\'s signature completes the transaction (Send enabled)', goodSol.err || (goodSol.text || '').slice(0, 300));
+}
+
 // ── Main ────────────────────────────────────────────────────────────────────
 
 let exitCode = 1;
 let cdp;
-const cleanup = async () => { cdp?.close(); await stopAll(); try { rmSync(TMP, { recursive: true, force: true }); } catch { /* best effort */ } };
+let server;
+const cleanup = async () => {
+  cdp?.close();
+  await stopAll();
+  // Chrome's own log, for a failed run in CI.
+  if (ARTIFACTS && exitCode !== 0) { try { writeFileSync(join(ARTIFACTS, 'chrome.log'), readFileSync(join(TMP, 'chrome.log'))); } catch { /* none */ } }
+  if (server) { server.closeAllConnections?.(); await new Promise(r => server.close(r)); server = null; }
+  try { rmSync(TMP, { recursive: true, force: true }); } catch { /* best effort */ }
+};
 for (const sig of ['SIGINT', 'SIGTERM']) process.once(sig, async () => { await cleanup(); process.exit(130); });
 
 try {
   if (ARTIFACTS) mkdirSync(ARTIFACTS, { recursive: true });
-  const port = await freePort();
-  const origin = `http://127.0.0.1:${port}`;
-  start('python3', ['-m', 'http.server', String(port), '--bind', '127.0.0.1', '--directory', WEB], 'server.log');
-  for (let i = 0; ; i++) {
-    try { const r = await fetch(origin + '/vault-upgrade.mjs'); if (r.ok) { if (!/javascript/.test(r.headers.get('content-type') || '')) throw new Error(`.mjs served as ${r.headers.get('content-type')}: module scripts won't load (use a newer Python)`); break; } }
-    catch (e) { if (/served as/.test(e.message)) throw e; }
-    if (i > 100) throw new Error('the local server did not start');
-    await sleep(100);
-  }
+  server = await serve(0);
+  const origin = `http://127.0.0.1:${server.address().port}`;
 
   const profile = join(TMP, 'profile');
   const chrome = findChrome();
@@ -880,7 +1222,7 @@ try {
     '--no-first-run', '--no-default-browser-check', '--disable-gpu', '--disable-extensions', '--disable-sync',
     '--disable-background-networking', '--disable-component-update', '--disable-default-apps', '--mute-audio',
     '--password-store=basic', '--use-mock-keychain', '--js-flags=--max-old-space-size=768',
-    '--window-size=1280,900', 'about:blank',
+    '--window-size=1280,900', ...(NO_SANDBOX ? ['--no-sandbox'] : []), 'about:blank',
   ], 'chrome.log');
   let devtools;
   for (let i = 0; !devtools; i++) {
@@ -889,7 +1231,7 @@ try {
   }
   cdp = new Cdp(devtools);
   await cdp.open();
-  console.log(`chrome ${(await cdp.send('Browser.getVersion')).product} · serving ${WEB} at ${origin}`);
+  console.log(`chrome ${(await cdp.send('Browser.getVersion')).product}${NO_SANDBOX ? ' (no sandbox)' : ''} · serving ${WEB} at ${origin}`);
 
   // The wallet looks up balances (and, during a key import, the key's balance)
   // on rpc.modchain.net: those requests are failed here, never sent.
@@ -900,6 +1242,8 @@ try {
   await runScenario(cdp, origin, 'solkey', (p, c) => solkeyScenario(p, c, origin), balances);
   await runScenario(cdp, origin, 'tour', (p, c) => tourScenario(p, c, origin), balances);
   await runScenario(cdp, origin, 'keytool', (p, c) => keytoolScenario(p, c, origin));
+  await runScenario(cdp, origin, 'kt-types', (p, c) => ktTypesScenario(p, c, origin));
+  await runScenario(cdp, origin, 'kt-watch', (p, c) => ktWatchScenario(p, c, origin));
 
   const failed = results.filter(r => r.error || r.checks.some(c => !c.ok));
   for (const r of results) {
@@ -913,7 +1257,7 @@ try {
   exitCode = failed.length ? 1 : 0;
 } catch (err) {
   console.error('e2e:', err.message);
-  for (const f of ['server.log', 'chrome.log']) {
+  for (const f of ['chrome.log']) {
     try { console.error(`--- ${f}\n` + readFileSync(join(TMP, f), 'utf8').split('\n').slice(-20).join('\n')); } catch { /* none */ }
   }
 } finally {
