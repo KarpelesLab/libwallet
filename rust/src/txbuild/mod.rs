@@ -12,6 +12,7 @@
 //! The KeyTool session implements [`KeySource`]; tests use [`MapKeys`].
 
 pub(crate) mod solana;
+pub(crate) mod evm;
 
 use std::collections::HashMap;
 
