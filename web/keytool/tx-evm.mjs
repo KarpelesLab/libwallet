@@ -147,7 +147,9 @@ function build() {
   ui.type = select([['eip1559', 'EIP-1559 (type 2)'], ['legacy', 'Legacy (type 0, EIP-155)'], ['eip2930', 'EIP-2930 (type 1, access list)']], { value: 'eip1559' });
   ui.chain.addEventListener('change', chainChanged);
   ui.type.addEventListener('change', typeChanged);
-  form.append(field('From', ui.key, null),
+  ui.keyHint = hint('');
+  ui.key.addEventListener('change', keyChanged);
+  form.append(field('From', ui.key, ui.keyHint),
     row(field('Chain', ui.chain, null, { grow: true }), field('Type', ui.type)), ui.chainIdField);
 
   // Recipient, value, call
@@ -217,7 +219,7 @@ function build() {
 
   ui.err = errorLine();
   ui.previewBtn = button('btn ghost', 'Preview', () => run(ui.previewBtn, 'Checking…', preview));
-  ui.signBtn = button('btn primary', 'Sign', () => run(ui.signBtn, 'Signing…', sign));
+  ui.signBtn = button('btn primary', 'Sign', () => run(ui.signBtn, senderIsWatch() ? 'Building…' : 'Signing…', sign));
   ui.prepareBtn = button('btn subtle sm', 'Prepare unsigned (external signer)', () => run(ui.prepareBtn, 'Preparing…', prepare));
   form.append(ui.err, buttons(ui.signBtn, ui.previewBtn, ui.prepareBtn));
 
@@ -244,11 +246,22 @@ function build() {
 
 function refreshKeys() {
   const prev = ui.key.value;
-  const keys = api.keys().filter(k => k.Curve === 'secp256k1');
+  // A watch-only sender (an EVM address, a public key): built here, signed by its owner.
+  const keys = api.keys().filter(k => k.Curve === 'secp256k1' && (!k.Watch || k.Addresses?.evm));
   setOptions(ui.key, keys.length
-    ? keys.map(k => [k.Id, `${keyName(k)} · ${k.Addresses?.evm || ''}`])
+    ? keys.map(k => [k.Id, `${keyName(k)} · ${k.Addresses?.evm || ''}${k.Watch ? ' · watch-only' : ''}`])
     : [['', 'Add a secp256k1 key on the Keys tab first']]);
   if (keys.some(k => k.Id === prev)) ui.key.value = prev;
+  keyChanged();
+}
+
+/** A watch-only sender: Sign builds the transaction unsigned, for its owner. */
+const senderIsWatch = () => !!api.keys().find(k => k.Id === ui.key.value)?.Watch;
+
+function keyChanged() {
+  const watch = senderIsWatch();
+  ui.signBtn.textContent = watch ? 'Build unsigned (watch-only)' : 'Sign';
+  ui.keyHint.textContent = watch ? 'Watch-only: no secret here. The transaction is built unsigned; its owner signs the signing hash, and you attach the signature below.' : '';
 }
 
 function chainChanged() {
@@ -356,6 +369,11 @@ async function sign() {
   const Tx = specOf();
   const r = await api.kt('evmSign', { Tx, ...hints() });
   lastTx = r.Tx;
+  if (r.WatchOnly) {
+    showReview(r.Preview, 'Unsigned transaction (watch-only sender)');
+    showUnsigned(r, r.From);
+    return;
+  }
   showReview(r.Preview, 'What you signed');
   showSigned(r.Signed);
 }
@@ -365,14 +383,49 @@ async function prepare() {
   const r = await api.kt('evmPrepare', { Tx, ...hints() });
   lastTx = r.Tx;
   showReview(r.Preview, 'Unsigned transaction');
+  showUnsigned(r, r.Tx.from);
+}
+
+/** An unsigned transaction for an external signer; the attach form is filled in. */
+function showUnsigned(r, from) {
   const box = el('div', 'kt-result stack gap-12');
   box.append(subhead('For an external signer'),
-    note('Sign the signing hash (or the unsigned transaction) with the other signer, then paste its signature under “Attach a signature”.'),
+    note(`Sign the signing hash (or the unsigned transaction) with ${from ? `the key of ${from}` : 'the other signer'}, then paste its signature under “Attach a signature”.`),
     outBlock('Signing hash', r.Unsigned.signingHash),
     outBlock('Unsigned transaction (hex)', r.Unsigned.unsigned, { rows: true }),
     outBlock('Transaction spec (JSON)', JSON.stringify(r.Tx, null, 2), { rows: true }));
   ui.output.replaceChildren(box);
   ui.attachTx.value = JSON.stringify(r.Tx, null, 2);
+  if (from) ui.attachFrom.value = from;
+  ui.tools.open = true;
+  box.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+}
+
+/**
+ * KeyTool:evmAttachSignature parameters of a pasted signature: hex r ‖ s ‖ v
+ * (or r ‖ s), or r, s and yParity / v separated by commas or spaces, or a
+ * JSON object {r, s, yParity | v}.
+ */
+export function signatureParams(text) {
+  const t = String(text || '').trim();
+  if (!t) throw new Error('Paste the signature.');
+  let parts = null;
+  if (t.startsWith('{')) {
+    const o = parseJson(t, 'Signature');
+    parts = [o.r, o.s, o.yParity ?? o.v];
+    if (parts[0] == null || parts[1] == null) throw new Error('Signature: {r, s, yParity} or {r, s, v}');
+  } else if (/[\s,]/.test(t)) {
+    parts = t.split(/[\s,]+/).filter(Boolean);
+    if (parts.length < 2 || parts.length > 3) throw new Error('Signature: r, s and yParity (or v)');
+  }
+  if (!parts) return { Signature: t };
+  const out = { R: String(parts[0]), S: String(parts[1]) };
+  if (parts[2] != null) {
+    const n = Number(parts[2]);
+    if (!Number.isSafeInteger(n) || n < 0) throw new Error('Signature: yParity (0/1) or v must be a number');
+    if (n <= 1) out.YParity = n; else out.V = n;
+  }
+  return out;
 }
 
 async function fill() {
@@ -482,7 +535,7 @@ function buildTools() {
   const d = el('details', 'kt-more');
   d.append(el('summary', '', 'Attach an external signature · preview any raw transaction'));
   ui.attachTx = textarea({ rows: 4, placeholder: 'The transaction spec (JSON), as “Prepare unsigned” gives it' });
-  ui.attachSig = textarea({ rows: 2, placeholder: '0x… r ‖ s ‖ v (65 bytes) or r ‖ s (64 bytes)' });
+  ui.attachSig = textarea({ rows: 2, placeholder: '0x… r ‖ s ‖ v (65 bytes), r ‖ s (64 bytes), or r, s, yParity' });
   ui.attachFrom = input({ mono: true, placeholder: '0x… the expected signer' });
   ui.attachErr = errorLine();
   ui.attachBtn = button('btn ghost sm', 'Attach the signature', attach);
@@ -506,9 +559,7 @@ async function attach() {
   await busy(ui.attachBtn, 'Attaching…', ui.attachErr, async () => {
     const Tx = parseJson(ui.attachTx.value.trim() || 'null', 'Transaction spec');
     if (!Tx || typeof Tx !== 'object') throw new Error('Paste the transaction spec (JSON) first, or use “Prepare unsigned”.');
-    const Signature = ui.attachSig.value.trim();
-    if (!Signature) throw new Error('Paste the signature.');
-    const params = { Tx, Signature };
+    const params = { Tx, ...signatureParams(ui.attachSig.value) };
     if (ui.attachFrom.value.trim()) params.From = ui.attachFrom.value.trim();
     const r = await api.kt('evmAttachSignature', params);
     showReview(r.Preview, 'Signed with the external signature');

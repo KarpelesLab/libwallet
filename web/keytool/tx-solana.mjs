@@ -290,15 +290,17 @@ function refreshKeys() {
   const keys = heldSol();
   ui.datalist.replaceChildren(...keys.map(k => { const o = el('option', '', keyName(k)); o.value = k.Addresses.solana; return o; }));
   const prev = ui.payer.value;
-  setOptions(ui.payer, [...keys.map(k => [k.Addresses.solana, `${keyName(k)} · ${k.Addresses.solana}`]), ['other', 'Someone else (an address)']]);
+  setOptions(ui.payer, [...keys.map(k => [k.Addresses.solana, `${keyName(k)} · ${k.Addresses.solana}${k.Watch ? ' · watch-only' : ''}`]), ['other', 'Someone else (an address)']]);
   if ([...ui.payer.options].some(o => o.value === prev)) ui.payer.value = prev;
   ui.payerOtherField.hidden = ui.payer.value !== 'other';
   const ticked = new Set([...ui.signKeys.querySelectorAll('input:checked')].map(b => b.value));
-  ui.signKeys.replaceChildren(...(keys.length ? keys.map(k => {
+  // Watch-only keys never sign here: their slots are left for their owner.
+  const signers = keys.filter(k => !k.Watch);
+  ui.signKeys.replaceChildren(...(signers.length ? signers.map(k => {
     const c = checkbox(keyName(k), ticked.has(k.Id));
     c.box.value = k.Id;
     return c.label;
-  }) : [hint('No Ed25519 key in this page.')]));
+  }) : [hint('No Ed25519 key that can sign in this page (watch-only entries can’t).')]));
   for (const ix of ui.list) ix.refresh?.();
 }
 
@@ -471,10 +473,20 @@ function showTx(o, title, target = ui.output) {
     for (const m of o.missingSigners) {
       const li = el('li');
       const k = api.keys().find(x => x.Addresses?.solana === m);
-      li.append(mono(m), document.createTextNode(k ? ` — ${keyName(k)} is here: tick it under “Sign with”` : ' — not held here'));
+      const why = !k ? ' — not held here' : k.Watch ? ` — ${keyName(k)} is watch-only: its owner signs the message` : ` — ${keyName(k)} is here: tick it under “Sign with”`;
+      li.append(mono(m), document.createTextNode(why));
       ul.append(li);
     }
     box.append(el('h4', 'kt-h4', 'Missing signers'), ul);
+  }
+  // Watch-only signers the message still needs (listed by the engine, or held here as watch-only).
+  const watchMissing = [...new Set([...(o.watchOnly || []).map(w => w.pubkey),
+    ...(o.missingSigners || []).filter(m => api.keys().some(k => k.Watch && k.Addresses?.solana === m))])]
+    .filter(m => (o.missingSigners || []).includes(m));
+  if (watchMissing.length) {
+    box.append(note(`${watchMissing.length === 1 ? 'A signer is' : 'Some signers are'} watch-only here: their slots are left empty. Have each owner sign the message below with their Ed25519 key (any wallet or tool that signs raw message bytes), then add the signatures under “Signatures made elsewhere”; each is checked against its signer before it goes in.`),
+      outBlock('Message to sign (base64)', o.message, { rows: true }));
+    prefillSigRows(watchMissing);
   }
   box.append(kvList([
     ['Signature (transaction id)', o.signature, { mono: true }],
@@ -566,6 +578,7 @@ function sendNode(o) {
 
 function buildTools() {
   const d = el('details', 'kt-more');
+  ui.toolsBox = d;
   d.append(el('summary', '', 'An existing transaction: inspect, sign, add signatures'));
   ui.existing = textarea({ rows: 4, placeholder: 'Transaction or message, base64 or base58' });
   ui.sigRows = el('div', 'stack gap-8');
@@ -584,12 +597,26 @@ function buildTools() {
   return d;
 }
 
+/** Put `pubkeys` in the signature rows (reusing empty ones), and open the tools. */
+function prefillSigRows(pubkeys) {
+  const have = new Set([...ui.sigRows.children].map(r => r._read().Pubkey));
+  for (const pk of pubkeys) {
+    if (have.has(pk)) continue;
+    let row = [...ui.sigRows.children].find(r => !r._read().Pubkey && !r._read().Signature);
+    if (!row) { addSigRow(); row = ui.sigRows.lastElementChild; }
+    row._setPubkey(pk);
+    have.add(pk);
+  }
+  if (ui.toolsBox) ui.toolsBox.open = true;
+}
+
 function addSigRow() {
   const r = el('div', 'kt-row');
   const pk = input({ mono: true, placeholder: 'Signer public key (base58)' });
   const sig = input({ mono: true, placeholder: 'Signature (base58, base64 or hex)' });
   r.append(field('Signer', pk, null, { grow: true }), field('Signature', sig, null, { grow: true }));
   r._read = () => ({ Pubkey: pk.value.trim(), Signature: sig.value.trim() });
+  r._setPubkey = v => { pk.value = v; };
   ui.sigRows.append(r);
 }
 

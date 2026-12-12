@@ -329,16 +329,27 @@ const WATCH_LABEL = 'watch-only (someone else signs)';
 const keyText = k => `${keyName(k)}${isWatch(k) ? ' · watch-only' : ''}`;
 
 /**
+ * A watch-only address (no public key) is spent from its script when its
+ * type says how large the spend is: P2WPKH, P2PKH (a compressed key) and
+ * P2TR (key path). A P2SH one may hide any script: listed, not spendable.
+ */
+const ADDRESS_ONLY_KINDS = new Set(['p2wpkh', 'p2pkh', 'p2tr']);
+const addressOnly = k => isWatch(k) && !k.PublicKey;
+
+/**
  * Every held address on the chain that a transaction can spend from:
- * [{key, keyObj, kind, address}]. A watch-only address (no public key) can't
- * be spent; with `own`, watch-only keys are left out too (change).
+ * [{key, keyObj, kind, address}]. With `own`, watch-only keys are left out
+ * (change).
  */
 function heldAddresses(chain, { own = false } = {}) {
   const out = [];
   for (const k of api.keys()) {
-    if (k.Curve !== 'secp256k1' || !k.PublicKey) continue;
+    if (k.Curve !== 'secp256k1') continue;
     if (own && isWatch(k)) continue;
-    for (const a of api.addresses(k.Id)) if (a.Chain === chain) out.push({ key: k.Id, keyObj: k, kind: a.Kind, address: a.Address });
+    for (const a of api.addresses(k.Id)) {
+      if (a.Chain !== chain || (addressOnly(k) && !ADDRESS_ONLY_KINDS.has(a.Kind))) continue;
+      out.push({ key: k.Id, keyObj: k, kind: a.Kind, address: a.Address });
+    }
   }
   return out;
 }
@@ -462,7 +473,8 @@ function refreshFetchKeys() {
   const keys = api.keys().filter(k => k.Curve === 'secp256k1');
   if (!keys.length) { ui.fetchKeys.replaceChildren(hint('Add a secp256k1 key (or a watch-only entry) on the Keys tab first.')); return; }
   ui.fetchKeys.replaceChildren(...keys.map(k => {
-    const c = checkbox(keyText(k) + (isWatch(k) && !k.PublicKey ? ' (address only: listed, not spendable)' : ''), ticked.has(k.Id));
+    const spendable = !addressOnly(k) || api.addresses(k.Id).some(a => ADDRESS_ONLY_KINDS.has(a.Kind));
+    const c = checkbox(keyText(k) + (spendable ? '' : ' (P2SH address only: listed, not spendable)'), ticked.has(k.Id));
     c.box.value = k.Id;
     return c.label;
   }));

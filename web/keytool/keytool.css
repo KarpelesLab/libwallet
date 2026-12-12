@@ -97,6 +97,13 @@
   background: var(--surface); border: 1px solid var(--line); border-radius: var(--r-card);
 }
 .kt-key.found { border-color: var(--iris); box-shadow: 0 0 0 3px var(--iris-glow); }
+/* watch-only: no secret here — a dashed edge and a warn-tinted rail */
+.kt-key.watch {
+  border-style: dashed; border-color: color-mix(in srgb, var(--warn) 45%, var(--line));
+  box-shadow: inset 3px 0 0 color-mix(in srgb, var(--warn) 70%, transparent);
+  background: color-mix(in srgb, var(--warn) 4%, var(--surface));
+}
+.kt-key.watch.found { border-color: var(--iris); box-shadow: inset 3px 0 0 color-mix(in srgb, var(--warn) 70%, transparent), 0 0 0 3px var(--iris-glow); }
 .kt-key-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
 .kt-key-head .input { flex: 1; min-width: 12em; padding-top: 8px; padding-bottom: 8px; font-weight: 600; }
 .kt-tags { display: flex; flex-wrap: wrap; gap: 6px; }
