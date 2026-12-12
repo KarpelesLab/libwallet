@@ -116,9 +116,10 @@ pub(crate) fn sign_resolved(r: &Resolved, keys: &dyn KeySource, opts: SignOption
     for (n, i) in r.inputs.iter().enumerate() {
         let digest = &digests[n];
         let hash_type = i.sighash.0;
+        let pubkey = i.pubkey.ok_or_else(|| err(format!("input {n}: a watch-only address's (its public key isn't known): someone else signs it")))?;
         let (script_sig, witness) = match i.script {
             ScriptType::P2tr => {
-                let (output_key, _) = taproot_output_key(&i.pubkey, i.merkle_root.as_ref())?;
+                let (output_key, _) = taproot_output_key(&pubkey, i.merkle_root.as_ref())?;
                 let mut sig = schnorr_sign(keys, &i.key, digest, Some(i.merkle_root.as_ref()), &output_key, opts.aux)?.to_vec();
                 if hash_type != 0 {
                     sig.push(hash_type);
@@ -127,8 +128,8 @@ pub(crate) fn sign_resolved(r: &Resolved, keys: &dyn KeySource, opts: SignOption
             }
             _ => {
                 let pubkey_bytes: Vec<u8> = match i.script {
-                    ScriptType::P2pkhUncompressed => uncompressed(&i.pubkey)?.to_vec(),
-                    _ => i.pubkey.to_vec(),
+                    ScriptType::P2pkhUncompressed => uncompressed(&pubkey)?.to_vec(),
+                    _ => pubkey.to_vec(),
                 };
                 let mut sig = ecdsa_sign(keys, &i.key, digest, &pubkey_bytes)?;
                 sig.push(if r.chain.forkid { hash_type | SIGHASH_FORKID } else { hash_type });
@@ -139,7 +140,7 @@ pub(crate) fn sign_resolved(r: &Resolved, keys: &dyn KeySource, opts: SignOption
                         (s, Vec::new())
                     }
                     ScriptType::P2wpkh => (Vec::new(), vec![sig, pubkey_bytes]),
-                    ScriptType::P2shP2wpkh => (push(&p2wpkh_program(&hash160(&i.pubkey))), vec![sig, pubkey_bytes]),
+                    ScriptType::P2shP2wpkh => (push(&p2wpkh_program(&hash160(&pubkey))), vec![sig, pubkey_bytes]),
                     ScriptType::P2tr => unreachable!(),
                 }
             }
@@ -186,7 +187,7 @@ pub(crate) fn check_keys(r: &Resolved, keys: &dyn KeySource) -> Result<()> {
                 pk
             }
         };
-        if pk != i.pubkey {
+        if Some(pk) != i.pubkey {
             return Err(err(format!("key {:?} is not the key input {}:{} is locked to", i.key, hex(&i.txid), i.vout)));
         }
     }
@@ -237,7 +238,13 @@ pub(crate) fn sighashes(r: &Resolved) -> Result<Vec<[u8; 32]>> {
             }
             ScriptType::P2pkh | ScriptType::P2pkhUncompressed => tx.legacy_sighash_any_type(n, &i.script_pubkey, u32::from(ht)).map_err(fail)?,
             ScriptType::P2wpkh | ScriptType::P2shP2wpkh => {
-                let code = p2pkh_script(&hash160(&i.pubkey));
+                // the key hash: from the key, else a P2WPKH program's own
+                let h = match (&i.pubkey, i.script_pubkey.as_slice()) {
+                    (Some(pk), _) => hash160(pk),
+                    (None, [0x00, 0x14, h @ ..]) if h.len() == 20 => h.try_into().expect("20 bytes"),
+                    (None, _) => return Err(err(format!("input {n}: its public key isn't known"))),
+                };
+                let code = p2pkh_script(&h);
                 segwit.sighash_any_type(&tx, n, &code, i.amount, u32::from(ht)).map_err(fail)?
             }
             ScriptType::P2tr => {

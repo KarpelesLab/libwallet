@@ -515,6 +515,12 @@ impl crate::txbuild::KeySource for Session {
     fn is_watch_only(&self, key: &str) -> bool {
         self.key(key).is_some_and(HeldKey::is_watch)
     }
+    fn watch_script(&self, key: &str) -> Option<Vec<u8>> {
+        self.key(key)?.watch_address()?.script.clone()
+    }
+    fn ed25519_public(&self, key: &str) -> Option<[u8; 32]> {
+        self.key(key).filter(|k| k.is_watch())?.ed25519_public()
+    }
 }
 
 /// What [`Session::key_by_address`] found.

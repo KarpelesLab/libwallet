@@ -93,12 +93,21 @@ pub(crate) fn from_plan(plan: &Plan) -> Result<Vec<u8>> {
         if i.script.is_segwit() {
             edit(&mut psbt, i.script_pubkey.len() + 32, |p, out| p.set_witness_utxo(n, i.amount, &i.script_pubkey, out))?;
         }
+        // A watch-only address's input has no key: its owner's wallet knows
+        // the rest (P2SH-P2WPKH, which needs the redeem script, never gets
+        // here without one).
+        let Some(pubkey) = i.pubkey else {
+            if i.sighash != super::Sighash::default_for(i.script) {
+                edit(&mut psbt, 16, |p, out| p.set_sighash_type(n, u32::from(i.sighash.0), out))?;
+            }
+            continue;
+        };
         if i.script == ScriptType::P2shP2wpkh {
-            let redeem = p2wpkh_program(&hash160(&i.pubkey));
+            let redeem = p2wpkh_program(&hash160(&pubkey));
             edit(&mut psbt, 48, |p, out| p.set_redeem_script(n, &redeem, out))?;
         }
         if i.script == ScriptType::P2tr {
-            let xonly: [u8; 32] = i.pubkey[1..].try_into().map_err(|_| err("bad key"))?;
+            let xonly: [u8; 32] = pubkey[1..].try_into().map_err(|_| err("bad key"))?;
             edit(&mut psbt, 48, |p, out| p.set_tap_internal_key(n, &xonly, out))?;
             if let Some(root) = &i.merkle_root {
                 edit(&mut psbt, 48, |p, out| p.set_tap_merkle_root(n, root, out))?;
@@ -111,7 +120,7 @@ pub(crate) fn from_plan(plan: &Plan) -> Result<Vec<u8>> {
             match i.script {
                 ScriptType::P2tr => {
                     let mut key = vec![PSBT_IN_TAP_BIP32_DERIVATION];
-                    key.extend_from_slice(&i.pubkey[1..]);
+                    key.extend_from_slice(&pubkey[1..]);
                     let mut value = vec![0x00]; // no leaf hashes: the key path
                     value.extend_from_slice(fp);
                     for step in path {
@@ -120,11 +129,11 @@ pub(crate) fn from_plan(plan: &Plan) -> Result<Vec<u8>> {
                     edit(&mut psbt, key.len() + value.len() + 16, |p, out| p.set_input_record(n, &key, &value, out))?;
                 }
                 ScriptType::P2pkhUncompressed => {
-                    let pk = uncompressed(&i.pubkey)?;
+                    let pk = uncompressed(&pubkey)?;
                     edit(&mut psbt, 100 + 4 * path.len(), |p, out| p.add_input_bip32_derivation(n, &pk, *fp, path, out))?;
                 }
                 _ => {
-                    edit(&mut psbt, 100 + 4 * path.len(), |p, out| p.add_input_bip32_derivation(n, &i.pubkey, *fp, path, out))?;
+                    edit(&mut psbt, 100 + 4 * path.len(), |p, out| p.add_input_bip32_derivation(n, &pubkey, *fp, path, out))?;
                 }
             }
         }
@@ -201,6 +210,14 @@ fn signed_by(p: &Psbt<'_>, index: usize, pubkey: &[u8; 33]) -> bool {
     }
     let xonly = &pubkey[1..];
     if inp.tap_key_sig().is_some() && inp.tap_internal_key().is_some_and(|k| k[..] == *xonly) {
+        return true;
+    }
+    // no internal key recorded (a watch-only address's input): a BIP-86
+    // output of this key
+    if inp.tap_key_sig().is_some()
+        && inp.tap_internal_key().is_none()
+        && p.utxo(index).is_ok_and(|u| ScriptType::P2tr.script_pubkey(pubkey, None).is_ok_and(|s| s == u.script))
+    {
         return true;
     }
     inp.tap_script_sigs().any(|(k, _, _)| k == xonly)

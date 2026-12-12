@@ -319,6 +319,9 @@ pub(crate) struct PlanInput {
     #[serde(alias = "amount", deserialize_with = "de_sats")]
     pub amount_sats: u64,
     pub key: String,
+    /// The compressed public key; empty for a watch-only *address* (its key
+    /// isn't known: the input is planned from its script alone).
+    #[serde(default)]
     pub pubkey: String,
     pub script: ScriptType,
     pub script_pubkey: String,
@@ -404,7 +407,8 @@ pub(crate) struct RInput {
     pub vout: u32,
     pub amount: u64,
     pub key: String,
-    pub pubkey: [u8; 33],
+    /// `None`: a watch-only address's input (see [`address_only_type`]).
+    pub pubkey: Option<[u8; 33]>,
     pub script: ScriptType,
     pub script_pubkey: Vec<u8>,
     pub address: Option<String>,
@@ -499,15 +503,25 @@ impl Plan {
             if i.amount_sats == 0 {
                 return Err(what("no amount"));
             }
-            let pubkey = unhex_pubkey(&i.pubkey).map_err(|e| what(&e.to_string()))?;
+            let pubkey = if i.pubkey.trim().is_empty() { None } else { Some(unhex_pubkey(&i.pubkey).map_err(|e| what(&e.to_string()))?) };
             let merkle_root = match &i.tap_merkle_root {
                 Some(r) if i.script == ScriptType::P2tr => Some(unhex32(r).map_err(|_| what("tap_merkle_root: 32 bytes of hex expected"))?),
                 Some(_) => return Err(what("tap_merkle_root is for p2tr inputs")),
                 None => None,
             };
             let script_pubkey = unhex(&i.script_pubkey).map_err(|_| what("script_pubkey: hex expected"))?;
-            if i.script.script_pubkey(&pubkey, merkle_root.as_ref())? != script_pubkey {
-                return Err(what(&format!("its output is not locked to key {:?} as {}", i.key, i.script.name())));
+            match &pubkey {
+                Some(pk) => {
+                    if i.script.script_pubkey(pk, merkle_root.as_ref())? != script_pubkey {
+                        return Err(what(&format!("its output is not locked to key {:?} as {}", i.key, i.script.name())));
+                    }
+                }
+                None => {
+                    check_address_only(i.script, &script_pubkey).map_err(|e| what(&e))?;
+                    if merkle_root.is_some() || i.bip32.is_some() {
+                        return Err(what("tap_merkle_root and bip32 need the input's public key"));
+                    }
+                }
             }
             let address = if i.address.trim().is_empty() {
                 chain.address_of(&script_pubkey)
@@ -615,7 +629,8 @@ impl Plan {
 #[derive(Debug, Clone)]
 struct Candidate {
     coin: Coin,
-    pubkey: [u8; 33],
+    /// `None`: a watch-only address's coin.
+    pubkey: Option<[u8; 33]>,
     script: ScriptType,
     script_pubkey: Vec<u8>,
     address: Option<String>,
@@ -664,11 +679,75 @@ impl Pubkeys<'_> {
     }
 }
 
+/// The script type a watch-only *address* (no public key) is spent as, when
+/// the spend's size is known from the script alone: P2WPKH (the key is
+/// compressed by consensus-standard policy), P2PKH (taken to be of a
+/// compressed key: say `p2pkh-uncompressed` otherwise) and P2TR (spent by
+/// its key path). A P2SH address may hide any script, so it is refused.
+pub(crate) fn address_only_type(script_pubkey: &[u8]) -> std::result::Result<ScriptType, String> {
+    match script_pubkey {
+        [0x00, 0x14, rest @ ..] if rest.len() == 20 => Ok(ScriptType::P2wpkh),
+        [0x51, 0x20, rest @ ..] if rest.len() == 32 => Ok(ScriptType::P2tr),
+        [0x76, 0xa9, 0x14, mid @ .., 0x88, 0xac] if mid.len() == 20 => Ok(ScriptType::P2pkh),
+        [0xa9, 0x14, mid @ .., 0x87] if mid.len() == 20 => Err("a P2SH address may lock any script, so how large its spend is can't be known without it: import its public key (P2SH-P2WPKH) instead".into()),
+        _ => Err("only a P2WPKH, P2PKH or P2TR address can be spent without its public key".into()),
+    }
+}
+
+/// `script` is a type a watch-only address's `script_pubkey` can be spent
+/// as (see [`address_only_type`]).
+fn check_address_only(script: ScriptType, script_pubkey: &[u8]) -> std::result::Result<(), String> {
+    let found = address_only_type(script_pubkey)?;
+    let ok = script == found || (found == ScriptType::P2pkh && script == ScriptType::P2pkhUncompressed);
+    if !ok {
+        return Err(format!("a {} output is not spent as {}", found.name(), script.name()));
+    }
+    Ok(())
+}
+
+/// A coin of a watch-only address: planned from its script, no public key.
+fn address_only_candidate(chain: &Chain, coin: &Coin, watched: Vec<u8>, given: Option<Vec<u8>>) -> Result<Candidate> {
+    let what = |m: String| err(format!("coin {}: {m}", coin.txo));
+    if given.as_ref().is_some_and(|g| *g != watched) {
+        return Err(what(format!("its output is not watch-only address {:?}'s", coin.key)));
+    }
+    let script = match coin.script {
+        Some(t) => {
+            check_address_only(t, &watched).map_err(what)?;
+            t
+        }
+        None => address_only_type(&watched).map_err(what)?,
+    };
+    if coin.tap_merkle_root.is_some() || coin.bip32.is_some() {
+        return Err(what("tap_merkle_root and bip32 need the coin's public key (a watch-only address has none)".into()));
+    }
+    if !chain.allows(script) {
+        return Err(what(format!("{} outputs are not spendable on {}", script.name(), chain.id)));
+    }
+    let sighash = coin.sighash.unwrap_or(Sighash::default_for(script));
+    if !sighash.valid_for(script) {
+        return Err(what(format!("sighash {} cannot sign a {} input", sighash.name(), script.name())));
+    }
+    let address = chain.address_of(&watched);
+    let confirmed = coin.confirmation()?;
+    Ok(Candidate { coin: coin.clone(), pubkey: None, script, script_pubkey: watched, address, sighash, confirmed })
+}
+
 fn candidate(chain: &Chain, coin: &Coin, pubkeys: &mut Pubkeys<'_>) -> Result<Candidate> {
     let what = |m: String| err(format!("coin {}: {m}", coin.txo));
     parse_txo(&coin.txo)?;
     if coin.amount_sats == 0 {
         return Err(what("no amount".into()));
+    }
+    if let Some(watched) = pubkeys.keys.watch_script(&coin.key) {
+        let from_address = coin.address.as_deref().filter(|a| !a.trim().is_empty()).map(|a| chain.output_script(a)).transpose()?;
+        let from_hex = coin.script_pubkey.as_deref().filter(|s| !s.trim().is_empty()).map(unhex).transpose().map_err(|_| what("script_pubkey: hex expected".into()))?;
+        if let (Some(a), Some(h)) = (&from_address, &from_hex) {
+            if a != h {
+                return Err(what("its address and script_pubkey differ".into()));
+            }
+        }
+        return address_only_candidate(chain, coin, watched, from_address.or(from_hex));
     }
     let pubkey = pubkeys.get(&coin.key)?;
     let merkle_root = coin.tap_merkle_root.as_deref().map(unhex32).transpose().map_err(|_| what("tap_merkle_root: 32 bytes of hex expected".into()))?;
@@ -700,7 +779,7 @@ fn candidate(chain: &Chain, coin: &Coin, pubkeys: &mut Pubkeys<'_>) -> Result<Ca
     }
     let address = chain.address_of(&script_pubkey);
     let confirmed = coin.confirmation()?;
-    Ok(Candidate { coin: coin.clone(), pubkey, script, script_pubkey, address, sighash, confirmed })
+    Ok(Candidate { coin: coin.clone(), pubkey: Some(pubkey), script, script_pubkey, address, sighash, confirmed })
 }
 
 /// A planned output before amounts are final.
@@ -941,7 +1020,7 @@ pub(crate) fn plan(req: &PlanRequest, keys: &dyn KeySource) -> Result<Plan> {
             txo: c.coin.txo.trim().to_ascii_lowercase(),
             amount_sats: c.coin.amount_sats,
             key: c.coin.key.clone(),
-            pubkey: hex(&c.pubkey),
+            pubkey: c.pubkey.as_ref().map(|p| hex(p)).unwrap_or_default(),
             script: c.script,
             script_pubkey: hex(&c.script_pubkey),
             address: c.address.clone().unwrap_or_default(),

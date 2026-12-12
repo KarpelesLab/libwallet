@@ -50,7 +50,7 @@ fn resolved_input(txid: [u8; 32], vout: u32, amount: u64, key: &str, keys: &MapK
         vout,
         amount,
         key: key.into(),
-        pubkey,
+        pubkey: Some(pubkey),
         script,
         script_pubkey: script.script_pubkey(&pubkey, root.as_ref()).unwrap(),
         address: None,
@@ -92,7 +92,7 @@ fn bip143_native_p2wpkh_sighash_and_signature() {
     assert_eq!(hex(&r.inputs[1].script_pubkey), "00141d0f172a0ecb48aee1be1f2687d2963ae33f71a1");
     let digests = sighashes(&r).unwrap();
     assert_eq!(hex(&digests[1]), "c37af31116d1b27caf68aae9e3ac82f1477929014d5b917657d0eb49478cb670");
-    let sig = sign::ecdsa_sign(&keys, "a", &digests[1], &r.inputs[1].pubkey).unwrap();
+    let sig = sign::ecdsa_sign(&keys, "a", &digests[1], &r.inputs[1].pubkey.unwrap()).unwrap();
     assert_eq!(
         hex(&sig),
         "304402203609e17b84f6a7d30c80bfa610b5b4542f32a8a0d5447a12fb1366d7f01cc44a0220573a954c4518331561406f90300e8f3358f51928d43c212a8caed02de67eebee"
@@ -242,7 +242,7 @@ fn verify_each_signature(p: &Plan, raw: &[u8]) {
                     }
                     _ => (ti.witnesses[0][..ti.witnesses[0].len() - 1].to_vec(), ti.witnesses[1].clone()),
                 };
-                let expect_pk = if i.script == ScriptType::P2pkhUncompressed { uncompressed(&i.pubkey).unwrap().to_vec() } else { i.pubkey.to_vec() };
+                let expect_pk = if i.script == ScriptType::P2pkhUncompressed { uncompressed(&i.pubkey.unwrap()).unwrap().to_vec() } else { i.pubkey.unwrap().to_vec() };
                 assert_eq!(pubkey, expect_pk, "input {n} reveals its key");
                 let (r32, s32) = outscript::crypto::secp256k1::parse_der_signature(&sig).unwrap();
                 let pk = Secp256k1EcdsaPublicKey::from_sec1(&pubkey).unwrap();

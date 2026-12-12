@@ -22,8 +22,10 @@
 //! inputs are left for their owner to sign: `btcSign` then returns a PSBT
 //! with the held keys' inputs signed, `btcPsbtSign` skips them, and an
 //! input of an xpub's child carries its BIP-32 origin into the PSBT so the
-//! owner's wallet recognises it. A watch-only bare address can be listed
-//! (`btcUtxos`) but not spent: a plan needs the public key.
+//! owner's wallet recognises it. A watch-only bare address's coins are
+//! planned from their script when its type says how large the spend is
+//! (P2WPKH, P2PKH of a compressed key, P2TR key path; never P2SH): its PSBT
+//! inputs then carry the previous output but no key or BIP-32 origin.
 
 use serde_json::{json, Value};
 
@@ -71,13 +73,23 @@ fn rpc(params: &Value, chain: &engine::Chain) -> Result<String, ApiError> {
 
 /// A held secp256k1 key by id or by one of its addresses.
 fn held_key<'a>(s: &'a Session, name: &str) -> Result<&'a HeldKey, ApiError> {
+    held_key_or_address(s, name, false)
+}
+
+/// [`held_key`], or with `address_ok` also a watch-only Bitcoin-family
+/// address (its coins are planned from their script: see
+/// `plan::address_only_type`).
+fn held_key_or_address<'a>(s: &'a Session, name: &str, address_ok: bool) -> Result<&'a HeldKey, ApiError> {
     let key = s
         .key(name)
         .or_else(|| s.key_by_address(name).map(|(k, _)| k))
         .ok_or_else(|| ApiError::new(404, format!("no key {name:?} in this session (a key id or one of its addresses)")))?;
-    if key.watch_address().is_some() {
+    if let Some(w) = key.watch_address() {
+        if address_ok && w.script.is_some() {
+            return Ok(key);
+        }
         return Err(bad(format!(
-            "key {} is a watch-only address: its public key isn't known, and a Bitcoin transaction needs it (import its public key or xpub instead)",
+            "key {} is a watch-only address: its public key isn't known, and this needs it (import its public key or xpub instead)",
             key.id()
         )));
     }
@@ -94,9 +106,9 @@ fn resolve_names(s: &Session, tx: &mut Value) -> Result<(), ApiError> {
     if let Some(coins) = tx.get_mut("UTXOs").and_then(Value::as_array_mut) {
         for (n, c) in coins.iter_mut().enumerate() {
             let id = if let Some(k) = c.get("key").and_then(Value::as_str) {
-                held_key(s, k)?.id().to_owned()
+                held_key_or_address(s, k, true)?.id().to_owned()
             } else if let Some(a) = c.get("address").and_then(Value::as_str) {
-                held_key(s, a).map_err(|_| ApiError::new(404, format!("UTXOs[{n}]: no key in this session controls {a}")))?.id().to_owned()
+                held_key_or_address(s, a, true).map_err(|_| ApiError::new(404, format!("UTXOs[{n}]: no key in this session controls {a}")))?.id().to_owned()
             } else if let Some(h) = c.get("script_pubkey").and_then(Value::as_str) {
                 let script = engine::unhex(h).map_err(|_| bad(format!("UTXOs[{n}].script_pubkey: hex expected")))?;
                 s.key_by_script(&script).map(|(k, _)| k.id().to_owned()).ok_or_else(|| ApiError::new(404, format!("UTXOs[{n}]: no key in this session owns that script")))?
@@ -899,12 +911,105 @@ mod tests {
         assert_eq!(fin2["Signed"]["Txid"], fin["Signed"]["Txid"]);
         assert_eq!(fin["Signed"]["Txid"], out["Preview"]["Txid"], "segwit inputs: the txid was known from the plan");
 
-        // a watch-only bare address is listed but can't be spent
-        let addr_only = first(&ok("import", json!({ "Session": s, "Type": "watch", "Address": "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4" })));
+        // a watch-only P2SH address can't be spent: its script is unknown
+        let addr_only = first(&ok("import", json!({ "Session": s, "Type": "watch", "Address": "3J98t1WpEZ73CNmQviecrnyiWrnqRhWNLy" })));
         let mut bad = tx.clone();
         bad["UTXOs"][0]["key"] = json!(addr_only);
         let e = call("btcPlan", json!({ "Session": s, "Tx": bad })).unwrap_err();
-        assert!(e.contains("watch-only address"), "{e}");
+        assert!(e.contains("P2SH"), "{e}");
+        for x in [s, b] {
+            ok("close", json!({ "Session": x }));
+        }
+    }
+
+    /// Bob's P2WPKH and P2TR addresses watched by Alice (no public key): the
+    /// plan sizes their inputs as Bob's own session would, the PSBT carries
+    /// the previous outputs but no key, and Bob's session completes it.
+    #[test]
+    fn plan_with_watch_only_addresses() {
+        let (b, _, bob) = session_two();
+        let (bob_wpkh, bob_tr, bob_pkh) = (address(&b, &bob, "p2wpkh"), address(&b, &bob, "p2tr"), address(&b, &bob, "p2pkh"));
+        let s = ok("open", json!({}))["Session"].as_str().unwrap().to_owned();
+        let first = |v: &Value| v["Keys"][0]["Id"].as_str().unwrap().to_owned();
+        let alice = first(&ok("import", json!({ "Session": s, "Key": crate::keytool::hex(&[0x33; 32]), "Curve": "secp256k1" })));
+        let w_wpkh = first(&ok("import", json!({ "Session": s, "Type": "watch", "Address": bob_wpkh })));
+        ok("import", json!({ "Session": s, "Type": "watch", "Address": bob_tr }));
+        let w_pkh = first(&ok("import", json!({ "Session": s, "Type": "watch", "Address": bob_pkh })));
+        let tx = |me: &str, a: &str| {
+            json!({
+                "ChainId": "bitcoin",
+                "UTXOs": [
+                    { "txo": txo(1), "amount_sats": 40_000, "key": a, "script": "p2wpkh", "height": 100 },
+                    { "txo": txo(2), "amount_sats": 50_000, "key": me, "script": "p2wpkh", "height": 100 },
+                    { "txo": txo(3), "amount_sats": 60_000, "address": bob_tr, "height": 100 },
+                ],
+                "Outputs": [{ "address": PAYEE, "amount": 140_000 }],
+                "Change": { "key": a, "script": "p2wpkh" },
+                "FeeRate": 2,
+            })
+        };
+        let out = ok("btcPlan", json!({ "Session": s, "Tx": tx(&w_wpkh, &alice), "Order": "as-given" }));
+        let p = &out["Plan"];
+        let inputs = p["Inputs"].as_array().unwrap();
+        let at = |n: u8| inputs.iter().position(|i| i["txo"] == txo(n)).unwrap();
+        let (ia, iw, it) = (at(1), at(2), at(3));
+        assert_eq!(inputs[iw]["pubkey"], "", "a watch-only address has no key");
+        assert_eq!(inputs[iw]["script"], "p2wpkh");
+        assert_eq!(inputs[it]["script"], "p2tr", "found from the address alone");
+        assert!(inputs[it].get("bip32").is_none());
+        assert_eq!(out["Preview"]["Inputs"][iw]["watch_only"], true);
+        // the same coins planned with Bob's key known: the same size and fee
+        let mut mk = MapKeys::new();
+        mk.add_secp256k1("a", [0x33; 32]);
+        mk.add_secp256k1("b", [0x22; 32]);
+        let req = json!({
+            "ChainId": "bitcoin",
+            "UTXOs": [
+                { "txo": txo(1), "amount_sats": 40_000, "key": "a", "script": "p2wpkh", "height": 100 },
+                { "txo": txo(2), "amount_sats": 50_000, "key": "b", "script": "p2wpkh", "height": 100 },
+                { "txo": txo(3), "amount_sats": 60_000, "key": "b", "script": "p2tr", "height": 100 },
+            ],
+            "Outputs": [{ "address": PAYEE, "amount": 140_000 }],
+            "Change": { "key": "a", "script": "p2wpkh" },
+            "FeeRate": 2,
+        });
+        let direct = plan::plan(&serde_json::from_value(req).unwrap(), &mk).unwrap();
+        assert_eq!(json!(direct.weight), p["Weight"]);
+        assert_eq!(json!(direct.fee), p["Fee"]);
+
+        // Alice signs hers; the PSBT carries Bob's previous outputs, no key
+        let part = ok("btcSign", json!({ "Session": s, "Plan": p }));
+        assert_eq!(part["Partial"], true);
+        assert_eq!(part["SignedInputs"], json!([{ "input": ia, "key": alice }]));
+        assert_eq!(part["UnsignedInputs"].as_array().unwrap().len(), 2);
+        let raw = psbt::decode(part["Psbt"].as_str().unwrap()).unwrap();
+        let parsed = outscript::psbt::Psbt::parse(&raw).unwrap();
+        for (n, inp) in parsed.inputs().enumerate().filter(|(n, _)| *n != ia) {
+            assert!(parsed.utxo(n).is_ok(), "input {n}: witness_utxo");
+            assert_eq!(inp.map().records_of(outscript::psbt::input::BIP32_DERIVATION).count(), 0);
+            assert!(inp.tap_internal_key().is_none());
+        }
+        assert!(call("btcSign", json!({ "Session": s, "Plan": p, "Broadcast": true })).unwrap_err().contains("watch-only"));
+        // Bob completes it
+        let done = ok("btcPsbtSign", json!({ "Session": b, "Psbt": part["Psbt"] }));
+        assert_eq!(done["Signed"].as_array().unwrap().len(), 2, "{done}");
+        let fin = ok("btcPsbtFinalize", json!({ "Psbt": done["Psbt"], "Extract": true }));
+        assert_eq!(fin["Finalized"], 3);
+        assert_eq!(fin["Signed"]["Txid"], out["Preview"]["Txid"]);
+        assert!(fin["Signed"]["Weight"].as_u64().unwrap() <= p["Weight"].as_u64().unwrap(), "never larger than planned");
+
+        // P2PKH: planned as a compressed key's (p2pkh-uncompressed on request)
+        let mut legacy = tx(&w_pkh, &alice);
+        legacy["UTXOs"].as_array_mut().unwrap().truncate(2);
+        legacy["UTXOs"][1]["script"] = json!("p2pkh");
+        legacy["Outputs"][0]["amount"] = json!(80_000);
+        let lp = ok("btcPlan", json!({ "Session": s, "Tx": legacy, "Order": "as-given" }));
+        legacy["UTXOs"][1]["script"] = json!("p2pkh-uncompressed");
+        let lu = ok("btcPlan", json!({ "Session": s, "Tx": legacy, "Order": "as-given" }));
+        assert_eq!(lu["Plan"]["Weight"].as_u64().unwrap(), lp["Plan"]["Weight"].as_u64().unwrap() + 4 * 32);
+        // a P2WPKH address isn't spent as P2TR
+        legacy["UTXOs"][1] = json!({ "txo": txo(2), "amount_sats": 50_000, "key": w_wpkh, "script": "p2tr" });
+        assert!(call("btcPlan", json!({ "Session": s, "Tx": legacy })).unwrap_err().contains("not spent as p2tr"));
         for x in [s, b] {
             ok("close", json!({ "Session": x }));
         }

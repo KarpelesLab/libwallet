@@ -47,6 +47,16 @@ pub(crate) trait KeySource {
     fn is_watch_only(&self, _key: &str) -> bool {
         false
     }
+    /// The scriptPubKey of a watch-only Bitcoin-family *address* `key` (no
+    /// public key known): its coins are planned from the script alone.
+    fn watch_script(&self, _key: &str) -> Option<Vec<u8>> {
+        None
+    }
+    /// The Ed25519 public key of `key` when known without its secret (a
+    /// watch-only key's). `None`: ask the secret.
+    fn ed25519_public(&self, _key: &str) -> Option<[u8; 32]> {
+        None
+    }
 }
 
 /// A minimal in-memory [`KeySource`]: handle → secret. Secrets are zeroized
@@ -58,6 +68,10 @@ pub(crate) struct MapKeys {
     ed_scalar: HashMap<String, Zeroizing<[u8; 32]>>,
     /// Watch-only secp256k1 keys: handle → compressed public key.
     watch: HashMap<String, [u8; 33]>,
+    /// Watch-only Bitcoin-family addresses: handle → scriptPubKey.
+    watch_script: HashMap<String, Vec<u8>>,
+    /// Watch-only ed25519 keys: handle → public key.
+    watch_ed: HashMap<String, [u8; 32]>,
 }
 
 #[allow(dead_code)] // used by the chain builders' tests as they land
@@ -78,11 +92,19 @@ impl MapKeys {
     pub(crate) fn add_watch_secp256k1(&mut self, handle: &str, pubkey: [u8; 33]) {
         self.watch.insert(handle.to_owned(), pubkey);
     }
+    /// A watch-only address: its scriptPubKey, no key.
+    pub(crate) fn add_watch_script(&mut self, handle: &str, script: Vec<u8>) {
+        self.watch_script.insert(handle.to_owned(), script);
+    }
+    /// A watch-only ed25519 key: its public key, no secret.
+    pub(crate) fn add_watch_ed25519(&mut self, handle: &str, pubkey: [u8; 32]) {
+        self.watch_ed.insert(handle.to_owned(), pubkey);
+    }
 }
 
 impl KeySource for MapKeys {
     fn with_secp256k1(&self, key: &str, f: &mut dyn FnMut(&[u8; 32]) -> Result<(), String>) -> Result<(), String> {
-        if self.watch.contains_key(key) {
+        if self.watch.contains_key(key) || self.watch_script.contains_key(key) {
             return Err(format!("key {key:?} is watch-only"));
         }
         let s = self.secp.get(key).ok_or_else(|| format!("no secp256k1 key {key:?}"))?;
@@ -92,9 +114,18 @@ impl KeySource for MapKeys {
         self.watch.get(key).copied()
     }
     fn is_watch_only(&self, key: &str) -> bool {
-        self.watch.contains_key(key)
+        self.watch.contains_key(key) || self.watch_script.contains_key(key) || self.watch_ed.contains_key(key)
+    }
+    fn watch_script(&self, key: &str) -> Option<Vec<u8>> {
+        self.watch_script.get(key).cloned()
+    }
+    fn ed25519_public(&self, key: &str) -> Option<[u8; 32]> {
+        self.watch_ed.get(key).copied()
     }
     fn with_ed25519(&self, key: &str, f: &mut dyn FnMut(Ed25519Secret<'_>) -> Result<(), String>) -> Result<(), String> {
+        if self.watch_ed.contains_key(key) {
+            return Err(format!("key {key:?} is watch-only"));
+        }
         if let Some(s) = self.ed_seed.get(key) {
             return f(Ed25519Secret::Seed(s));
         }
