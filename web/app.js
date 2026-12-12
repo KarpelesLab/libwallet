@@ -1293,7 +1293,7 @@ function onSendChainChange() {
   $('#amountLabel').textContent = `Amount (${SYMBOL[currentSendChain]})`;
   $('#sendErr').textContent = '';
   $('#feeNote').textContent = currentSendChain === 'bitcoin'
-    ? 'Fee is estimated from mempool.space and paid from your balance on top of the amount; change returns to your own address.'
+    ? 'Fee is estimated by the network\'s node and paid from your balance on top of the amount; change returns to your own address.'
     : 'Network fee is estimated live and added on top of the amount.';
   updateSendAvailability();
 }
