@@ -86,21 +86,10 @@ pub(crate) fn hex_decode(s: &str) -> Result<Vec<u8>, String> {
 }
 
 /// A `0x` + 40-hex-digit address. Mixed case must be a valid EIP-55
-/// checksum (all-lowercase / all-uppercase carry none).
+/// checksum (all-lowercase / all-uppercase carry none): the same rule as
+/// every other EVM signing path ([`crate::evm::check_address`]).
 pub(crate) fn parse_address(s: &str) -> Result<[u8; 20], String> {
-    let digits = s.strip_prefix("0x").ok_or_else(|| format!("address {s:?} must start with 0x"))?;
-    if digits.len() != 40 {
-        return Err(format!("address {s:?} is not 20 bytes"));
-    }
-    let b = hex_decode(digits).map_err(|_| format!("address {s:?} is not hex"))?;
-    let mut a = [0u8; 20];
-    a.copy_from_slice(&b);
-    let upper = digits.bytes().any(|c| c.is_ascii_uppercase());
-    let lower = digits.bytes().any(|c| c.is_ascii_lowercase());
-    if upper && lower && outscript::address::eip55(&a) != s {
-        return Err(format!("address {s:?} has a bad EIP-55 checksum"));
-    }
-    Ok(a)
+    crate::evm::check_address_str(s).map(|c| c.bytes)
 }
 
 fn checksum(a: &[u8]) -> String {
@@ -839,6 +828,22 @@ pub(crate) fn preview_raw(raw_hex: &str, opts: &PreviewOptions) -> Result<TxPrev
 pub(crate) fn preview_spec(spec: &EvmTxSpec, opts: &PreviewOptions) -> Result<TxPreview, String> {
     let tx = spec.build()?;
     let mut p = preview_tx(&tx, opts)?;
+    // The addresses as typed (the built tx only has bytes): one without an
+    // EIP-55 checksum was accepted, but a typo in it would have gone unseen.
+    let call = match &spec.call {
+        Some(CallSpec::Erc20Transfer { to, .. }) => ("call.to", Some(to.as_str())),
+        Some(CallSpec::Erc20Approve { spender, .. }) => ("call.spender", Some(spender.as_str())),
+        _ => ("call", None),
+    };
+    let typed = [("to", spec.to.as_deref()), call];
+    for (field, addr) in typed {
+        if let Some(a) = addr.filter(|a| crate::evm::no_checksum_warning(a, field).is_some()) {
+            p.warnings.push(Warning {
+                code: "noChecksum",
+                message: format!("{field} {a} carries no EIP-55 checksum, so a typo in it cannot be detected"),
+            });
+        }
+    }
     if let Some(from) = &spec.from {
         let a = parse_address(from)?;
         p.from = Some(checksum(&a));

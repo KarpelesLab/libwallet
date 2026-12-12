@@ -366,3 +366,40 @@ fn bad_keys_are_refused() {
     s3.from = Some("0x3535353535353535353535353535353535353535".into());
     assert!(sign(&keys, &s3).unwrap_err().contains("not the expected sender"));
 }
+
+// G4 / VERI-001: the KeyTool applies the EIP-55 rule every other EVM signer
+// does (crate::evm::check_address), to `to` and to the addresses of the calls
+// it encodes; an address without a checksum is accepted and flagged in the
+// preview.
+#[test]
+fn eip55_rule_matches_the_wallet_signers() {
+    let good = "0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed";
+    let bad = "0x5AAeb6053F3E94C9b9A09f33669435E7Ef1BeAed";
+    let lower = good.to_lowercase();
+    let base = |to: &str| json!({ "key": "k", "chainId": 1, "nonce": 0, "gas": 60000, "gasPrice": "1", "to": to });
+    let build = |v: Value| spec(v).build();
+    let codes = |v: Value| -> Vec<&'static str> {
+        preview_spec(&spec(v), &Default::default()).unwrap().warnings.iter().map(|w| w.code).collect()
+    };
+    for to in [good, bad, lower.as_str(), "0x0x5aAeb6053F3E94C9b9A09f33669435E7Ef1Be"] {
+        assert_eq!(build(base(to)).is_ok(), crate::evm::check_address(to).is_ok(), "{to}");
+    }
+    assert!(build(base(bad)).unwrap_err().contains("bad EIP-55 checksum"));
+    assert!(!codes(base(good)).contains(&"noChecksum"));
+    assert!(codes(base(&lower)).contains(&"noChecksum"));
+
+    let token = "0xdAC17F958D2ee523a2206206994597C13D831ec7";
+    let call = |kind: &str, field: &str, addr: &str| {
+        let mut v = base(token);
+        v["call"] = json!({ "kind": kind, field: addr, "amount": "1", "decimals": 0 });
+        v
+    };
+    for (kind, field) in [("erc20Transfer", "to"), ("erc20Approve", "spender")] {
+        assert!(build(call(kind, field, bad)).unwrap_err().contains("bad EIP-55 checksum"), "{kind}");
+        assert!(!codes(call(kind, field, good)).contains(&"noChecksum"), "{kind}");
+        assert!(codes(call(kind, field, &lower)).contains(&"noChecksum"), "{kind}");
+    }
+    let mut abi = base(token);
+    abi["call"] = json!({ "kind": "abi", "signature": "transfer(address,uint256)", "args": [bad, "1"] });
+    assert!(build(abi).unwrap_err().contains("bad EIP-55 checksum"));
+}
