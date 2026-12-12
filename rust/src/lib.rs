@@ -143,6 +143,9 @@ pub mod probe;
 pub mod txhistory;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod names;
+// Recipient checks (contact / past send / lookalike / denylist): local DB
+// only, so they build everywhere.
+pub mod recipient;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod contract;
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]

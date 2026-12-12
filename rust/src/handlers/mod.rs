@@ -24,6 +24,8 @@ mod monero;
 #[cfg(not(target_arch = "wasm32"))]
 mod names;
 mod network;
+// Recipient:check / denylist (local DB only; also feeds simulate warnings).
+pub(crate) mod recipient;
 #[cfg(not(target_arch = "wasm32"))]
 mod request;
 // Transaction:simulate — the async simulate_impl is shared (browser preview);
@@ -336,6 +338,9 @@ pub fn route(handle: &Handle, path: &str, verb: &str, params: &Value) -> ApiResu
         // Canonical Go names are plural; keep the singular as a compat alias.
         #[cfg(not(target_arch = "wasm32"))]
         "Names:resolve" | "Name:resolve" => names::resolve(&handle.env, params),
+        "Recipient:check" => recipient::check(&handle.env, params),
+        "Recipient:setDenylist" => recipient::set_denylist(&handle.env, params),
+        "Recipient:denylist" => recipient::denylist(&handle.env),
         #[cfg(not(target_arch = "wasm32"))]
         "Contracts:lookup" | "Contract:lookup" => contract::lookup(&handle.env, params),
         #[cfg(not(target_arch = "wasm32"))]

@@ -47,6 +47,13 @@ const UNLIMITED_APPROVAL_BITS: u32 = 128;
 /// chain comes from the tx (see [`tx_chain`]), and the endpoint from the Network
 /// model — the client never names a URL.
 pub async fn simulate_impl(env: &Env, params: &Value) -> ApiResult {
+    let mut out = Box::pin(simulate_chain(env, params)).await?;
+    // Recipient checks (first time / lookalike / denylisted) for the payee.
+    super::recipient::add_simulate_warnings(env, params, &mut out);
+    Ok(out)
+}
+
+async fn simulate_chain(env: &Env, params: &Value) -> ApiResult {
     let tx = params.get("Transaction").unwrap_or(params);
     let np = with_tx_network(env, params, tx);
     // Each chain on the heap: simulate runs on worker threads (and in
