@@ -243,9 +243,17 @@ fn anti_fee_sniping_locktime(height: u32) -> Result<u32, ApiError> {
     Ok(if r.is_multiple_of(10) { height.saturating_sub(((r >> 8) % 100) as u32) } else { height })
 }
 
-/// The held secp256k1 keys, to recognise their scripts in a raw tx / PSBT.
+/// The held secp256k1 keys, and the watch-only Bitcoin-family addresses (by
+/// their scriptPubKey), to recognise their scripts in a raw tx / PSBT.
 fn held_all(s: &Session) -> Vec<preview::HeldKey> {
-    s.keys().filter_map(|k| k.secp_public().map(|pubkey| preview::HeldKey { handle: k.id().to_owned(), pubkey, watch: k.is_watch() })).collect()
+    s.keys()
+        .filter_map(|k| match (k.secp_public(), k.watch_address().and_then(|w| w.script.clone())) {
+            (Some(pubkey), _) => Some(preview::HeldKey::key(k.id().to_owned(), pubkey, k.is_watch())),
+            // A watch-only address: known by its scriptPubKey alone.
+            (None, Some(script)) => Some(preview::HeldKey::address(k.id().to_owned(), script)),
+            (None, None) => None,
+        })
+        .collect()
 }
 
 /// `KeyTool:btcPlan` {Session, Tx: PlanRequest, Order?, AntiFeeSniping?,
@@ -933,7 +941,7 @@ mod tests {
         let first = |v: &Value| v["Keys"][0]["Id"].as_str().unwrap().to_owned();
         let alice = first(&ok("import", json!({ "Session": s, "Key": crate::keytool::hex(&[0x33; 32]), "Curve": "secp256k1" })));
         let w_wpkh = first(&ok("import", json!({ "Session": s, "Type": "watch", "Address": bob_wpkh })));
-        ok("import", json!({ "Session": s, "Type": "watch", "Address": bob_tr }));
+        let w_tr = first(&ok("import", json!({ "Session": s, "Type": "watch", "Address": bob_tr })));
         let w_pkh = first(&ok("import", json!({ "Session": s, "Type": "watch", "Address": bob_pkh })));
         let tx = |me: &str, a: &str| {
             json!({
@@ -990,6 +998,26 @@ mod tests {
             assert!(inp.tap_internal_key().is_none());
         }
         assert!(call("btcSign", json!({ "Session": s, "Plan": p, "Broadcast": true })).unwrap_err().contains("watch-only"));
+        // The PSBT's preview (after signing, and read back as any PSBT) tags
+        // the inputs of the watch-only addresses by their scriptPubKey, though
+        // no public key of theirs is known.
+        let read = ok("btcPreview", json!({ "Session": s, "ChainId": "bitcoin", "Psbt": part["Psbt"] }));
+        for pv in [&part["Preview"], &read["Preview"]] {
+            let ins = &pv["Inputs"];
+            assert_eq!(ins[ia]["key"], json!(alice), "{pv}");
+            assert!(ins[ia].get("watch_only").is_none());
+            for (n, key, script) in [(iw, &w_wpkh, "p2wpkh"), (it, &w_tr, "p2tr")] {
+                assert_eq!(ins[n]["key"], json!(key), "input {n}: {pv}");
+                assert_eq!(ins[n]["watch_only"], true, "input {n}");
+                assert_eq!(ins[n]["signer"], crate::txbuild::bitcoin::preview::WATCH_SIGNER);
+                assert_eq!(ins[n]["script"], script);
+            }
+            let codes: Vec<&str> = pv["Warnings"].as_array().unwrap().iter().filter_map(|w| w["code"].as_str()).collect();
+            assert!(codes.contains(&"watch_only_inputs") && !codes.contains(&"foreign_inputs"), "{codes:?}");
+        }
+        // Without the session, nothing is recognised.
+        let bare = ok("btcPreview", json!({ "ChainId": "bitcoin", "Psbt": part["Psbt"] }));
+        assert!(bare["Preview"]["Inputs"][iw].get("key").is_none() && bare["Preview"]["Inputs"][iw].get("watch_only").is_none());
         // Bob completes it
         let done = ok("btcPsbtSign", json!({ "Session": b, "Psbt": part["Psbt"] }));
         assert_eq!(done["Signed"].as_array().unwrap().len(), 2, "{done}");

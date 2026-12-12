@@ -26,7 +26,8 @@
 //!
 //! An input of a watch-only key (one whose public key is held here, but
 //! not its secret) carries `"watch_only": true` and `"signer": "watch-only
-//! (someone else signs)"`.
+//! (someone else signs)"`; so does an input paying a watch-only address
+//! (held without its public key), matched by its scriptPubKey.
 //!
 //! Warning codes: `high_fee_rate`, `high_fee`, `low_fee_rate`,
 //! `fee_unknown`, `dust_output`, `change_not_held`, `address_reuse`,
@@ -50,26 +51,58 @@ pub(crate) const HIGH_FEE_RATE: f64 = 250.0;
 /// A fee above this many satoshi and a tenth of what is paid is flagged.
 pub(crate) const HIGH_FEE_FLOOR: u64 = 10_000;
 
-/// A held key, by handle and public key, to recognise its scripts.
+/// A held key, by handle and public key, to recognise its scripts — or a
+/// watch-only address held without its public key, by its scriptPubKey.
 /// `watch`: watch-only, someone else signs for it.
 #[derive(Debug, Clone)]
 pub(crate) struct HeldKey {
     pub handle: String,
-    pub pubkey: [u8; 33],
+    /// `None` for a watch-only address (then `script` is set).
+    pub pubkey: Option<[u8; 33]>,
+    /// A watch-only address's scriptPubKey: the one script it is known by.
+    pub script: Option<Vec<u8>>,
     pub watch: bool,
+}
+
+impl HeldKey {
+    /// A key known by its public key.
+    pub(crate) fn key(handle: String, pubkey: [u8; 33], watch: bool) -> HeldKey {
+        HeldKey { handle, pubkey: Some(pubkey), script: None, watch }
+    }
+    /// A watch-only address known only by its scriptPubKey.
+    pub(crate) fn address(handle: String, script: Vec<u8>) -> HeldKey {
+        HeldKey { handle, pubkey: None, script: Some(script), watch: true }
+    }
+    /// Whether `script` is this key's, and how it is spent when that is
+    /// known (`Some(None)`: a watch-only P2SH address, whose redeem script
+    /// isn't known here).
+    fn locks(&self, script: &[u8]) -> Option<Option<ScriptType>> {
+        match (&self.pubkey, &self.script) {
+            (Some(pk), _) => script_type_of(pk, script, None).map(Some),
+            (None, Some(own)) if own.as_slice() == script => Some(super::plan::address_only_type(script).ok()),
+            _ => None,
+        }
+    }
 }
 
 /// What a watch-only key's input says of its signer.
 pub(crate) const WATCH_SIGNER: &str = "watch-only (someone else signs)";
 
-/// The public keys of the held keys `handles`.
+/// The held keys `handles`: their public keys, or the scriptPubKey of a
+/// watch-only address.
 pub(crate) fn held_keys(keys: &dyn KeySource, handles: &[String]) -> Result<Vec<HeldKey>> {
-    handles.iter().map(|h| Ok(HeldKey { handle: h.clone(), pubkey: pubkey_of(keys, h)?, watch: keys.is_watch_only(h) })).collect()
+    handles
+        .iter()
+        .map(|h| match pubkey_of(keys, h) {
+            Ok(pk) => Ok(HeldKey::key(h.clone(), pk, keys.is_watch_only(h))),
+            Err(e) => keys.watch_script(h).map(|s| HeldKey::address(h.clone(), s)).ok_or(e),
+        })
+        .collect()
 }
 
-/// The held key (and how) `script` is locked to, if any.
-fn owner<'a>(held: &'a [HeldKey], script: &[u8]) -> Option<(&'a HeldKey, ScriptType)> {
-    held.iter().find_map(|k| script_type_of(&k.pubkey, script, None).map(|t| (k, t)))
+/// The held key `script` is locked to, if any, and how (when known).
+fn owner<'a>(held: &'a [HeldKey], script: &[u8]) -> Option<(&'a HeldKey, Option<ScriptType>)> {
+    held.iter().find_map(|k| k.locks(script).map(|t| (k, t)))
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -294,8 +327,8 @@ pub(crate) fn preview_plan(plan: &Plan, keys: &dyn KeySource) -> Result<Preview>
     let mut held: Vec<HeldKey> = Vec::new();
     for handle in r.inputs.iter().map(|i| &i.key).chain(r.outputs.iter().filter_map(|o| o.key.as_ref())) {
         if !held.iter().any(|k| k.handle == *handle) {
-            if let Ok(pubkey) = pubkey_of(keys, handle) {
-                held.push(HeldKey { handle: handle.clone(), pubkey, watch: keys.is_watch_only(handle) });
+            if let Ok(k) = held_keys(keys, std::slice::from_ref(handle)) {
+                held.extend(k);
             }
         }
     }
@@ -323,7 +356,7 @@ pub(crate) fn preview_plan(plan: &Plan, keys: &dyn KeySource) -> Result<Preview>
         .outputs
         .iter()
         .map(|o| {
-            let claimed = o.key.as_ref().and_then(|h| held.iter().find(|k| k.handle == *h)).filter(|k| script_type_of(&k.pubkey, &o.script_pubkey, None).is_some());
+            let claimed = o.key.as_ref().and_then(|h| held.iter().find(|k| k.handle == *h)).filter(|k| k.locks(&o.script_pubkey).is_some());
             let key = claimed.or_else(|| owner(&held, &o.script_pubkey).map(|(k, _)| k)).map(|k| k.handle.clone());
             output_of(&r.chain, &o.script_pubkey, o.amount, o.kind, key)
         })
@@ -393,7 +426,7 @@ pub(crate) fn preview_tx(chain_id: &str, raw: &[u8], prev: &PrevTxs, held: &[Hel
     for i in &tx.inputs {
         let prevout = crate::bitcoin::prev_output(prev, &i.txid, i.vout).ok();
         let own = prevout.as_ref().and_then(|(_, s)| owner(held, s));
-        let script = own.map(|(_, t)| t).or_else(|| prevout.as_ref().and_then(|(_, s)| guess_type(s, &i.script, &i.witnesses)));
+        let script = own.and_then(|(_, t)| t).or_else(|| prevout.as_ref().and_then(|(_, s)| guess_type(s, &i.script, &i.witnesses)));
         let signed = !i.script.is_empty() || !i.witnesses.is_empty();
         types.push(script.map(|t| (t, sighash_of_signed(t, &i.script, &i.witnesses).is_some_and(|s| s.0 != 0))));
         inputs.push(PreviewInput {
@@ -500,15 +533,17 @@ pub(crate) fn preview_psbt(chain_id: &str, psbt: &[u8], held: &[HeldKey]) -> Res
         // signatures or BIP-32 records name it.
         let named = || {
             held.iter().find(|k| {
-                inp.partial_sig(&k.pubkey).is_some()
-                    || inp.map().records_of(outscript::psbt::input::BIP32_DERIVATION).any(|r| r.key_data() == k.pubkey)
-                    || inp.tap_internal_key().is_some_and(|x| x[..] == k.pubkey[1..])
+                k.pubkey.is_some_and(|pk| {
+                    inp.partial_sig(&pk).is_some()
+                        || inp.map().records_of(outscript::psbt::input::BIP32_DERIVATION).any(|r| r.key_data() == pk)
+                        || inp.tap_internal_key().is_some_and(|x| x[..] == pk[1..])
+                })
             })
         };
         let owner_key = own.map(|(k, _)| k).or_else(named);
         let key = owner_key.map(|k| k.handle.clone());
         let watch_only = owner_key.is_some_and(|k| k.watch);
-        let script = own.map(|(_, t)| t).or_else(|| {
+        let script = own.and_then(|(_, t)| t).or_else(|| {
             let s = spk.as_deref()?;
             match inp.redeem_script() {
                 Some([0x00, 0x14, ..]) if s.first() == Some(&0xa9) => Some(ScriptType::P2shP2wpkh),
