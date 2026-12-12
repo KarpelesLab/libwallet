@@ -303,7 +303,6 @@ Covers the data side of VERI-003, VERI-005, VERI-006, WSC 4.10/4.11.
 Files: `rust/src/handlers/web3.rs` (value builders), new
 `rust/src/handlers/web3_enrich.rs`.
 
-
 ### G5. Recipient checks: first-time, lookalike, denylist
 
 Add `Recipient:check {Account, Network, Address}` returning:
