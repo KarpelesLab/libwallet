@@ -427,6 +427,10 @@ fn personal_sign(env: &Env, host: &str, q_params: &[Value]) -> ApiResult {
         "messageBytes": base64::engine::general_purpose::STANDARD.encode(&message),
     });
     if let Some(t) = message_text(&message) {
+        // Sign-In With Ethereum: refused before the prompt when it is for
+        // another site, else flagged and annotated for the prompt.
+        let chain = super::network_for_kind(env, &json!({}), "evm").ok().and_then(|n| parse_chain_id_any(&n.chain_id));
+        sign_in_checks(&mut value, &t, crate::siwe::Family::Ethereum, host, &account.address, chain.as_deref())?;
         value["messageText"] = Value::String(t);
     }
     let req = crate::models::request::Request {
@@ -438,6 +442,47 @@ fn personal_sign(env: &Env, host: &str, q_params: &[Value]) -> ApiResult {
     };
     let out = super::request::run_approved(env, req)?;
     out.result.ok_or_else(|| ApiError::new(500, "sign approval produced no result"))
+}
+
+/// Check a sign-in message (SIWE / SIWS) before its prompt. A message whose
+/// domain or URI names another site than the requesting origin is refused
+/// with EIP-1193 4100: approving it would hand this origin a login signature
+/// for that site. Otherwise `isSiwe` / `isSiws`, `siweFields` and any
+/// warnings (address, chain, validity window) are added to the prompt. A
+/// message that is not a sign-in message is left alone.
+fn sign_in_checks(
+    value: &mut Value,
+    text: &str,
+    family: crate::siwe::Family,
+    host: &str,
+    signer: &str,
+    chain_id: Option<&str>,
+) -> Result<(), ApiError> {
+    let ctx = crate::siwe::Context { origin: host, signer, chain_id, now: chrono::Utc::now().timestamp() };
+    let Some(a) = crate::siwe::analyze(text, family, &ctx) else { return Ok(()) };
+    if let Some(reason) = a.blocking {
+        return Err(ApiError::new(4100, format!("Refused: {reason}")));
+    }
+    let flag = match family {
+        crate::siwe::Family::Ethereum => "isSiwe",
+        crate::siwe::Family::Solana => "isSiws",
+    };
+    value[flag] = json!(true);
+    value["siweFields"] = json!(a.message.fields());
+    push_warnings(value, a.warnings);
+    Ok(())
+}
+
+/// Append `{code, severity, message, field}` warnings to the prompt value's
+/// `warnings` list.
+fn push_warnings(value: &mut Value, warnings: Vec<Value>) {
+    if warnings.is_empty() {
+        return;
+    }
+    match value.get_mut("warnings").and_then(Value::as_array_mut) {
+        Some(list) => list.extend(warnings),
+        None => value["warnings"] = Value::Array(warnings),
+    }
 }
 
 /// `wallet_addEthereumChain` params [AddEthereumChainParameter] — validate the
@@ -610,6 +655,9 @@ fn solana_sign_message(env: &Env, host: &str, q_params: &[Value]) -> ApiResult {
     });
     // The dApp sends base64; decode to recover the printable text (if any).
     if let Some(t) = message_text(&raw) {
+        // Sign-In With Solana: same origin checks as SIWE.
+        let chain = super::network_for_kind(env, &json!({}), "solana").ok().map(|n| n.chain_id);
+        sign_in_checks(&mut value, &t, crate::siwe::Family::Solana, host, &account.address, chain.as_deref())?;
         value["messageText"] = Value::String(t);
     }
     let req = crate::models::request::Request {
@@ -1438,6 +1486,62 @@ mod tests {
         let (conn, _) = node.accept().expect("eth_blockNumber is relayed");
         drop(conn);
         let _ = reader.join();
+    }
+
+    fn personal_sign_text(host: &str, text: &str) -> Value {
+        let hex: String = text.bytes().map(|b| format!("{b:02x}")).collect();
+        json!({ "origin": host, "query": { "method": "personal_sign", "params": [format!("0x{hex}")] } })
+    }
+
+    fn siwe_message(domain: &str, uri: &str, address: &str, chain: u64, extra: &str) -> String {
+        format!(
+            "{domain} wants you to sign in with your Ethereum account:\n{address}\n\nSign in.\n\nURI: {uri}\nVersion: 1\nChain ID: {chain}\nNonce: 32891756\nIssued At: 2021-09-30T16:25:24Z{extra}"
+        )
+    }
+
+    /// G2 (WSR-PERM-001): a SIWE message for another site is refused before
+    /// any prompt, by its domain or by its URI.
+    #[test]
+    fn personal_sign_refuses_siwe_for_another_origin() {
+        let (env, host, addr) = connected_env();
+        for msg in [
+            siwe_message("evil.example", "https://evil.example/login", &addr, 1, ""),
+            siwe_message("dapp.example.evil.example", "https://dapp.example/", &addr, 1, ""),
+            siwe_message("dapp.example", "https://evil.example/login", &addr, 1, ""),
+            siwe_message("http://dapp.example", "https://dapp.example/", &addr, 1, ""),
+        ] {
+            let err = request(&env, &personal_sign_text(&host, &msg)).unwrap_err();
+            assert_eq!(err.code, 4100, "{msg}: {}", err.message);
+            assert!(err.message.contains("https://dapp.example"), "{}", err.message);
+        }
+        assert!(crate::models::request::list(&env).unwrap().is_empty(), "no prompt may be raised");
+    }
+
+    /// A SIWE message for this origin prompts, flagged and parsed, with the
+    /// address / chain / expiry warnings; a plain message is not SIWE.
+    #[test]
+    fn personal_sign_annotates_siwe_and_leaves_plain_messages_alone() {
+        let (env, host, addr) = connected_env();
+        let other = "0x2222222222222222222222222222222222222222";
+        let msg = siwe_message("dapp.example", "https://dapp.example/login", other, 137, "\nExpiration Time: 2021-09-30T17:25:24Z");
+        with_pending_request(env, personal_sign_text(&host, &msg), |r| {
+            let v = r.value.as_ref().unwrap();
+            assert_eq!(v["isSiwe"], true, "{v}");
+            assert_eq!(v["siweFields"]["domain"], "dapp.example");
+            assert_eq!(v["siweFields"]["uri"], "https://dapp.example/login");
+            assert_eq!(v["siweFields"]["chainid"], "137");
+            assert_eq!(v["siweFields"]["expirationtime"], "2021-09-30T17:25:24Z");
+            let codes: Vec<&str> = v["warnings"].as_array().unwrap().iter().map(|w| w["code"].as_str().unwrap()).collect();
+            assert_eq!(codes, ["siwe_address_mismatch", "siwe_chain_mismatch", "siwe_expired"]);
+            assert_eq!(v["messageText"], msg.as_str());
+        });
+
+        let (env, host, addr2) = connected_env();
+        assert_eq!(addr, addr2);
+        with_pending_request(env, personal_sign_text(&host, "Hello, dapp.example!"), |r| {
+            let v = r.value.as_ref().unwrap();
+            assert!(v.get("isSiwe").is_none() && v.get("siweFields").is_none() && v.get("warnings").is_none(), "{v}");
+        });
     }
 
     #[test]

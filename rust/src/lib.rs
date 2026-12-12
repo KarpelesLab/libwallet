@@ -62,6 +62,9 @@ pub mod sign;
 pub mod evm;
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub mod eip712;
+// Sign-In With Ethereum / Solana parsing and origin checks for personal_sign.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub mod siwe;
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub mod solana_spl;
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
