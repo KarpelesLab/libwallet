@@ -37,7 +37,9 @@
 // in the next stage; until then most of it is reached from the tests only.
 #![allow(dead_code)]
 
+pub(crate) mod online;
 pub(crate) mod plan;
+pub(crate) mod preview;
 pub(crate) mod psbt;
 pub(crate) mod sign;
 #[cfg(test)]

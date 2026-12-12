@@ -669,3 +669,203 @@ fn bip174_signer_combiner_finalizer_extractor_vectors() {
     assert_eq!(done, 2);
     assert_eq!(hex(&psbt::extract(&fin).unwrap().raw), EXTRACTED);
 }
+
+// ---------------------------------------------------------------------------
+// Preview
+// ---------------------------------------------------------------------------
+
+fn codes(p: &preview::Preview) -> Vec<&'static str> {
+    p.warnings.iter().map(|w| w.code).collect()
+}
+
+/// Coins of three keys, each with its real previous transaction.
+fn mixed_with_prev_txs(keys: &MapKeys) -> (PlanRequest, BTreeMap<String, String>) {
+    let mut prev = BTreeMap::new();
+    let mut utxos = Vec::new();
+    for (tag, key, t, amount) in [(1u8, "alice", ScriptType::P2pkh, 70_000u64), (2, "bob", ScriptType::P2wpkh, 60_000), (3, "carol", ScriptType::P2shP2wpkh, 50_000), (4, "alice", ScriptType::P2tr, 40_000)] {
+        let (raw, id) = prev_tx(tag, &[(amount, spk(keys, key, t))]);
+        prev.insert(hex(&id), hex(&raw));
+        utxos.push(json!({ "txo": format!("{}:0", hex(&id)), "amount_sats": amount, "key": key, "script": t.name(), "height": 7 }));
+    }
+    let req = serde_json::from_value(json!({
+        "ChainId": "bitcoin", "UTXOs": utxos, "Inputs": utxos.iter().map(|u| u["txo"].clone()).collect::<Vec<_>>(),
+        "Outputs": [{ "address": PAYEE, "amount": 150_000 }], "Change": { "key": "bob", "script": "p2tr" }, "FeeRate": 2, "PrevTxs": prev
+    }))
+    .unwrap();
+    (req, prev)
+}
+
+#[test]
+fn a_plan_preview_names_each_inputs_key_and_states_common_ownership() {
+    let keys = three_keys();
+    let (req, _) = mixed_with_prev_txs(&keys);
+    let p = plan(&req, &keys).unwrap();
+    let v = preview::preview_plan(&p).unwrap();
+    assert_eq!(v.keys, ["alice", "bob", "carol"]);
+    assert_eq!(v.inputs.iter().map(|i| i.key.clone().unwrap()).collect::<Vec<_>>(), ["alice", "bob", "carol", "alice"]);
+    assert_eq!((v.fee, v.total_in), (Some(p.fee), Some(220_000)));
+    assert_eq!(v.vsize, p.vsize);
+    assert!(v.rbf && !v.complete && v.size_is_estimate && v.txid.is_none());
+    assert_eq!(codes(&v), ["common_ownership"]);
+    assert!(v.warnings[0].message.contains("3 different keys"));
+    let j = serde_json::to_value(&v).unwrap();
+    assert_eq!(j["Outputs"][1]["kind"], "change");
+    assert_eq!(j["Inputs"][3]["script"], "p2tr");
+
+    // the change to a bare address nobody here holds, and back to an input
+    let mut req2 = req.clone();
+    req2.change = Some(plan::ChangeSpec::Address(addr(&keys, "bob", ScriptType::P2tr)));
+    let v = preview::preview_plan(&plan(&req2, &keys).unwrap()).unwrap();
+    assert!(!codes(&v).contains(&"change_not_held"), "bob's address is recognised: {:?}", codes(&v));
+    req2.change = Some(plan::ChangeSpec::Address("bc1qrp33g0q5c5txsp9arysrx4k6zdkfs4nce4xj0gdcccefvpysxf3qccfmv3".into()));
+    assert!(codes(&preview::preview_plan(&plan(&req2, &keys).unwrap()).unwrap()).contains(&"change_not_held"));
+    req2.change = None;
+    assert!(codes(&preview::preview_plan(&plan(&req2, &keys).unwrap()).unwrap()).contains(&"address_reuse"));
+}
+
+#[test]
+fn preview_warns_about_fee_dust_unconfirmed_and_missing_previous_transactions() {
+    let keys = three_keys();
+    // no change: 40,000 of fee, over 300 sat/vB
+    let p = plan_of(json!({ "ChainId": "bitcoin", "UTXOs": [coin(1, 50_000, "bob", "p2wpkh", 0)], "Outputs": [{ "address": PAYEE, "amount": 10_000 }], "Change": "none", "FeeRate": 1 })).unwrap();
+    let c = codes(&preview::preview_plan(&p).unwrap());
+    assert!(c.contains(&"high_fee") && c.contains(&"high_fee_rate") && c.contains(&"unconfirmed_inputs"), "{c:?}");
+    // a dust payment
+    let p = plan_of(json!({ "ChainId": "bitcoin", "UTXOs": [coin(1, 50_000, "bob", "p2wpkh", 3)], "Outputs": [{ "address": addr(&keys, "carol", ScriptType::P2pkh), "amount": 500 }], "FeeRate": 1 })).unwrap();
+    assert_eq!(codes(&preview::preview_plan(&p).unwrap()), ["dust_output", "address_reuse"]);
+    // a legacy input still without its previous transaction
+    let p = plan_of(json!({ "ChainId": "bitcoin", "UTXOs": [coin(1, 50_000, "alice", "p2pkh", 3)], "Outputs": [{ "address": PAYEE, "amount": 5000 }], "Change": { "key": "alice", "script": "p2tr" }, "FeeRate": 1 })).unwrap();
+    let v = preview::preview_plan(&p).unwrap();
+    assert_eq!(codes(&v), ["prev_tx_missing"]);
+    assert!(!v.inputs[0].amount_verified);
+    // NONE / SINGLE / ANYONECANPAY are flagged
+    let p = plan_of(json!({ "ChainId": "bitcoin", "UTXOs": [{ "txo": txo(1), "amount_sats": 5000, "key": "bob", "script": "p2wpkh", "sighash": "NONE", "height": 1 }], "Outputs": [{ "address": PAYEE, "amount": 1000 }], "Change": "none", "FeeRate": 1 })).unwrap();
+    assert!(codes(&preview::preview_plan(&p).unwrap()).contains(&"partial_sighash"));
+}
+
+#[test]
+fn a_signed_transaction_decodes_with_its_keys_fee_and_real_size() {
+    let keys = three_keys();
+    let (req, prev) = mixed_with_prev_txs(&keys);
+    let p = plan(&req, &keys).unwrap();
+    let signed = sign_plan(&p, &keys).unwrap();
+    let held = preview::held_keys(&keys, &["alice".into(), "bob".into(), "carol".into()]).unwrap();
+    let prev = plan::prev_txs_of(&prev).unwrap();
+    let v = preview::preview_tx("bitcoin", &signed.raw, &prev, &held).unwrap();
+    assert!(v.complete && !v.size_is_estimate);
+    assert_eq!(v.txid.as_deref(), Some(hex(&signed.txid).as_str()));
+    assert_eq!((v.fee, v.vsize, v.weight), (Some(p.fee), signed.vsize, signed.weight));
+    assert_eq!(v.keys, ["alice", "bob", "carol"]);
+    assert_eq!(v.inputs.iter().map(|i| i.script.unwrap()).collect::<Vec<_>>(), p.inputs.iter().map(|i| i.script).collect::<Vec<_>>());
+    assert!(v.inputs.iter().all(|i| i.signed && i.amount_verified && i.sighash.is_some_and(|s| s.is_whole_tx())));
+    assert_eq!(v.outputs.iter().map(|o| o.kind).collect::<Vec<_>>(), [OutputKind::Payment, OutputKind::Change]);
+    assert_eq!(v.outputs[1].key.as_deref(), Some("bob"));
+
+    // without previous transactions, nor the keys: what can be said is said
+    let v = preview::preview_tx("bitcoin", &signed.raw, &Default::default(), &[]).unwrap();
+    assert_eq!(v.fee, None);
+    assert!(codes(&v).contains(&"fee_unknown"));
+    assert!(v.keys.is_empty());
+}
+
+#[test]
+fn a_psbt_preview_tells_our_inputs_from_a_co_signers() {
+    let keys = three_keys();
+    let (req, _) = mixed_with_prev_txs(&keys);
+    let mut p = plan(&req, &keys).unwrap();
+    // keep only the legacy input's previous transaction, as a minimal PSBT would
+    let legacy = p.inputs[0].txo.split(':').next().unwrap().to_owned();
+    p.prev_txs.retain(|k, _| *k == legacy);
+    let unsigned = psbt::from_plan(&p).unwrap();
+    // alice previews the PSBT: bob's and carol's inputs are a co-signer's
+    let held = preview::held_keys(&keys, &["alice".into()]).unwrap();
+    let v = preview::preview_psbt("bitcoin", &unsigned, &held).unwrap();
+    assert_eq!(v.inputs.iter().map(|i| i.key.clone()).collect::<Vec<_>>(), [Some("alice".into()), None, None, Some("alice".into())]);
+    assert_eq!(v.fee, Some(p.fee));
+    assert_eq!(v.vsize, p.vsize);
+    let c = codes(&v);
+    assert!(c.contains(&"foreign_inputs") && c.contains(&"unverified_amount"), "{c:?}");
+    assert!(!v.complete);
+    // signed by everyone, finalized
+    let s = psbt::sign(&unsigned, &keys, &["alice".into(), "bob".into(), "carol".into()], &[], AuxRand::Random).unwrap();
+    assert_eq!(s.signed.len(), 4);
+    let (fin, _) = psbt::finalize(&s.psbt).unwrap();
+    let all = preview::held_keys(&keys, &["alice".into(), "bob".into(), "carol".into()]).unwrap();
+    let v = preview::preview_psbt("bitcoin", &fin, &all).unwrap();
+    assert!(v.complete && v.inputs.iter().all(|i| i.signed));
+    assert_eq!(v.keys, ["alice", "bob", "carol"]);
+    // a PSBT whose previous transaction is not the one its input spends is refused
+    let mut forged = p.clone();
+    let (other, _) = prev_tx(42, &[(70_000, spk(&keys, "alice", ScriptType::P2pkh))]);
+    *forged.prev_txs.values_mut().next().unwrap() = hex(&other);
+    assert!(psbt::from_plan(&forged).is_err());
+}
+
+// ---------------------------------------------------------------------------
+// Online helpers, against a local mock node
+// ---------------------------------------------------------------------------
+
+/// A JSON-RPC node answering `replies` (method → result) for `n` requests.
+fn mock_node(replies: Vec<(&'static str, serde_json::Value)>, n: usize) -> String {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for _ in 0..n {
+            let Ok((mut s, _)) = listener.accept() else { return };
+            let mut req = Vec::new();
+            let mut buf = [0u8; 8192];
+            // read headers and the body they announce
+            loop {
+                let k = s.read(&mut buf).unwrap_or(0);
+                if k == 0 {
+                    break;
+                }
+                req.extend_from_slice(&buf[..k]);
+                let text = String::from_utf8_lossy(&req);
+                if let Some(end) = text.find("\r\n\r\n") {
+                    let len = text[..end].lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap_or(0))).unwrap_or(0);
+                    if req.len() >= end + 4 + len {
+                        break;
+                    }
+                }
+            }
+            let text = String::from_utf8_lossy(&req);
+            let body = &text[text.find("\r\n\r\n").map(|e| e + 4).unwrap_or(0)..];
+            let call: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
+            let method = call["method"].as_str().unwrap_or("");
+            let result = replies.iter().find(|(m, _)| *m == method).map(|(_, r)| r.clone()).unwrap_or(serde_json::Value::Null);
+            let out = json!({ "jsonrpc": "2.0", "id": call["id"], "result": result }).to_string();
+            let _ = s.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{out}", out.len()).as_bytes());
+        }
+    });
+    format!("http://{addr}/")
+}
+
+#[test]
+fn online_helpers_list_coins_fetch_previous_transactions_estimate_and_broadcast() {
+    let keys = three_keys();
+    let (raw, id) = prev_tx(1, &[(70_000, spk(&keys, "alice", ScriptType::P2pkh))]);
+    let alice = addr(&keys, "alice", ScriptType::P2pkh);
+    let assets = json!({ "assets": [{ "asset": "NATIVE", "balance": "0.0007", "txo": [
+        { "txo": format!("{}:0", hex(&id)), "amt": "0.0007", "height": 812000 },
+        { "txo": format!("{}:1", "ee".repeat(32)), "amt": "0.0001", "height": 0, "spent": { "txid": "x" } } ] }] });
+    let url = mock_node(vec![("modchain_assets", assets), ("getrawtransaction", json!(hex(&raw))), ("estimatesmartfee", json!({ "feerate": 0.00012345, "blocks": 6 })), ("sendrawtransaction", json!("ab".repeat(32)))], 5);
+
+    let coins = crate::rt::block_on(online::list_utxos(&url, "bitcoin", &[online::Watch { address: alice.clone(), key: "alice".into(), script: None }])).unwrap();
+    assert_eq!(coins.len(), 1, "the spent output is left out");
+    assert_eq!((coins[0].amount_sats, coins[0].key.as_str(), coins[0].height), (70_000, "alice", 812000));
+
+    let rate = crate::rt::block_on(online::estimate_fee_rate(&url, online::target_blocks(Some("medium")))).unwrap();
+    assert_eq!(rate, 12.345);
+
+    let req: PlanRequest = serde_json::from_value(json!({ "ChainId": "bitcoin", "UTXOs": coins, "Outputs": [{ "address": PAYEE, "amount": 20_000 }], "FeeRate": rate })).unwrap();
+    let mut p = plan(&req, &keys).unwrap();
+    assert!(sign_plan(&p, &keys).is_err(), "legacy input, previous transaction not yet known");
+    crate::rt::block_on(online::complete_prev_txs(&url, &mut p, false)).unwrap();
+    let signed = sign_plan(&p, &keys).unwrap();
+    let txid = crate::rt::block_on(online::broadcast(&url, &signed.raw)).unwrap();
+    assert_eq!(txid, "ab".repeat(32));
+    // an address of another chain is refused before the node is asked
+    assert!(crate::rt::block_on(online::list_utxos(&url, "litecoin", &[online::Watch { address: alice, key: "alice".into(), script: None }])).is_err());
+}
