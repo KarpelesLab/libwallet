@@ -468,7 +468,9 @@ fn build_bitcoin(env: &Env, account: &Account, info: &AccountKeyInfo, tx: &Json,
         btx.add_output(to, want_sats).map_err(|e| Error::Env(format!("recipient: {e}")))?;
         amounts.push(want_sats);
     }
-    if change > 546 {
+    // A change of at most the chain's floor (Bitcoin 546, Litecoin 5460,
+    // Dogecoin 0.01 DOGE) is left to the fee: its nodes would not relay it.
+    if change > crate::bitcoin::change_floor(chain_id) {
         let idx = crate::bitcoin::next_change_index(&all);
         let (child, _) = crate::hdderive::derive_pub_tweak(&account_pub, &account_cc, &[1, idx]).map_err(|e| Error::Env(e.to_string()))?;
         let addr = crate::bitcoin::address_for(&child, script, tag)?;

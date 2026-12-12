@@ -950,3 +950,39 @@ fn bitcoin_change_floor_is_unchanged() {
     assert_eq!(dropped, "cHNidP8BAFICAAAAARERERERERERERERERERERERERERERERERERERERERERAQAAAAD9////AfGDAQAAAAAAFgAUdR526BmRltRUlBxF0bOjI/FDO9YAAAAAAAEBH6CGAQAAAAAAFgAUwM681sPTyox13F7GLr5VMw75EOIiBgMw1U/Q3UIKbl+NNiT180gsrjUPedXwdTv1vu+cLZGvPBhzxdoKVAAAgAAAAIAAAACAAAAAAAAAAAAAAA==");
     assert_eq!(kept, "cHNidP8BAHECAAAAARERERERERERERERERERERERERERERERERERERERERERAQAAAAD9////AvCDAQAAAAAAFgAUdR526BmRltRUlBxF0bOjI/FDO9YjAgAAAAAAABYAFD40mF3Kb93J+zaZQOTH2OKHP1KcAAAAAAABAR+ghgEAAAAAABYAFMDOvNbD08qMddxexi6+VTMO+RDiIgYDMNVP0N1CCm5fjTYk9fNILK41D3nV8HU79b7vnC2RrzwYc8XaClQAAIAAAACAAAAAgAAAAAAAAAAAAAAiAgMCUySIjkKauOPbrx94AmSLnNAem0GEhcX6TBubVwDhphhzxdoKVAAAgAAAAIAAAACAAQAAAAAAAAAA");
 }
+
+/// An address of the abandon…about seed's m/44'/0'/0'/0/0 key on `network`.
+fn addr_on(script: &str, network: &str) -> String {
+    let pk = secp("m/44'/0'/0'/0/0").public_key();
+    outscript::script::Script::new(pk).address(script, &[network]).unwrap()
+}
+
+/// Litecoin and Dogecoin draw the dust line higher than Bitcoin: a change
+/// their nodes would not relay goes to the fee, not to an output.
+#[test]
+fn litecoin_and_dogecoin_change_below_the_floor_goes_to_the_fee() {
+    let ltc = addr_on("p2wpkh", "litecoin");
+    assert!(ltc.starts_with("ltc1"), "{ltc}");
+    // 547 was change on every chain before; on Litecoin it is dust.
+    assert_eq!(change_floor_psbt("litecoin", &ltc, 100_000, 547).0, 1);
+    assert_eq!(change_floor_psbt("litecoin", &ltc, 100_000, 5_460).0, 1);
+    assert_eq!(change_floor_psbt("litecoin", &ltc, 100_000, 5_461).0, 2);
+
+    let doge = addr_on("p2pkh", "dogecoin");
+    assert!(doge.starts_with('D'), "{doge}");
+    assert_eq!(change_floor_psbt("dogecoin", &doge, 10_000_000, 547).0, 1);
+    assert_eq!(change_floor_psbt("dogecoin", &doge, 10_000_000, 1_000_000).0, 1);
+    // One satoshi more is change. This account's change address is P2WPKH,
+    // which Dogecoin has no address for, so the request is refused there:
+    // the floor was crossed and it tried to make a change output.
+    let h = new_env();
+    let imported = import_device(h);
+    let btc = account_of(&imported, "bitcoin")["Id"].as_str().unwrap().to_owned();
+    let r = request(h, &serde_json::json!({ "path": "Airgap:signRequest", "params": { "Account": btc, "Offline": true, "Transaction": {
+        "ChainId": "dogecoin", "To": doge, "Amount": 10_000_000 - 141 - 1_000_001, "FeeRate": 1,
+        "UTXOs": [{ "txo": format!("{}:1", "11".repeat(32)), "amount_sats": 10_000_000, "path": "m/0/0" }],
+    } } }).to_string());
+    assert_eq!(r["result"], "error", "{r}");
+    assert!(r["error"].as_str().unwrap().contains("address encode"), "{r}");
+    LibwalletDestroy(h);
+}
