@@ -3,7 +3,7 @@
 //!
 //! Offline unless asked: `solBuild`, `solSign`, `solAddSignatures` and
 //! `solInspect` never touch the network; `solPrepare`, `solSimulate`,
-//! `solSend` and `solBuild`'s `Prepare` / `Simulate` / `Send` flags do, at
+//! `solSend`, `solSlot` and `solBuild`'s `Prepare` / `Simulate` / `Send` flags do, at
 //! the caller's `Rpc` or the default Solana mainnet endpoint. The KeyTool
 //! lock is held for compiling and signing only, never across a network call.
 
@@ -216,6 +216,30 @@ pub(super) async fn send(params: &Value) -> ApiResult {
     Ok(json!({ "Signature": online::send(&url, &tx).await.map_err(net)?, "Rpc": url }))
 }
 
+/// `KeyTool:solSlot` {Rpc?, Commitment? (processed, confirmed, finalized;
+/// the node's default otherwise)} — online: the node's current slot
+/// (`getSlot`). Returns `{Slot, Commitment?, Rpc}`.
+pub(super) async fn slot(params: &Value) -> ApiResult {
+    let commitment = opt(params, "Commitment");
+    if let Some(c) = commitment {
+        if !matches!(c, "processed" | "confirmed" | "finalized") {
+            return Err(bad(format!("unknown Commitment {c:?} (processed, confirmed, finalized)")));
+        }
+    }
+    let url = rpc(params)?;
+    let args = match commitment {
+        Some(c) => json!([{ "commitment": c }]),
+        None => json!([]),
+    };
+    let v = Box::pin(crate::rpc::call_async(&url, "getSlot", args)).await.map_err(|e| net(e.to_string()))?;
+    let slot = v.as_u64().ok_or_else(|| net(format!("getSlot: expected a slot number, got {v}")))?;
+    let mut out = json!({ "Slot": slot, "Rpc": url });
+    if let Some(c) = commitment {
+        out["Commitment"] = json!(c);
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use base64::Engine;
@@ -342,5 +366,23 @@ mod tests {
         let unsigned = ok("solBuild", json!({ "Tx": prepared["Tx"] }));
         assert!(call("solSend", json!({ "Transaction": unsigned["Transaction"]["transaction"], "Rpc": rpc })).unwrap_err().contains("not fully signed"));
         ok("close", json!({ "Session": s }));
+    }
+
+    #[test]
+    fn slot_against_a_mock_node() {
+        fn slots(method: &str, params: &Value) -> Value {
+            match (method, params[0]["commitment"].as_str()) {
+                ("getSlot", Some("finalized")) => json!(300_000_000u64),
+                ("getSlot", None) => json!(300_000_032u64),
+                _ => json!(null),
+            }
+        }
+        let rpc = mock_rpc(slots);
+        let out = ok("solSlot", json!({ "Rpc": rpc }));
+        assert_eq!((out["Slot"].clone(), out["Rpc"].clone(), out.get("Commitment").is_none()), (json!(300_000_032u64), json!(rpc), true));
+        let fin = ok("solSlot", json!({ "Rpc": rpc, "Commitment": "finalized" }));
+        assert_eq!((fin["Slot"].clone(), fin["Commitment"].clone()), (json!(300_000_000u64), json!("finalized")));
+        assert!(call("solSlot", json!({ "Rpc": rpc, "Commitment": "max" })).unwrap_err().contains("Commitment"));
+        assert!(call("solSlot", json!({ "Rpc": rpc, "Commitment": "confirmed" })).unwrap_err().contains("getSlot"), "a null reply is refused");
     }
 }

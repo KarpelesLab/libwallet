@@ -2,10 +2,10 @@
 //! (`docs/keytool.md`), over the engine in [`crate::txbuild::bitcoin`]: one
 //! transaction may spend coins of several held keys.
 //!
-//! Offline unless asked: `btcPlan`, `btcSign`, `btcPsbt*` and `btcPreview`
-//! never touch the network without an `Online` / `Broadcast` flag;
-//! `btcUtxos`, `btcFeeRate` and `btcBroadcast` do, at the caller's `Rpc` or
-//! the chain's default (modchain) endpoint.
+//! Offline unless asked: `btcPlan`, `btcSign`, `btcPsbt*`, `btcPreview` and
+//! `btcTxid` never touch the network without an `Online` / `Broadcast` flag;
+//! `btcUtxos`, `btcFeeRate`, `btcTipHeight` and `btcBroadcast` do, at the
+//! caller's `Rpc` or the chain's default (modchain) endpoint.
 //!
 //! The request layer adds privacy defaults the engine leaves to its caller:
 //! change never silently goes back to an input's address (`Change` is
@@ -470,6 +470,53 @@ pub(super) async fn fee_rate(params: &Value) -> ApiResult {
     Ok(json!({ "FeeRate": rate, "Target": target, "Rpc": url }))
 }
 
+/// `KeyTool:btcTipHeight` {ChainId, Rpc?} — online: the height of the
+/// node's best block (`getblockchaininfo`), for anti-fee-sniping (`btcPlan`
+/// `Height`) and for working out confirmations. Returns `{ChainId, Height,
+/// Rpc}`.
+pub(super) async fn tip_height_request(params: &Value) -> ApiResult {
+    let chain = chain_param(params, None)?;
+    let url = rpc(params, &chain)?;
+    let height = tip_height(&url).await?;
+    Ok(json!({ "ChainId": chain.id, "Height": height, "Rpc": url }))
+}
+
+/// `KeyTool:btcTxid` {Raw, ChainId?} — offline: the txid and wtxid of a
+/// raw transaction, signed or not (what `PrevTxs` is keyed by). The txid
+/// hashes the transaction without its witnesses, so signing a native segwit
+/// or taproot input leaves it unchanged, but signing a legacy or nested
+/// segwit input (listed in `UnsignedInputs`, with any other input that has
+/// neither a scriptSig nor a witness) changes it. `ChainId`, when given,
+/// must be a Bitcoin-family chain of this engine (Zcash's format is not
+/// read). Returns `{Txid, Wtxid, Size, VSize, Weight, Segwit, Inputs,
+/// Outputs, UnsignedInputs}`.
+pub(super) fn txid(params: &Value) -> ApiResult {
+    if let Some(c) = opt(params, "ChainId") {
+        engine::chain(c).map_err(eng)?;
+    }
+    let raw = engine::unhex(text(params, "Raw")?).map_err(|_| bad("Raw: hex expected"))?;
+    let tx = outscript::btctx::BtcTx::from_bytes(&raw).map_err(|e| bad(format!("not a transaction: {e}")))?;
+    // Only what re-encodes to the same bytes: trailing data, a non-minimal
+    // length or a transaction of no input (read as a segwit marker) would
+    // otherwise give the id of other bytes than the ones given.
+    if tx.to_bytes() != raw {
+        return Err(bad("not a transaction in its standard encoding (trailing bytes, a non-minimal length, or no input)"));
+    }
+    let done = signing::finish(&tx, 0);
+    let unsigned: Vec<usize> = tx.inputs.iter().enumerate().filter(|(_, i)| i.script.is_empty() && i.witnesses.is_empty()).map(|(n, _)| n).collect();
+    Ok(json!({
+        "Txid": engine::hex(&done.txid),
+        "Wtxid": engine::hex(&done.wtxid),
+        "Size": raw.len(),
+        "VSize": done.vsize,
+        "Weight": done.weight,
+        "Segwit": tx.inputs.iter().any(|i| !i.witnesses.is_empty()),
+        "Inputs": tx.inputs.len(),
+        "Outputs": tx.outputs.len(),
+        "UnsignedInputs": unsigned,
+    }))
+}
+
 /// `KeyTool:btcBroadcast` {ChainId, Raw, Rpc?} — online: send a signed
 /// transaction; the node must report its txid. Returns `{Txid, Rpc}`.
 pub(super) async fn broadcast(params: &Value) -> ApiResult {
@@ -664,6 +711,58 @@ mod tests {
         let (url3, _) = mock(vec![("sendrawtransaction", json!("00".repeat(32)))]);
         assert!(call("btcBroadcast", json!({ "ChainId": "bitcoin", "Raw": signed["Signed"]["Raw"], "Rpc": url3 })).unwrap_err().contains("answered txid"));
         let _ = ScriptType::P2wpkh;
+
+        // the tip height on its own; the node is asked nothing else
+        let (url4, seen4) = mock(vec![("getblockchaininfo", json!({ "blocks": 900_001 }))]);
+        let tip = ok("btcTipHeight", json!({ "ChainId": "litecoin", "Rpc": url4 }));
+        assert_eq!((tip["Height"].clone(), tip["ChainId"].clone(), tip["Rpc"].clone()), (json!(900_001), json!("litecoin"), json!(url4)));
+        assert_eq!(seen4.lock().unwrap().len(), 1);
+        assert!(call("btcTipHeight", json!({ "ChainId": "zcash", "Rpc": url4 })).unwrap_err().contains("unsupported chain"));
+        ok("close", json!({ "Session": s }));
+    }
+
+    /// btcTxid: offline, signed or not; the txid of an unsigned transaction
+    /// is that of the transaction as it stands, and stays once its native
+    /// segwit inputs are signed.
+    #[test]
+    fn txid_of_signed_and_unsigned_transactions() {
+        // Bitcoin's genesis coinbase: a well-known txid, no witness.
+        const GENESIS: &str = "01000000010000000000000000000000000000000000000000000000000000000000000000ffffffff4d04ffff001d0104455468652054696d65732030332f4a616e2f32303039204368616e63656c6c6f72206f6e206272696e6b206f66207365636f6e64206261696c6f757420666f722062616e6b73ffffffff0100f2052a01000000434104678afdb0fe5548271967f1a67130b7105cd6a828e03909a67962e0ea1f61deb649f6bc3f4cef38c4f35504e51ec112de5c384df7ba0b8d578a4c702b6bf11d5fac00000000";
+        let g = ok("btcTxid", json!({ "Raw": GENESIS }));
+        assert_eq!(g["Txid"], "4a5e1e4baab89f3a32518a88c31bc87f618f76673e2cc77ab2127b7afdeda33b");
+        assert_eq!((g["Wtxid"].clone(), g["Segwit"].clone(), g["Inputs"].clone(), g["UnsignedInputs"].clone()), (g["Txid"].clone(), json!(false), json!(1), json!([])));
+        assert_eq!(g["Size"], GENESIS.len() / 2);
+        assert_eq!(g["Weight"], json!(GENESIS.len() / 2 * 4));
+
+        // an unsigned plan of native segwit / taproot inputs: its txid is the
+        // signed transaction's, its wtxid not
+        let (s, k1, k2) = session_two();
+        let mut tx = two_key_tx(&s, &k1, &k2);
+        tx["Change"] = json!({ "key": k1, "script": "p2wpkh" });
+        let p = ok("btcPlan", json!({ "Session": s, "Tx": tx }))["Plan"].clone();
+        let plan: plan::Plan = serde_json::from_value(p.clone()).unwrap();
+        let r = plan.resolve().unwrap();
+        let mut utx = outscript::btctx::BtcTx { version: r.version, locktime: r.locktime, ..Default::default() };
+        for i in &r.inputs {
+            utx.inputs.push(outscript::btctx::BtcTxInput { txid: i.txid, vout: i.vout, script: vec![], sequence: i.sequence, witnesses: vec![] });
+        }
+        for (n, o) in r.outputs.iter().enumerate() {
+            utx.outputs.push(outscript::btctx::BtcTxOutput { amount: outscript::BtcAmount(o.amount), n, script: o.script_pubkey.clone() });
+        }
+        let unsigned_raw = engine::hex(&utx.to_bytes());
+        let u = ok("btcTxid", json!({ "Raw": unsigned_raw, "ChainId": "bitcoin" }));
+        assert_eq!(u["UnsignedInputs"], json!([0, 1]));
+        assert_eq!(u["Segwit"], false);
+        let signed = ok("btcSign", json!({ "Session": s, "Plan": p }));
+        assert_eq!(u["Txid"], signed["Signed"]["Txid"]);
+        let sg = ok("btcTxid", json!({ "Raw": signed["Signed"]["Raw"] }));
+        assert_eq!((sg["Txid"].clone(), sg["Wtxid"].clone(), sg["Segwit"].clone(), sg["UnsignedInputs"].clone()), (signed["Signed"]["Txid"].clone(), signed["Signed"]["Wtxid"].clone(), json!(true), json!([])));
+        assert_ne!(sg["Wtxid"], sg["Txid"]);
+
+        // refused: not hex, trailing bytes, another chain's format
+        assert!(call("btcTxid", json!({ "Raw": "zz" })).unwrap_err().contains("hex"));
+        assert!(call("btcTxid", json!({ "Raw": format!("{GENESIS}00") })).unwrap_err().contains("transaction"));
+        assert!(call("btcTxid", json!({ "Raw": GENESIS, "ChainId": "zcash" })).is_err());
         ok("close", json!({ "Session": s }));
     }
 }

@@ -7,7 +7,8 @@
 //! Nothing here touches the database: keys live in process memory under the
 //! session `open` returns, until `close`, `remove` or the process ends. Only
 //! `export` returns secret material, and only when asked. Only the requests
-//! documented as online (`btcUtxos`, `evmFill`, `solPrepare`, …, or an
+//! documented as online (`btcUtxos`, `btcTipHeight`, `evmFill`,
+//! `evmBlockNumber`, `solPrepare`, `solSlot`, …, or an
 //! `Online` / `Fill` / `Prepare` / `Simulate` / `Send` / `Broadcast` flag) touch the
 //! network, and never while the session lock is held.
 
@@ -44,6 +45,8 @@ pub async fn route(action: &str, params: &Value) -> ApiResult {
         "evmFill" => Box::pin(super::keytool_evm::fill(params)).await,
         "evmBroadcast" => Box::pin(super::keytool_evm::broadcast(params)).await,
         "evmBalance" => Box::pin(super::keytool_evm::balance(params)).await,
+        "evmBlockNumber" => Box::pin(super::keytool_evm::block_number(params)).await,
+        "evmDefaultRpc" => super::keytool_evm::default_rpcs(params),
         "solBuild" => Box::pin(super::keytool_sol::build(params)).await,
         "solSign" => super::keytool_sol::sign(params),
         "solAddSignatures" => super::keytool_sol::add_signatures(params),
@@ -51,6 +54,7 @@ pub async fn route(action: &str, params: &Value) -> ApiResult {
         "solPrepare" => Box::pin(super::keytool_sol::prepare(params)).await,
         "solSimulate" => Box::pin(super::keytool_sol::simulate(params)).await,
         "solSend" => Box::pin(super::keytool_sol::send(params)).await,
+        "solSlot" => Box::pin(super::keytool_sol::slot(params)).await,
         "btcPlan" => Box::pin(super::keytool_btc::plan(params)).await,
         "btcSign" => Box::pin(super::keytool_btc::sign(params)).await,
         "btcPsbt" => Box::pin(super::keytool_btc::psbt_export(params)).await,
@@ -59,6 +63,8 @@ pub async fn route(action: &str, params: &Value) -> ApiResult {
         "btcPsbtFinalize" => super::keytool_btc::psbt_finalize(params),
         "btcPsbtExtract" => super::keytool_btc::psbt_extract(params),
         "btcPreview" => super::keytool_btc::preview(params),
+        "btcTxid" => super::keytool_btc::txid(params),
+        "btcTipHeight" => Box::pin(super::keytool_btc::tip_height_request(params)).await,
         "btcUtxos" => Box::pin(super::keytool_btc::utxos(params)).await,
         "btcFeeRate" => Box::pin(super::keytool_btc::fee_rate(params)).await,
         "btcBroadcast" => Box::pin(super::keytool_btc::broadcast(params)).await,

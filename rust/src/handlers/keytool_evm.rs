@@ -1,10 +1,11 @@
 //! `KeyTool:evm*` — EVM transactions from KeyTool keys (`docs/keytool.md`),
 //! over the engine in [`crate::txbuild::evm`].
 //!
-//! Offline unless asked: `evmSign`, `evmPrepare`, `evmAttachSignature` and
-//! `evmPreview` never touch the network; `evmFill`, `evmBroadcast`,
-//! `evmBalance` and the `Fill` / `Broadcast` flags do, at the caller's `Rpc`
-//! or the chain registry's public endpoint.
+//! Offline unless asked: `evmSign`, `evmPrepare`, `evmAttachSignature`,
+//! `evmPreview` and `evmDefaultRpc` never touch the network; `evmFill`,
+//! `evmBroadcast`, `evmBalance`, `evmBlockNumber` and the `Fill` /
+//! `Broadcast` flags do, at the caller's `Rpc` or the chain registry's
+//! public endpoint.
 //!
 //! The KeyTool lock is never held across a network call: the key's address
 //! is read under the lock, the network work runs without it, and the lock is
@@ -262,6 +263,63 @@ pub(super) async fn balance(params: &Value) -> ApiResult {
     }))
 }
 
+/// `KeyTool:evmBlockNumber` {ChainId, Rpc?} — online: the node's latest
+/// block number (`eth_blockNumber`), after checking it serves `ChainId`.
+/// Returns `{ChainId, BlockNumber, Rpc}`.
+pub(super) async fn block_number(params: &Value) -> ApiResult {
+    let chain_id = chain_id_param(params)?.ok_or_else(|| bad("ChainId required"))?;
+    let url = rpc(params, chain_id)?;
+    online::check_chain(&url, chain_id).await.map_err(net)?;
+    let v = crate::rpc::call_async(&url, "eth_blockNumber", json!([])).await.map_err(|e| net(e.to_string()))?;
+    let n = v
+        .as_str()
+        .and_then(|s| s.strip_prefix("0x"))
+        .filter(|h| !h.is_empty() && h.len() <= 16)
+        .and_then(|h| u64::from_str_radix(h, 16).ok())
+        .ok_or_else(|| net(format!("eth_blockNumber: expected a hex quantity, got {v}")))?;
+    Ok(json!({ "ChainId": chain_id, "BlockNumber": n, "Rpc": url }))
+}
+
+/// `KeyTool:evmDefaultRpc` {ChainId | ChainIds} — offline: the public RPC
+/// endpoint the online requests use for each chain when no `Rpc` is given
+/// (the chain registry's first https URL that needs no API key), as the
+/// key tool page's allowed hosts are checked against. Returns `{Rpcs:
+/// [{ChainId, Rpc (null: none known), Name?, Symbol?}]}`.
+pub(super) fn default_rpcs(params: &Value) -> ApiResult {
+    let mut ids: Vec<u64> = Vec::new();
+    if let Some(id) = chain_id_param(params)? {
+        ids.push(id);
+    }
+    match params.get("ChainIds") {
+        None | Some(Value::Null) => {}
+        Some(Value::Array(list)) => {
+            for v in list {
+                ids.push(units::u64_from_json(v).map_err(|e| bad(format!("ChainIds: {e}")))?);
+            }
+        }
+        Some(_) => return Err(bad("ChainIds must be a list")),
+    }
+    if ids.is_empty() {
+        return Err(bad("ChainId or ChainIds required"));
+    }
+    if ids.len() > 1000 {
+        return Err(bad("at most 1000 ChainIds"));
+    }
+    let list: Vec<Value> = ids
+        .iter()
+        .map(|id| {
+            let c = ethrpc_rs::chains::get(*id);
+            json!({
+                "ChainId": id,
+                "Rpc": online::default_rpc(*id),
+                "Name": c.map(|c| c.name.clone()),
+                "Symbol": c.and_then(|c| c.native_currency.as_ref()).map(|n| n.symbol.clone()),
+            })
+        })
+        .collect();
+    Ok(json!({ "Rpcs": list }))
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::{json, Value};
@@ -409,6 +467,13 @@ mod tests {
         assert_eq!(bal["Balance"], "1000000000000000000");
         assert_eq!(bal["Formatted"], "1");
 
+        let (url5, seen5) = mock(vec![("eth_chainId", json!("0x1")), ("eth_blockNumber", json!("0x1406f40"))]);
+        let bn = ok("evmBlockNumber", json!({ "ChainId": 1, "Rpc": url5 }));
+        assert_eq!((bn["BlockNumber"].clone(), bn["ChainId"].clone(), bn["Rpc"].clone()), (json!(21_000_000), json!(1), json!(url5)));
+        assert_eq!(seen5.lock().unwrap().len(), 2);
+        // a node of another chain is refused
+        assert!(call("evmBlockNumber", json!({ "ChainId": 56, "Rpc": url5 })).unwrap_err().contains("chain"));
+
         let hash = out["Signed"]["hash"].clone();
         let (url2, _) = mock(vec![("eth_chainId", json!("0x1")), ("eth_sendRawTransaction", hash.clone())]);
         let sent = ok("evmBroadcast", json!({ "Raw": out["Signed"]["raw"], "Rpc": url2 }));
@@ -420,5 +485,20 @@ mod tests {
         assert!(call("evmBroadcast", json!({ "Raw": out["Signed"]["raw"], "Rpc": url3 })).unwrap_err().contains("chain 56"));
         assert!(seen3.lock().unwrap().iter().all(|r| r["method"] != "eth_sendRawTransaction"));
         ok("close", json!({ "Session": s }));
+    }
+
+    #[test]
+    fn default_rpcs_from_the_chain_registry() {
+        let out = ok("evmDefaultRpc", json!({ "ChainIds": [1, "10", 999_999_999_999u64] }));
+        let list = out["Rpcs"].as_array().unwrap();
+        assert_eq!(list.len(), 3);
+        assert_eq!(list[0]["ChainId"], 1);
+        assert_eq!(list[0]["Rpc"], json!(crate::txbuild::evm::online::default_rpc(1)));
+        assert!(list[0]["Rpc"].as_str().unwrap().starts_with("https://"));
+        assert_eq!(list[0]["Symbol"], "ETH");
+        assert_eq!(list[1]["ChainId"], 10);
+        assert!(list[2]["Rpc"].is_null() && list[2]["Name"].is_null(), "an unknown chain has none");
+        assert_eq!(ok("evmDefaultRpc", json!({ "ChainId": 8453 }))["Rpcs"][0]["ChainId"], 8453);
+        assert!(call("evmDefaultRpc", json!({})).is_err());
     }
 }
