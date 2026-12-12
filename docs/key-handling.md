@@ -136,7 +136,10 @@ New shares get **Argon2id** (64 MiB, 3 passes), the same cost as the vault's
 password backend: about 0.1 s natively and up to a second in a browser, per
 derivation. Every place a Password share is *created* uses it: wallet
 creation, reshare, promote, import and the target side of `recrypt`. Sealing
-refuses passwords shorter than **8 characters**.
+refuses passwords shorter than **8 characters**, and passwords the password
+policy refuses (a common password, a trivial pattern such as `12345678` or
+`qwertyui`): check one first with `Password:check`. `recrypt` to the *same*
+password (a KDF upgrade) is the exception: that password isn't new.
 
 Shares without the header predate it, and still open:
 

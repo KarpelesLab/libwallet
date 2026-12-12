@@ -61,8 +61,8 @@ Counts:
 
 | | A | B | C | D | N/A | Total |
 |---|---|---|---|---|---|---|
-| WSR / WSB checks | 10 | 17 | 4 | 3 | 0 | 34 |
-| WSC controls | 15 | 18 | 8 | 6 | 3 | 50 |
+| WSR / WSB checks | 11 | 17 | 4 | 2 | 0 | 34 |
+| WSC controls | 16 | 18 | 8 | 5 | 3 | 50 |
 
 The WSB tests and the WSR checks carry the same IDs and test the same thing
 (`WSB-PERM-001` is `WSR-PERM-001.v1`), so one table covers both. Where the WSR
@@ -130,8 +130,8 @@ time, so nothing is signed without the user unlocking a share.
 | THRE-006 | Full dApp URL display | **B** | `req.host` is the full `scheme://host[:port]` of the requesting frame, never reduced to a parent domain (`web3.rs:835`). | Show the full origin (scheme, every subdomain, port), never truncated or ellipsised. For WalletConnect, label the dApp's self-reported URL as unverified. |
 | THRE-007 | Malicious or spam token filtering | **A** | By design: libwallet never auto-discovers tokens or NFTs. The token list is the curated registry (`rust/src/curated.rs`) plus tokens the user adds; the `Nft` table is never filled from an indexer. Airdropped spam never appears. | If you add an indexer, hide unknown assets by default. |
 | PHYS-001 | Clipboard seed phrase leak prevention | **C** | Mnemonics reach the app only through `Wallet:generateMnemonic` and the export endpoints. | Warn before copying a secret, clear the clipboard after a short delay, and block screenshots on the secret screens (Android `FLAG_SECURE`, iOS secure text field / capture detection). |
-| PHYS-002~Mobile | Robust authentication | **B** | `Vault` secure backend: a per-entry key in the Secure Enclave / Keystore behind biometrics or device passcode (`Vault:capabilities`, `Vault:create {Backend:"secure"}`); passwords use Argon2id. No attempt limit on password unlocks. | Prefer the secure backend; reject weak PINs; add attempt throttling / lockout on your unlock screen. |
-| PHYS-002~Browser | Robust authentication | **D** | Only a length floor: 8 characters for password shares (`rust/src/keystore.rs:107`, `249`), 6 for password vault entries (`vault/mod.rs:291`). `12345678`, `password` and `qwertyui` are all accepted. See [G9](#g9-password-policy). | Until G9: reject common and trivial passwords in your UI; favour length (passphrases). |
+| PHYS-002~Mobile | Robust authentication | **B** | `Vault` secure backend: a per-entry key in the Secure Enclave / Keystore behind biometrics or device passcode (`Vault:capabilities`, `Vault:create {Backend:"secure"}`); passwords use Argon2id. Wrong passwords on a password entry back off: 3 free tries, then 1 s doubling to 5 min, per entry, in memory, reset on success; inside the wait the attempt fails at once with the retry time (`rust/src/vault/session.rs`, `unseal_throttled`; test `unlock_backs_off_after_wrong_passwords`). | Prefer the secure backend; reject weak PINs; show the retry time; throttle any password prompt that doesn't go through a vault entry (a plain `Password` share). |
+| PHYS-002~Browser | Robust authentication | **A** | Every NEW password goes through `rust/src/password_policy.rs`: at least 8 characters, length over complexity (no composition rules), not in the SecLists top-1000 list nor one of those with cheap digits / symbols or letter swaps around it (`P@ssw0rd1`), no repeats, sequences or keyboard walks, not built on the wallet name / email passed as `Context`. It applies to new Password shares (`keystore::password_to_ed25519`: creation, import, promote, reshare, `recrypt` to a new password), password vault entries (backend password, `Vault:changePassword`, `Password`-kind secrets now ≥ 8 characters, was 6) and the web vault (`walletcore::encrypt`). `Password:check {Password, Context?}` returns `{Ok, Reasons:[{Code, Message}], Strength}` for live feedback. Existing shares, vault entries and web vaults keep opening with their old passwords; `recrypt` to the same password (KDF upgrade) is allowed. Wrong vault passwords back off (PHYS-002~Mobile). Tests: `password_policy.rs`, `vault/tests.rs`, `rust/tests/password_kdf.rs` (`weak_passwords_are_refused_for_new_shares_only`). | Call `Password:check` as the user types and show its `Reasons`; pass the wallet name and email in `Context`. |
 | PHYS-003 | Seed phrase access warning | **C** | – | Show a risk warning before revealing a mnemonic or private key. |
 | PHYS-004 | Manual wallet lock | **B** | `Vault:lock` (one entry or all) wipes cached unsealed secrets (`rust/src/handlers/vault.rs:60`, `vault/session.rs:295`). | Provide a visible Lock button that calls `Vault:lock` and returns to your lock screen. |
 | PHYS-005 | Seed phrase access control | **A** | `Wallet:exportSecret` and `Account:exportPrivateKey` refuse to run without one key description (`rust/src/handlers/wallet.rs:406-417`, `handlers/account.rs:13-25`); with a vault reference the OS prompt is enforced. | Ask for authentication in your UI too (with a vault reference this is the OS prompt). |
@@ -154,7 +154,7 @@ time, so nothing is signed without the user unlocking a share.
 | 2.6 | Spam NFT filtering | **A** | See THRE-007. | – |
 | 3.1 | Manual lock | **B** | See PHYS-004. | Lock button. |
 | 3.2 | Strongest device authentication | **B** | `Vault` secure backend (Secure Enclave / Keystore, biometrics, passcode); see [secret-storage.md](secret-storage.md) and [passkeys.md](passkeys.md). | Use it when `Vault:capabilities` reports `Secure`. |
-| 3.3 | Password policy favouring length | **D** | Length floor only (8 / 6). See [G9](#g9-password-policy). | – |
+| 3.3 | Password policy favouring length | **A** | `password_policy` on every new password; see PHYS-002~Browser. | Show `Password:check` feedback. |
 | 3.4 | Auto-lock on inactivity (≤ 15 min) | **B** | See PHYS-006. | Inactivity timer. |
 | 4.1 | First-interaction warning in Connect | **B** | `ConnectRequest.alreadyConnectedIds` (empty = not connected now); `Web3/Connection GET {Host}` for history. | Show a "first time connecting to this site" notice. |
 | 4.2 | Disclose read access + signature requests | **C** | See THRE-004. | Connect dialog copy. |
@@ -274,7 +274,10 @@ libwallet request to use. "Dart" refers to `LibwalletClient`.
 
 13. **Authentication**: use the `Vault` secure backend when
     `Vault:capabilities` reports it (biometrics / passcode); otherwise a
-    password vault entry. Throttle failed unlocks (PHYS-002, WSC 3.2).
+    password vault entry. Check new passwords with `Password:check` and
+    show its `Reasons` (libwallet refuses weak ones anyway); show the retry
+    time when a password vault entry backs off, and throttle any other
+    password prompt yourself (PHYS-002, WSC 3.2, 3.3).
 14. **Lock**: a manual Lock button calling `Vault:lock` (PHYS-004, WSC 3.1);
     report `Lifecycle:update {Status:"background"}` (or `hidden` in a
     browser) so cached secrets are wiped; add an inactivity timer of
@@ -338,25 +341,6 @@ Files: new `rust/src/origin.rs` and `rust/src/origin_data/`, the
 the host opted in. WSC 6.1. Files: `rust/src/web3/provider.js`, `web3.rs`
 (`host_key` / `request` entry).
 
-### G9. Password policy
-
-Add one `password_policy::check`, used wherever a new password is accepted:
-
-- `keystore` seal (8 today);
-- password vault entries (6 today: raise to 8 for new entries);
-- `walletcore::encrypt`.
-
-It refuses a bundled list of common passwords and trivial patterns
-(`12345678`, `password`, `qwertyui`, repeats, keyboard walks), favours
-length over complexity, and is exposed as `Password:check` for live
-feedback. Also add attempt throttling with backoff on `Vault:unlock`
-password failures. PHYS-002, WSC 3.3.
-
-Existing shares keep opening; only new seals are affected, but it is a
-breaking change for hosts that accept weak passwords.
-Files: new `rust/src/password_policy.rs` with its list, `rust/src/keystore.rs`,
-`rust/src/vault/mod.rs` (`check_secret`), `rust/src/vault/session.rs`
-(throttle), `rust/src/walletcore.rs` (`encrypt`).
 
 ### G11. Provider events: chainChanged and disconnect
 
@@ -432,17 +416,17 @@ it yet. Against what does apply:
 
 | Area | Status in `web/` |
 |---|---|
-| Manual lock (PHYS-004) | Done: Lock button (`index.html:32`), `lock()` wipes the mnemonic and handles (`app.js:429`). The MPC branch keeps the backend password in memory. |
-| Auto-lock (PHYS-006~Browser) | **Missing**: no inactivity timer, no lock on hidden tab. |
-| Password policy (PHYS-002~Browser) | Partial: 8-character minimum (`app.js:291`) and an advisory strength meter; `12345678` / `password` accepted. No throttling of wrong passwords. |
+| Manual lock (PHYS-004) | Done: Lock button (`index.html:32`); `lock()` wipes the mnemonic, the key-wallet seal and the backend's wallet handles and unlock material (share password, passkey-2FA record with its password, passkey handle) in the MPC branch too (`dropBackendUnlockMaterial`), closes a revealed secret and clears a copied one. |
+| Auto-lock (PHYS-006~Browser) | Done: after 5 minutes without input (1 to 15 in Settings), and at once on returning to a tab hidden for longer; it runs `lock()` (`wireAutoLock`). Hardware sessions are left connected (no secret; a firmware update may be running). |
+| Password policy (PHYS-002~Browser) | Done: the vault password must pass `Password:check` (the reasons are shown, the meter is its `Strength`), and `encrypt_blob` enforces the same policy. Wrong passwords (unlock, passphrase preview, reveal re-check) back off after 3 tries, 1 s doubling to 5 min (`vaultDecrypt`), in memory only: a reload starts over, and anyone who copies the `localStorage` blob can guess offline (see Vault storage). The MPC unlock password is not checked locally. |
 | Seed access control (PHYS-005) | Done: the password is re-entered and the vault decrypted again (`app.js:1295-1321`). |
 | Seed access warning (PHYS-003) | Done (`app.js:1299`, `1352`, `1376`). |
-| Seed obfuscation (WSC 4.19) | Partial: blurred at onboarding, plain text in the settings reveal (`app.js:1377`). |
-| Clipboard (PHYS-001) | **Missing**: copy buttons for phrase and key with no warning and no clearing (`app.js:1360`, `1384`, `1450`). |
+| Seed obfuscation (WSC 4.19) | Done: blurred at onboarding and in the settings reveal, shown while held or after "Show" (`secretBlur`). |
+| Clipboard (PHYS-001) | Done: copying the phrase (onboarding, reveal) or key warns first, then clears the clipboard after 60 s if it still holds the secret (read back only where the browser already grants it, otherwise overwritten), and on lock (`copySecret`). Clipboard history / sync outside the page can't be cleared. |
 | EIP-55 (VERI-001, WSC 5.3/5.4) | Done: the send form checks the recipient with `Address:validate` and refuses a bad checksum (`app.js:1163`); an address without a checksum adds a line to the confirm sheet (`app.js:1222`). The wasm signer `walletcore::sign_evm_tx` builds through `evm::build_unsigned`. |
 | Unknown / poisoned recipient (THRE-002/005) | Partial: the confirm screen calls `Recipient:check` (`confirmSend` in `app.js`): a denylisted recipient blocks the send, a lookalike needs an explicit acknowledgement, and a first-time notice is shown. With no contacts or history in the web wallet, lookalikes are only found against its own accounts and every recipient reads as first-time. |
 | Explorer links (VERI-002) | Partial: tx hash link after broadcast only (`app.js:1260`). |
-| Full values (WSC 4.20) | Partial: the recipient on the confirm screen is shortened and cannot be expanded (`app.js:1207`); balances cut to 8 decimals. |
+| Full values (WSC 4.20) | Partial: the confirm screen shows the recipient in full; balances are cut to 8 decimals. |
 | Simulation (VERI-003) | Partial: EVM revert check and gas estimate for native sends (`app.js:1213`). |
 | Trackers (WSC 1.3) | Done: a single first-party script, strict CSP (`index.html:4-9`), JS frame-buster (`app.js:91`). `connect-src` allows any `https:`/`wss:`. |
 | Vault storage (WSC 7.1/7.3) | Partial: the mnemonic blob is in `localStorage`, under PBKDF2-SHA256 at 210 000 iterations (`rust/src/walletcore.rs:41`), not the Argon2id used by `Vault`. Shared GitHub Pages origin, per a code comment (`app.js:1827`). |

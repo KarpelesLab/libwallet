@@ -354,3 +354,18 @@ For hosts calling the request API directly (browser, native bridges):
 | `Vault/<id>:changePassword` | `{Password, NewPassword, Kdf?}` | entry |
 
 An entry is `{Id, Label, Kind, Backend, Provider, Public?, Policy, Created}`.
+
+A new password (`Vault:create` / `Vault:import` with the password backend,
+`NewPassword` of `changePassword`) must pass libwallet's password policy
+(at least 8 characters, not a common or trivial password, not built on the
+entry's label); check it first with `Password:check {Password, Context?}` →
+`{Ok, Reasons:[{Code, Message}], Strength}`. A `Password`-kind secret must be
+at least 8 characters (6 in 0.5.16 and earlier). Existing entries keep unlocking with
+their password whatever its strength.
+
+Wrong passwords on a password entry (`unlock`, `export`, `changePassword`,
+using it in a request) back off: after 3 in a row each further one makes the
+entry refuse attempts for 1 s, then 2 s, 4 s … up to 5 minutes. A refused
+attempt fails at once (nothing is derived) with an error giving the wait;
+the right password after the wait unlocks and resets the count. The count is
+in memory, per entry.

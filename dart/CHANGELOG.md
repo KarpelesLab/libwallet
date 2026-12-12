@@ -137,6 +137,26 @@
   created before this release on such a wallet keeps its old (HD) behaviour;
   delete it and create it again to get the key's own coins. Uncompressed
   P2PKH coins remain out of reach, as before.
+- **Password policy for new passwords.** **(change)** New passwords below
+  the policy are refused: at least 8 characters, not one of the most common
+  passwords (also with a few digits / symbols added or letters swapped, e.g.
+  `Password1!`), no repeated characters, sequences or keyboard walks
+  (`12345678`, `abcdefgh`, `qwertyui`). It applies to new `Password` shares
+  (wallet creation, import, promote, reshare, `walletKeys.recrypt` to a new
+  password), password vault entries (`vault.create` / `vault.import`
+  password, `vault.changePassword`'s new password; a `password`-kind
+  secret now needs 8 characters, was 6) and the web vault blob. Existing
+  shares, vault entries and backups keep opening with their old passwords,
+  and `recrypt` to the same password (the KDF upgrade) still works. Check a
+  password before submitting it with the `Password:check` request
+  (`{Password, Context?}` → `{Ok, Reasons: [{Code, Message}], Strength}`
+  0–4; put the wallet name / email in `Context`); there is no typed Dart
+  wrapper yet.
+- **Vault unlock backoff.** **(change)** Wrong passwords on a password vault
+  entry back off: after 3 in a row the entry refuses attempts for 1 s,
+  then 2 s, 4 s … up to 5 minutes, failing at once with an error that gives
+  the wait instead of trying the password. The right password after the
+  wait unlocks and resets the count. In memory, per entry.
 
 ## 0.5.16
 
