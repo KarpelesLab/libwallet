@@ -60,9 +60,6 @@ fn enrich_connection(env: &Env, c: &crate::models::connected_site::ConnectedSite
 /// dispatches the JSON-RPC method.
 pub fn request(env: &Env, params: &Value) -> ApiResult {
     let origin = params.get("origin").and_then(Value::as_str).unwrap_or("");
-    let query = params.get("query").cloned().unwrap_or(Value::Null);
-    let method = query.get("method").and_then(Value::as_str).unwrap_or("");
-    let q_params = query.get("params").and_then(Value::as_array).cloned().unwrap_or_default();
 
     // The origin is required and authoritative: it decides which accounts are
     // exposed. A caller that omits it (e.g. one still sending the old `url`
@@ -71,6 +68,19 @@ pub fn request(env: &Env, params: &Value) -> ApiResult {
         400,
         "origin is required: the authoritative scheme://host of the requesting frame, from the webview's per-frame message API (iOS WKScriptMessage.frameInfo.securityOrigin, Android WebMessageListener sourceOrigin) — never the top-level page URL",
     ))?;
+    request_for_key(env, &key, params)
+}
+
+/// [`request`] for an already-resolved permission key. `Web3:request` only
+/// reaches it with a `scheme://host` key; `WalletConnect:handle` with the
+/// synthetic `wc:<sessionTopic>` origin (which no WebView frame can produce,
+/// as [`host_key`] requires `://`). Everything past the origin is the same
+/// pipeline: per-origin accounts, approval prompts, refused methods.
+pub(super) fn request_for_key(env: &Env, key: &str, params: &Value) -> ApiResult {
+    let key = key.to_owned();
+    let query = params.get("query").cloned().unwrap_or(Value::Null);
+    let method = query.get("method").and_then(Value::as_str).unwrap_or("");
+    let q_params = query.get("params").and_then(Value::as_array).cloned().unwrap_or_default();
     let net = crate::models::network::fetch(env, "@")
         .map_err(ApiError::internal)?
         .ok_or_else(|| ApiError::new(400, "no current network"))?;

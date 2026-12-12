@@ -91,6 +91,21 @@ pub fn delete(env: &Env, id: &str) -> Result<()> {
     env.exec(r#"DELETE FROM "ConnectedSite" WHERE "Id" = ?1"#, vec![SqlValue::Text(id.to_owned())]).map(|_| ())
 }
 
+/// Delete every connection of `host` (a revoke).
+pub fn delete_for_host(env: &Env, host: &str) -> Result<()> {
+    env.exec(r#"DELETE FROM "ConnectedSite" WHERE "Host" = ?1"#, vec![SqlValue::Text(host.to_owned())]).map(|_| ())
+}
+
+/// The distinct hosts starting with `prefix` (e.g. `wc:` for WalletConnect
+/// sessions).
+pub fn hosts_with_prefix(env: &Env, prefix: &str) -> Result<Vec<String>> {
+    let rows = env.query(
+        r#"SELECT DISTINCT "Host" FROM "ConnectedSite" WHERE substr("Host", 1, ?2) = ?1"#,
+        vec![SqlValue::Text(prefix.to_owned()), SqlValue::Int(prefix.chars().count() as i64)],
+    )?;
+    Ok(rows.iter().filter_map(|r| r.first().and_then(|v| v.as_text()).map(str::to_owned)).collect())
+}
+
 fn row_to_conn(row: &[SqlValue]) -> ConnectedSite {
     let text = |i: usize| row.get(i).and_then(|v| v.as_text()).unwrap_or("").to_owned();
     ConnectedSite { id: text(0), host: text(1), account: text(2), created: text(3), updated: text(4) }

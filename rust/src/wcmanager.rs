@@ -16,6 +16,38 @@ const SESSION_TTL_SECS: i64 = 7 * 24 * 60 * 60;
 /// detection (oldest forgotten first).
 const SEEN_IDS_PER_TOPIC: usize = 1024;
 
+/// How many `wc_sessionRequest`s may wait for `WalletConnect:handle` on one
+/// session. Past that the oldest is dropped (and its peer answered with an
+/// error), so a dApp cannot grow the queue without bound.
+const PENDING_REQUESTS_PER_TOPIC: usize = 32;
+
+/// Prefix of the synthetic origin a WalletConnect session is known by in the
+/// `ConnectedSite` store and the approval queue: `wc:<sessionTopic>`.
+///
+/// The session topic is derived from the key the wallet agreed with the peer,
+/// so it identifies the *session*, not the dApp. The dApp's self-reported URL
+/// is never used as an origin: anyone can claim any URL in a proposal. A
+/// `Web3:request` origin always contains `://`, so no WebView frame can ever
+/// produce a `wc:` key.
+pub const WC_ORIGIN_PREFIX: &str = "wc:";
+
+/// The synthetic origin (`wc:<topic>`) of a WalletConnect session.
+pub fn wc_origin(topic: &str) -> String {
+    format!("{WC_ORIGIN_PREFIX}{topic}")
+}
+
+/// A `wc_sessionRequest` received on an active session, held until the host
+/// calls `WalletConnect:handle {Topic, Id}`. The host names the request; it
+/// never supplies the method or params itself.
+#[derive(Debug, Clone)]
+pub struct PendingWcRequest {
+    pub topic: String,
+    pub id: i64,
+    pub method: String,
+    pub chain_id: String,
+    pub params: serde_json::Value,
+}
+
 /// A WalletConnect session manager driving one relay connection.
 pub struct WcManager<T: wc::RelayTransport> {
     client: wc::RelayClient<T>,
@@ -26,6 +58,9 @@ pub struct WcManager<T: wc::RelayTransport> {
     /// frame replayed by the relay (or anyone who captured it) is not acted on
     /// twice. Bounded to [`SEEN_IDS_PER_TOPIC`] per topic; in-memory only.
     seen_ids: std::collections::HashMap<String, std::collections::VecDeque<i64>>,
+    /// `wc_sessionRequest`s that passed the namespace checks and wait for
+    /// `WalletConnect:handle`, per session topic. In-memory only.
+    pending_requests: std::collections::HashMap<String, std::collections::VecDeque<PendingWcRequest>>,
 }
 
 impl<T: wc::RelayTransport> WcManager<T> {
@@ -34,6 +69,7 @@ impl<T: wc::RelayTransport> WcManager<T> {
             client: wc::RelayClient::new(transport),
             pending_proposals: std::collections::HashMap::new(),
             seen_ids: std::collections::HashMap::new(),
+            pending_requests: std::collections::HashMap::new(),
         }
     }
 
@@ -73,8 +109,7 @@ impl<T: wc::RelayTransport> WcManager<T> {
         }
         if s.is_expired(now_unix()) {
             wc_session::set_state(env, &s.id, "disconnected")?;
-            self.pending_proposals.remove(&topic);
-            self.seen_ids.remove(&topic);
+            self.forget_topic(env, &topic)?;
             return Err(Error::Env("inbound on expired session dropped".into()));
         }
         let sym: [u8; 32] = b64url_decode(&s.sym_key)?
@@ -130,13 +165,30 @@ impl<T: wc::RelayTransport> WcManager<T> {
                     self.client.publish(&topic, &env0, wc::TAG_SESSION_RESPONSE, 0)?;
                     return Ok(None);
                 }
+                // Hold it for `WalletConnect:handle`, which routes it through
+                // the Web3:request approval pipeline under `wc:<topic>`.
+                // Past the cap the oldest unhandled request is dropped and its
+                // peer told so.
+                let queue = self.pending_requests.entry(topic.clone()).or_default();
+                let evicted = if queue.len() >= PENDING_REQUESTS_PER_TOPIC { queue.pop_front() } else { None };
+                if let Some(old) = evicted {
+                    let rpc = wc::build_jsonrpc_error(old.id, -32005, "Request dropped: too many pending requests");
+                    let env0 = wc::seal_type0(&sym, rpc.to_string().as_bytes());
+                    self.client.publish(&topic, &env0, wc::TAG_SESSION_RESPONSE, 0)?;
+                }
+                self.pending_requests.entry(topic.clone()).or_default().push_back(PendingWcRequest {
+                    topic: topic.clone(),
+                    id: *id,
+                    method: method.clone(),
+                    chain_id: chain_id.clone(),
+                    params: params.clone(),
+                });
             }
             // The peer ended the session (Go `handleSessionDelete`): tear it
             // down locally so its keys stop being accepted.
             wc::WcInbound::Delete { .. } => {
                 wc_session::set_state(env, &s.id, "disconnected")?;
-                self.pending_proposals.remove(&topic);
-                self.seen_ids.remove(&topic);
+                self.forget_topic(env, &topic)?;
             }
             _ => {}
         }
@@ -224,6 +276,9 @@ impl<T: wc::RelayTransport> WcManager<T> {
             &namespaces.to_string(),
             &crate::db::unix_to_rfc3339(expiry),
         )?;
+        // The approved accounts become this session's connection, under the
+        // synthetic origin `wc:<sessionTopic>` (never the dApp's claimed URL).
+        record_wc_connections(env, &session_topic, &namespaces)?;
 
         // wc_sessionSettle on the session topic (Type-0 under the session key).
         let settle = serde_json::json!({
@@ -308,6 +363,7 @@ impl<T: wc::RelayTransport> WcManager<T> {
     /// `wc_sessionRequest` (Go `RespondSessionError`). Default code 5000.
     pub fn respond_error(&mut self, env: &Env, topic: &str, id: i64, code: i64, message: &str) -> Result<()> {
         let sym = self.session_sym(env, topic)?;
+        self.take_request(topic, id);
         let code = if code == 0 { 5000 } else { code };
         let rpc = wc::build_jsonrpc_error(id, code, message);
         let env0 = wc::seal_type0(&sym, rpc.to_string().as_bytes());
@@ -347,22 +403,49 @@ impl<T: wc::RelayTransport> WcManager<T> {
         let env0 = wc::seal_type0(&sym, rpc.to_string().as_bytes());
         // Best-effort publish, then always tear down locally.
         let _ = self.client.publish(topic, &env0, wc::TAG_SESSION_DELETE, 0);
-        self.seen_ids.remove(topic);
         wc_session::set_state(env, &s.id, "disconnected")?;
+        self.forget_topic(env, topic)?;
         Ok(())
     }
 
-    /// Fetch an active session by topic and decode its 32-byte symmetric key.
-    /// A row that is not `active` (pairing / disconnected) is "unknown topic",
-    /// as in Go's `sessionByTopic`; one past its expiry is torn down.
-    fn session_sym(&self, env: &Env, topic: &str) -> Result<[u8; 32]> {
+    /// Drop everything held for `topic`: pending proposal, replay set, queued
+    /// requests, the `wc:<topic>` connection, and any approval prompt still
+    /// open for it (rejected, so a revoked session cannot get a late approval).
+    fn forget_topic(&mut self, env: &Env, topic: &str) -> Result<()> {
+        self.pending_proposals.remove(topic);
+        self.seen_ids.remove(topic);
+        self.pending_requests.remove(topic);
+        revoke_wc_connections(env, topic)
+    }
+
+    /// Take the queued `wc_sessionRequest` `id` on `topic` (each one can be
+    /// handled once). None when it was never received, was already taken, or
+    /// its session was torn down.
+    pub fn take_request(&mut self, topic: &str, id: i64) -> Option<PendingWcRequest> {
+        let queue = self.pending_requests.get_mut(topic)?;
+        let pos = queue.iter().position(|r| r.id == id)?;
+        queue.remove(pos)
+    }
+
+    /// The active, unexpired session on `topic`. A row that is not `active`
+    /// (pairing / disconnected) is "unknown topic", as in Go's `sessionByTopic`;
+    /// one past its expiry is torn down (connection included) on the spot.
+    pub fn live_session(&mut self, env: &Env, topic: &str) -> Result<wc_session::WcSession> {
         let s = wc_session::fetch_by_topic(env, topic)?
             .filter(|s| s.state == "active")
             .ok_or_else(|| Error::Env("unknown topic".into()))?;
         if s.is_expired(now_unix()) {
             wc_session::set_state(env, &s.id, "disconnected")?;
+            self.forget_topic(env, topic)?;
             return Err(Error::Env("session expired".into()));
         }
+        Ok(s)
+    }
+
+    /// Fetch an active session by topic and decode its 32-byte symmetric key
+    /// (see [`Self::live_session`]).
+    fn session_sym(&mut self, env: &Env, topic: &str) -> Result<[u8; 32]> {
+        let s = self.live_session(env, topic)?;
         b64url_decode(&s.sym_key)?
             .try_into()
             .map_err(|_| Error::Env("session symKey not 32 bytes".into()))
@@ -372,6 +455,7 @@ impl<T: wc::RelayTransport> WcManager<T> {
     /// on an active session (Type-0 under the session key).
     pub fn respond(&mut self, env: &Env, topic: &str, id: i64, result: serde_json::Value) -> Result<()> {
         let sym = self.session_sym(env, topic)?;
+        self.take_request(topic, id);
         let rpc = wc::build_jsonrpc_result(id, result);
         let env0 = wc::seal_type0(&sym, rpc.to_string().as_bytes());
         self.client.publish(topic, &env0, wc::TAG_SESSION_RESPONSE, 0)?;
@@ -435,6 +519,126 @@ pub fn inbound_event_for(env: &Env, topic: &str, msg: &wc::WcInbound) -> String 
         .filter(serde_json::Value::is_object)
         .unwrap_or_else(|| serde_json::json!({}));
     inbound_event_with(topic, msg, meta)
+}
+
+/// Create the tables the session's connection bookkeeping touches (a no-op on
+/// a fully initialised Env; lets a bare test Env drive the manager).
+fn ensure_connection_tables(env: &Env) -> Result<()> {
+    crate::models::connected_site::init(env)?;
+    crate::models::account::init(env)?;
+    crate::models::request::init(env)
+}
+
+/// Record the session's approved accounts as connections of the synthetic
+/// origin `wc:<topic>`, so the `Web3:request` pipeline sees exactly those
+/// accounts (and nothing else) for requests on this session. `namespaces` is
+/// the settled namespace object; each CAIP-10 account (`ns:ref:address`) is
+/// matched to a wallet account by address (case-insensitively for `eip155`).
+/// Approved accounts the wallet does not hold are skipped: nothing can be
+/// signed for them anyway. Returns how many accounts were connected.
+pub fn record_wc_connections(env: &Env, topic: &str, namespaces: &serde_json::Value) -> Result<usize> {
+    ensure_connection_tables(env)?;
+    let origin = wc_origin(topic);
+    let accounts = crate::models::account::list(env)?;
+    let mut linked = std::collections::BTreeSet::new();
+    let entries = namespaces.as_object().into_iter().flat_map(|m| m.values());
+    for caip10 in entries
+        .filter_map(|e| e.get("accounts").and_then(serde_json::Value::as_array))
+        .flatten()
+        .filter_map(serde_json::Value::as_str)
+    {
+        let mut parts = caip10.splitn(3, ':');
+        let (Some(ns), Some(_reference), Some(addr)) = (parts.next(), parts.next(), parts.next()) else { continue };
+        if addr.is_empty() {
+            continue;
+        }
+        let evm = ns == "eip155";
+        let found = accounts.iter().find(|a| {
+            if evm {
+                a.address.starts_with("0x") && a.address.eq_ignore_ascii_case(addr)
+            } else {
+                a.address == addr
+            }
+        });
+        if let Some(a) = found {
+            if linked.insert(a.id.clone()) {
+                crate::models::connected_site::connect(env, &origin, &a.id)?;
+            }
+        }
+    }
+    Ok(linked.len())
+}
+
+/// Delete the `wc:<topic>` connection and reject any approval prompt still
+/// open for it. Called when the session is disconnected (by either side),
+/// expires, or is found revoked.
+pub fn revoke_wc_connections(env: &Env, topic: &str) -> Result<()> {
+    ensure_connection_tables(env)?;
+    let origin = wc_origin(topic);
+    crate::models::connected_site::delete_for_host(env, &origin)?;
+    for id in crate::models::request::pending_ids_for_host(env, &origin)? {
+        if crate::models::request::transition(env, &id, "pending", "rejected")? {
+            env.request_resolve(&id, "rejected");
+        }
+    }
+    Ok(())
+}
+
+/// Delete every `wc:` connection whose session is not active and unexpired
+/// any more (a session that expired while the app was closed, or a row left
+/// by an older build). Expired active sessions are marked disconnected.
+pub fn prune_wc_connections(env: &Env) -> Result<()> {
+    ensure_connection_tables(env)?;
+    let now = now_unix();
+    for host in crate::models::connected_site::hosts_with_prefix(env, WC_ORIGIN_PREFIX)? {
+        let topic = &host[WC_ORIGIN_PREFIX.len()..];
+        let live = match wc_session::fetch_by_topic(env, topic)? {
+            Some(s) if s.state == "active" && !s.is_expired(now) => true,
+            Some(s) if s.state == "active" => {
+                wc_session::set_state(env, &s.id, "disconnected")?;
+                false
+            }
+            _ => false,
+        };
+        if !live {
+            revoke_wc_connections(env, topic)?;
+        }
+    }
+    Ok(())
+}
+
+/// The dApp's self-reported metadata for a `wc:<topic>` origin, as an
+/// UNVERIFIED display object for approval prompts:
+/// `{name, url, icons, verified: false, note}`. Nothing in it was checked:
+/// any dApp can claim any name, URL or icon in its proposal. Strings are
+/// length-capped and at most four `https:` icon URLs are kept. None for an
+/// origin that is not `wc:` or a session without metadata.
+pub fn claimed_peer(env: &Env, origin: &str) -> Option<serde_json::Value> {
+    let topic = origin.strip_prefix(WC_ORIGIN_PREFIX)?;
+    let row = wc_session::fetch_by_topic(env, topic).ok().flatten()?;
+    let meta: serde_json::Value = serde_json::from_str(&row.peer_metadata).ok()?;
+    let cap = |v: Option<&serde_json::Value>, max: usize| -> String {
+        v.and_then(serde_json::Value::as_str).unwrap_or("").chars().take(max).collect()
+    };
+    let icons: Vec<String> = meta
+        .get("icons")
+        .and_then(serde_json::Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(serde_json::Value::as_str)
+                .filter(|u| u.starts_with("https://") && u.len() <= 512)
+                .take(4)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    Some(serde_json::json!({
+        "name": cap(meta.get("name"), 100),
+        "url": cap(meta.get("url"), 512),
+        "icons": icons,
+        "verified": false,
+        "note": "Self-reported by the WalletConnect peer; not verified. The request's origin is the session (wc:<topic>), not this URL.",
+    }))
 }
 
 /// The current Unix time in seconds (session / pairing expiry checks).

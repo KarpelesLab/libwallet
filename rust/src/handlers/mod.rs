@@ -370,6 +370,8 @@ pub fn route(handle: &Handle, path: &str, verb: &str, params: &Value) -> ApiResu
         "WalletConnect:emitEvent" => wc::emit_event(&handle.env, params),
         #[cfg(not(target_arch = "wasm32"))]
         "WalletConnect:disconnect" => wc::disconnect(&handle.env, params),
+        #[cfg(not(target_arch = "wasm32"))]
+        "WalletConnect:handle" => wc::handle(&handle.env, params),
         "Wc:listSessions" | "WalletConnect:sessions" => {
             let list = crate::models::wc_session::list_by_state(&handle.env, "active")
                 .map_err(ApiError::internal)?;
