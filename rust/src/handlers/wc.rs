@@ -10,19 +10,66 @@ use crate::Env;
 
 use super::{ApiError, ApiResult};
 
-/// `WalletConnect:start` {RelayUrl} — connect to the relay (ws://) and start the
-/// reader thread. Idempotent-ish: errors if already started.
+/// `WalletConnect:start` {ProjectId?, RelayUrl?, RotateClientId?} — connect to
+/// the relay and start the reader thread. Errors if already started.
+///
+/// - `ProjectId` (WalletConnect Cloud project id; `ProjectID` also accepted):
+///   the connection authenticates as the relay requires — `projectId` plus an
+///   `auth` JWT signed by the wallet's persistent relay client key.
+/// - `RelayUrl` (`RelayURL` also accepted): `wss://` (TLS, certificate and
+///   host verified) or `ws://` (local and test relays). Defaults to the
+///   public relay, which needs a `ProjectId`. Without a `ProjectId` the URL is
+///   dialled bare, for relays that do not authenticate.
+/// - `RotateClientId`: replace the relay client key first, so the relay sees
+///   a new client id (see [`crate::wcmanager::relay_client_key`]).
+///
+/// Returns `{started, relayUrl, clientId}`; `clientId` (the relay `did:key`)
+/// is null for an unauthenticated connection.
 pub fn start(env: &Arc<Env>, params: &Value) -> ApiResult {
-    let url = params
-        .get("RelayUrl")
-        .or_else(|| params.get("RelayURL"))
-        .and_then(Value::as_str)
-        .ok_or_else(|| ApiError::new(400, "RelayUrl required (ws://…)"))?;
-    let transport = crate::walletconnect::connect_ws(url).map_err(ApiError::internal)?;
+    let str_param = |a: &str, b: &str| -> Result<Option<&str>, ApiError> {
+        match params.get(a).or_else(|| params.get(b)) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(s)) if s.is_empty() => Ok(None),
+            Some(Value::String(s)) => Ok(Some(s.as_str())),
+            Some(_) => Err(ApiError::new(400, format!("{a} must be a string"))),
+        }
+    };
+    let project_id = str_param("ProjectId", "ProjectID")?;
+    let relay_url = str_param("RelayUrl", "RelayURL")?;
+    let rotate = params.get("RotateClientId").and_then(Value::as_bool).unwrap_or(false);
+    if relay_url.is_none() && project_id.is_none() {
+        return Err(ApiError::new(400, "ProjectId required for the public relay (or give a RelayUrl)"));
+    }
+    let base = relay_url.unwrap_or(crate::walletconnect::DEFAULT_RELAY_URL);
+    crate::walletconnect::parse_relay_url(base).map_err(|e| ApiError::new(400, e.to_string()))?;
+    if env.wc_manager().is_some() {
+        return Err(ApiError::new(400, "walletconnect already started"));
+    }
+    let (dial, client_id) = match project_id {
+        Some(pid) => {
+            crate::walletconnect::validate_project_id(pid).map_err(|e| ApiError::new(400, e.to_string()))?;
+            let key = if rotate {
+                crate::wcmanager::rotate_relay_client_key(env)
+            } else {
+                crate::wcmanager::relay_client_key(env)
+            }
+            .map_err(ApiError::internal)?;
+            let url = crate::walletconnect::authenticated_relay_url(base, pid, &key)
+                .map_err(|e| ApiError::new(400, e.to_string()))?;
+            (url, Some(crate::walletconnect::relay_client_id(&key)))
+        }
+        None => {
+            if rotate {
+                crate::wcmanager::rotate_relay_client_key(env).map_err(ApiError::internal)?;
+            }
+            (base.to_owned(), None)
+        }
+    };
+    let transport = crate::walletconnect::connect_relay(&dial, None).map_err(ApiError::internal)?;
     // Sessions that expired while the app was closed lose their connection.
     crate::wcmanager::prune_wc_connections(env).map_err(ApiError::internal)?;
     env.wc_start(Box::new(transport)).map_err(ApiError::internal)?;
-    Ok(serde_json::json!({ "started": true }))
+    Ok(serde_json::json!({ "started": true, "relayUrl": base, "clientId": client_id }))
 }
 
 /// `WalletConnect:stop` — disconnect the relay and stop the reader.
@@ -642,5 +689,83 @@ mod tests {
         crate::wcmanager::prune_wc_connections(&fx.env).unwrap();
         assert!(connected_site::for_host(&fx.env, "wc:stale").unwrap().is_empty());
         assert_eq!(fx.connected().len(), 1, "the live session keeps its connection");
+    }
+
+    /// A loopback `ws://` relay that accepts any number of connections and
+    /// reports each upgrade request's URI.
+    fn uri_recording_relay() -> (String, std::sync::mpsc::Receiver<String>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let tx = tx.clone();
+                std::thread::spawn(move || {
+                    let ws = tungstenite::accept_hdr(stream, |req: &tungstenite::handshake::server::Request, resp| {
+                        let _ = tx.send(req.uri().to_string());
+                        Ok(resp)
+                    });
+                    if let Ok(mut ws) = ws {
+                        while ws.read().is_ok() {}
+                    }
+                });
+            }
+        });
+        (format!("ws://{addr}"), rx)
+    }
+
+    fn auth_iss(uri: &str) -> String {
+        use base64::Engine;
+        let auth = uri.split_once('?').unwrap().1.split('&').find_map(|kv| kv.strip_prefix("auth=")).expect("auth");
+        let payload = auth.split('.').nth(1).unwrap();
+        let claims: Value =
+            serde_json::from_slice(&base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(payload).unwrap()).unwrap();
+        claims["iss"].as_str().unwrap().to_owned()
+    }
+
+    #[test]
+    fn start_authenticates_with_a_stable_rotatable_client_id() {
+        let env = Arc::new(Env::init_memory().unwrap());
+        super::super::init_models(&env).unwrap();
+        let (relay, uris) = uri_recording_relay();
+        let wait = || uris.recv_timeout(Duration::from_secs(10)).expect("relay saw a connection");
+
+        // Neither a project id nor a relay URL: the public relay needs one.
+        assert_eq!(start(&env, &json!({})).unwrap_err().code, 400);
+        // Malformed inputs are refused before any connection.
+        assert_eq!(start(&env, &json!({ "RelayUrl": "https://x" })).unwrap_err().code, 400);
+        assert_eq!(start(&env, &json!({ "RelayUrl": relay, "ProjectId": "a b" })).unwrap_err().code, 400);
+
+        // ProjectId (Dart sends `ProjectID`): projectId + auth JWT on the URL.
+        let r = start(&env, &json!({ "RelayUrl": relay, "ProjectID": "proj1" })).unwrap();
+        let id1 = r["clientId"].as_str().unwrap().to_owned();
+        assert!(id1.starts_with("did:key:z6Mk"), "{id1}");
+        assert_eq!(r["relayUrl"], relay);
+        let uri = wait();
+        assert!(uri.contains("projectId=proj1&auth="), "{uri}");
+        assert_eq!(auth_iss(&uri), id1);
+        assert_eq!(start(&env, &json!({ "RelayUrl": relay, "ProjectId": "proj1" })).unwrap_err().code, 400, "already started");
+        env.wc_stop();
+
+        // The client key persists: the same id on the next connection.
+        let r = start(&env, &json!({ "RelayUrl": relay, "ProjectId": "proj1" })).unwrap();
+        assert_eq!(r["clientId"], id1.as_str());
+        assert_eq!(auth_iss(&wait()), id1);
+        env.wc_stop();
+
+        // Rotation gives a new id, which then persists in turn.
+        let r = start(&env, &json!({ "RelayUrl": relay, "ProjectId": "proj1", "RotateClientId": true })).unwrap();
+        let id2 = r["clientId"].as_str().unwrap().to_owned();
+        assert_ne!(id2, id1);
+        assert_eq!(auth_iss(&wait()), id2);
+        env.wc_stop();
+        assert_eq!(crate::walletconnect::relay_client_id(&crate::wcmanager::relay_client_key(&env).unwrap()), id2);
+
+        // No project id: the URL is dialled bare (local/test relays), no client id.
+        let r = start(&env, &json!({ "RelayUrl": relay })).unwrap();
+        assert!(r["clientId"].is_null());
+        let uri = wait();
+        assert!(!uri.contains("auth=") && !uri.contains("projectId="), "{uri}");
+        env.wc_stop();
     }
 }

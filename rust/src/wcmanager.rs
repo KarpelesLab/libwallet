@@ -641,6 +641,41 @@ pub fn claimed_peer(env: &Env, origin: &str) -> Option<serde_json::Value> {
     }))
 }
 
+/// `KvConfig` key of the relay client key: the 32-byte Ed25519 seed whose
+/// `did:key` is this wallet's client id on the WalletConnect relay.
+pub const RELAY_CLIENT_KEY_CONFIG: &str = "wc_relay_client_key";
+
+/// The relay client key, generated on first use and persisted in the config
+/// store so the relay sees one stable client id (it keys the wallet's offline
+/// mailbox on it).
+///
+/// That id is linkable: every connection this wallet makes, with any project
+/// id and for any dApp, presents the same `did:key` to the relay operator.
+/// [`rotate_relay_client_key`] replaces it (`WalletConnect:start
+/// {RotateClientId: true}`); messages the relay was holding for the old id
+/// are then not delivered. The seed is stored like the rest of `KvConfig`
+/// (not under the vault): it authenticates to the relay only and controls no
+/// funds.
+pub fn relay_client_key(env: &Env) -> Result<purecrypto::ec::ed25519::Ed25519PrivateKey> {
+    if let Some(raw) = env.config_get(RELAY_CLIENT_KEY_CONFIG)? {
+        if let Ok(seed) = <[u8; 32]>::try_from(raw.as_slice()) {
+            return Ok(purecrypto::ec::ed25519::Ed25519PrivateKey::from_bytes(seed));
+        }
+    }
+    rotate_relay_client_key(env)
+}
+
+/// Generate and persist a new relay client key, replacing the old one (a new,
+/// unlinkable relay client id from the next connection on).
+pub fn rotate_relay_client_key(env: &Env) -> Result<purecrypto::ec::ed25519::Ed25519PrivateKey> {
+    let key = purecrypto::ec::ed25519::Ed25519PrivateKey::generate(&mut purecrypto::rng::OsRng);
+    let mut seed = key.to_bytes();
+    let stored = env.config_set(RELAY_CLIENT_KEY_CONFIG, &seed);
+    seed.fill(0);
+    stored?;
+    Ok(key)
+}
+
 /// The current Unix time in seconds (session / pairing expiry checks).
 fn now_unix() -> i64 {
     std::time::SystemTime::now()
