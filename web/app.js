@@ -1156,9 +1156,23 @@ async function onSendSubmit() {
 // (derived via biometric/password), or the single seed key for a walletcore
 // mnemonic wallet (session.wcKey unlocks its one sealed share). This is the ONLY
 // difference between the two wallet types on the send path.
-function validateSendAddress(chain, to) {
-  if (chain === 'evm' && !/^0x[0-9a-fA-F]{40}$/.test(to)) throw new Error('That is not a valid EVM address.');
+// EVM: the core's Address:validate, the EIP-55 rule every EVM signer applies.
+// A mixed-case address with a wrong checksum (a mistyped or altered character)
+// is refused here; an all-lowercase/uppercase one carries no checksum and comes
+// back with a warning for the confirm sheet. Returns that check (EVM) or null.
+async function validateSendAddress(chain, to) {
+  if (chain === 'evm') {
+    if (!/^0x[0-9a-fA-F]{40}$/.test(to)) throw new Error('That is not a valid EVM address.');
+    const check = await backendRequest('Address:validate', 'POST', { Address: to, Chain: 'evm' });
+    if (!check.valid) {
+      throw new Error(/checksum/i.test(check.error || '')
+        ? 'This address has a bad checksum: a character was mistyped or altered. Copy it again from the source and check it.'
+        : 'That is not a valid EVM address.');
+    }
+    return check;
+  }
   if (chain === 'solana' && !/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(to)) throw new Error('That is not a valid Solana address.');
+  return null;
 }
 
 // Load per-chain block-explorer bases from the Network model (no explorer URLs
@@ -1191,7 +1205,7 @@ async function signingKeys(wallet) {
 // UTXO discovery (Bitcoin) all happen in Rust. Agnostic to committee vs.
 // walletcore. Preview is a best-effort Transaction:simulate.
 async function prepareSend(chain, to, amount) {
-  validateSendAddress(chain, to);
+  const addrCheck = await validateSendAddress(chain, to);
   const acct = session.accounts?.[chain];
   if (!acct) throw new Error(session.hw ? `Add a ${CHAIN_META[chain].name} account from your device first (Hardware tab).` : `No account for ${chain}.`);
   const base = toBaseUnits(amount, DECIMALS[chain]);
@@ -1205,6 +1219,7 @@ async function prepareSend(chain, to, amount) {
     ['To', short(to, 12, 10)],
     ['Network fee', 'computed at send'],
   ];
+  if (addrCheck?.warning) rows.push(['⚠ Address', 'No checksum (all lower/upper case): a typo cannot be detected. Double-check it.']);
   // Best-effort preview (revert check + gas estimate). EVM simulates from the
   // call; Solana/Bitcoin need a built tx so their preview is skipped here.
   if (chain === 'evm') {
