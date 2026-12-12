@@ -18,6 +18,13 @@ Each of these is a small amount of code; skipping any of them breaks a
 piece of the protocol (dApp hangs, wallet discovery fails, chain-switch
 is invisible, etc.), so treat them as non-optional.
 
+> **Security.** A dApp browser is where most wallet attacks happen. Build
+> it to Coinspect's [Wallet Security Framework](https://github.com/coinspect/wallet-security-framework)
+> and test it with their testing dApp ([wsf.tools](https://wsf.tools))
+> before shipping. [`docs/wallet-security-framework.md`](../../docs/wallet-security-framework.md)
+> lists what libwallet enforces, what your connect and signing sheets must
+> show, the known gaps, and how to run the testing dApp in your WebView.
+
 ## Architecture in one diagram
 
 ```

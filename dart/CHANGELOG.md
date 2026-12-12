@@ -1,5 +1,14 @@
 ## Unreleased
 
+- **Docs: Wallet Security Framework.** New
+  `docs/wallet-security-framework.md` maps every Coinspect Wallet Security
+  Framework control (WSC) and Wallet Security Ranking / Benchmark check
+  (WSR/WSB) to what libwallet enforces, what it provides for the app's UI,
+  and what the app must do itself, with an implementor checklist, the known
+  gaps, and how to run Coinspect's testing dApp (wsf.tools) against a
+  libwallet WebView. Every implementor is advised to follow the framework and
+  test with that tool before shipping; linked from the README and the WebView
+  guide.
 - **KeyTool (`client.keyTool`, `KeyToolApi`).** A memory-only key
   workbench: open a session, import raw private keys (every format
   `inspectPrivateKey` reads; ambiguous inputs are refused with their

@@ -102,6 +102,10 @@ final wallets = await client.wallets.list();
 
 The Dart package's build hook downloads the matching native binary from the GitHub Release for the target platform at install time — no Rust toolchain needed for consumers.
 
+## Security: follow the Wallet Security Framework
+
+**Every app built on libwallet should follow Coinspect's [Wallet Security Framework](https://github.com/coinspect/wallet-security-framework) and be run through their [wallet security testing dApp](https://wsf.tools) before it ships.** libwallet enforces per-origin dApp permissions, user approval for every privileged request, chain-id and EIP-55 checks, refusing `eth_sign`, and key sealing; the connect and signing dialogs, warnings, lock screens and seed-phrase screens are the app's job. [docs/wallet-security-framework.md](docs/wallet-security-framework.md) maps every check to libwallet or to the app, lists what your app must build, and records the known gaps.
+
 ## Key handling
 
 Every wallet is a 2-of-3 committee: a device share in the Secure Enclave / Keystore, a password share, and a share on Tibane's servers. [docs/key-handling.md](docs/key-handling.md) is the reference for implementors: layout, backups, and what to check and reshare after a restore. Where secrets are stored on each platform is covered in [docs/secret-storage.md](docs/secret-storage.md).

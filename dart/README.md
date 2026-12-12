@@ -4,6 +4,14 @@
 
 Dart client for [libwallet](https://github.com/KarpelesLab/libwallet) — a multi-chain cryptocurrency wallet library with TSS (Threshold Signature Scheme) key management.
 
+> **Security:** every app built on libwallet should follow Coinspect's
+> [Wallet Security Framework](https://github.com/coinspect/wallet-security-framework)
+> and be tested with their [wallet security testing dApp](https://wsf.tools)
+> before it ships. libwallet enforces what a library can (per-origin dApp
+> permissions, approval for every signature, chain-id checks, no `eth_sign`);
+> the dialogs, warnings and lock screens are yours. See
+> [Wallet security](#wallet-security) below.
+
 ## Features
 
 - **Multi-chain support**: EVM chains (Ethereum, Polygon, BNB, etc.), Bitcoin-family chains, and Solana
@@ -106,6 +114,17 @@ See **[`doc/webview_integration.md`](doc/webview_integration.md)** for
 the complete guide — outbound RPC bridge, inbound event relay,
 approval-sheet dispatch, re-injection on navigation, and a full
 minimal working example.
+
+## Wallet security
+
+Follow Coinspect's [Wallet Security Framework](https://github.com/coinspect/wallet-security-framework)
+(WSC controls, WSB/WSR checks) and run your app through
+[wsf.tools](https://wsf.tools) before shipping.
+**[`docs/wallet-security-framework.md`](../docs/wallet-security-framework.md)**
+maps every check to what libwallet enforces and what your app must build
+(connect dialog, signing sheets, simulation, lock, seed-phrase screens), with
+the exact requests to use, the known gaps, and how to run Coinspect's testing
+dApp against a libwallet WebView.
 
 ## Connecting to out-of-app dApps (WalletConnect v2)
 

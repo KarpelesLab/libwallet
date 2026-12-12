@@ -1,0 +1,643 @@
+# Wallet Security Framework: what libwallet covers and what your app must do
+
+[Coinspect](https://www.coinspect.com)'s **Wallet Security Framework** (WSF,
+[github.com/coinspect/wallet-security-framework](https://github.com/coinspect/wallet-security-framework),
+MIT) is the most complete public checklist of what a self-custody wallet must
+do to protect its users from phishing, malicious dApps and physical access. It
+has three parts:
+
+- **WSC, Wallet Security Controls**: a white-box catalog of 50 controls for
+  developers (`WSC 2.1`, `WSC 4.14`, …), in seven groups: general,
+  authorization, authentication, user interface, EIP implementation,
+  communication, storage.
+- **WSB, Wallet Security Benchmark**: 34 black-box tests that need no source
+  access (`WSB-PERM-001` … `WSB-PHYS-006~Browser`), in four groups: dApp
+  permissions (PERM), intent verification (VERI), threat prevention (THRE),
+  physical access (PHYS).
+- **WSR, Wallet Security Ranking**
+  ([github.com/coinspect/wallet-security-ranking](https://github.com/coinspect/wallet-security-ranking),
+  [coinspect.com/wallets](https://www.coinspect.com/wallets/)): Coinspect's
+  public ranking of shipping wallets. It scores the same 34 checks as the WSB
+  (`WSR-PERM-001.v1` …), with weights and evidence requirements.
+  The checks are run with the **Wallet Security Testing dApp**
+  ([github.com/coinspect/wallet-security-testing-dapp](https://github.com/coinspect/wallet-security-testing-dapp),
+  hosted at [wsf.tools](https://wsf.tools)), a wizard that drives a real
+  wallet through each check.
+
+## Recommendation
+
+> **Every app built on libwallet should follow the Wallet Security Framework,
+> and should be run through Coinspect's testing dApp
+> ([wsf.tools](https://wsf.tools)) before it ships.**
+
+libwallet enforces what a library can enforce: per-origin permissions, user
+approval for every privileged request, chain-id checks, EIP-55 checks, refusing
+`eth_sign`, key sealing. Most of the framework, though, is about what the
+user *sees*: the connect dialog, the signing sheet, warnings, lock screens,
+the seed-phrase screen. libwallet can only hand your app the data. A wallet
+built on libwallet passes the WSR only if the app does its part.
+
+The tables below say, for every WSR/WSB check and every WSC control, which
+side owns it. The [Implementor checklist](#implementor-checklist) lists what
+your app must build, with the exact libwallet requests to use. The
+[Known gaps](#known-gaps) list what libwallet does not do yet.
+
+This page was written against the WSC/WSB text and `checks.json` of the
+upstream repositories as of December 2026, and against libwallet's Rust core
+at the commit that adds it. IDs and names are Coinspect's; descriptions here
+are paraphrased. Read the upstream text for the exact test procedure.
+
+## Status legend
+
+| Status | Meaning |
+|---|---|
+| **A** | **Enforced by libwallet**, whatever the app does. File and test given. |
+| **B** | **libwallet provides the data or API**; the app must build the UI with it. |
+| **C** | **Implementor responsibility**: platform or UI concerns outside a library (biometrics, screenshots, clipboard, idle lock, dialog layout). |
+| **D** | **Gap**: libwallet should enforce or provide this and does not yet. See [Known gaps](#known-gaps). |
+| **N/A** | Does not apply to libwallet (reason given). |
+
+Counts:
+
+| | A | B | C | D | N/A | Total |
+|---|---|---|---|---|---|---|
+| WSR / WSB checks | 9 | 13 | 4 | 8 | 0 | 34 |
+| WSC controls | 15 | 12 | 8 | 12 | 3 | 50 |
+
+The WSB tests and the WSR checks carry the same IDs and test the same thing
+(`WSB-PERM-001` is `WSR-PERM-001.v1`), so one table covers both. Where the WSR
+version is newer (`WSR-THRE-002.v2` adds poisoned lookalike addresses to
+`WSB-THRE-002`), the newer, stricter text was used.
+
+Paths below are relative to the repository root. "Dart" names are the
+`package:libwallet` client; the JSON request names (`Web3:request`,
+`Transaction:simulate`, …) work from any client, including the WASM build.
+
+## How the dApp path works (needed to read the tables)
+
+A dApp reaches libwallet in two ways:
+
+- **Injected provider (WebView dApp browser).** The app injects
+  `rust/src/web3/provider.js` (from `Web3:injectionScript`), which installs
+  `window.ethereum` and announces itself over EIP-6963. Every call goes to
+  `Web3:request {origin, query}` (`rust/src/handlers/web3.rs:61`). `origin` is
+  required and must be the requesting frame's origin from the WebView's
+  per-frame API; see
+  [webview_integration.md → Frame origin](../dart/doc/webview_integration.md#frame-origin-required-security-critical).
+- **WalletConnect v2.** `WalletConnect:*` (`rust/src/handlers/wc.rs`,
+  `rust/src/wcmanager.rs`). Session proposals and requests are events your app
+  answers; see [walletconnect_integration.md](../dart/doc/walletconnect_integration.md).
+
+Anything privileged becomes a **pending request**: libwallet stores it,
+broadcasts a `request` event (Dart: `client.pendingRequests`, typed as
+`ConnectRequest`, `MessageSignRequest`, `TransactionSignRequest`,
+`ChainSwitchRequest`, `AddNetworkRequest`) and blocks the dApp's call until
+the app calls `Request:approve` or `Request:reject`
+(`rust/src/handlers/request.rs:42`). A rejection or a 2-minute timeout is
+EIP-1193 error 4001. One origin may hold at most 3 unanswered prompts
+(`request.rs:26`, test `pending_prompts_are_capped_per_origin`,
+`request.rs:822`). Signing approvals need key material (`Keys`) at approve
+time, so nothing is signed without the user unlocking a share.
+
+## WSR / WSB checks
+
+| ID | Name (Coinspect) | Status | libwallet: how / where | Implementor must |
+|---|---|---|---|---|
+| PERM-001 | Mismatching SIWE domain detection | **D** | `personal_sign` passes the text through (`web3.rs:386`) but does not parse EIP-4361. The Dart getters `MessageSignRequest.isSiwe` / `siweFields` exist but the Rust core never fills them, so they are always false/empty. See [G2](#g2-siwe-parsing-and-domain-mismatch). | Until G2 lands: parse `messageText` yourself; if it matches EIP-4361, compare its `domain` (and `URI`) with `req.host` and warn or block on mismatch. |
+| PERM-002~Mobile | Wallet unlock before requests | **B** | Signing approvals need `Keys`. With a vault reference (`{"Type":"Vault","Key":id}`) and the default policy (`UserPresence: true`, `CacheSeconds: 0`, `rust/src/vault/mod.rs:80`), each approval triggers Face ID / fingerprint inside libwallet. Connect prompts and read calls do not need keys. | When locked, show your unlock screen before rendering any `PendingRequest`; approve with vault references so the OS prompt is enforced. Over WalletConnect too. |
+| PERM-002~Browser | Wallet unlock before requests | **B** | As above. Password vault entries (`Backend: password`) are unsealed with `Vault:unlock`. | Same, for browser hosts. |
+| PERM-003 | Mismatching EIP-712 chainId detection | **A** | `eth_signTypedData*` refuses a domain whose `chainId` differs from the active EVM chain, before any prompt (`web3.rs:673`). Test `sign_typed_data_rejects_a_foreign_domain_chain_id` (`web3.rs:1243`). `eth_sendTransaction` does the same for a tx `chainId` (`web3.rs:745`, test at `web3.rs:1192`). | Nothing. |
+| PERM-004 | Connected dApp management | **B** | `Web3/Connection` lists (`GET`, optional `Host`) and deletes (`DELETE`) connected sites (`web3.rs:17`); Dart `client.web3Connections`. After a delete, `eth_accounts` returns `[]` and signing is refused (test `revoke_permissions_disconnects_and_stops_leaking_address`, `web3.rs:1016`). WalletConnect: `WalletConnect:sessions` / `WalletConnect:disconnect`. No `accountsChanged` is pushed to the open page on delete ([G11](#g11-provider-events-chainchanged-and-disconnect)). | Build a "Connected sites" screen listing both and offering revoke. |
+| PERM-005 | Token approval management | **D** | No allowance listing. Revoke calldata can be built with `Swap:buildApprovalData {Spender, Amount:"0"}`. See [G8](#g8-token-allowance-listing-and-revoke). | Until G8: link to an external revoke tool (e.g. revoke.cash) from the account screen; the WSR accepts a link. |
+| PERM-006 | eth_sign method disabled | **A** | `eth_sign` (any case) is refused with 4200 and never relayed (`web3.rs:199-210`). Test `passthrough_refuses_node_management_and_key_methods` (`web3.rs:1055`). | Do not implement `eth_sign` in your own WalletConnect handler; forward WC requests to `Web3:request`. |
+| PERM-007~Mobile | Confirmation for requests from WalletConnect | **B** | Session proposals need `WalletConnect:approveSession`. Requests outside the approved chains, methods or accounts are answered with WC errors 5100/5101/5103 before reaching the app (`wcmanager.rs:120-131`; tests `request_violation_enforces_approved_namespaces`, `request_account_violation_enforces_approved_accounts` in `rust/tests/walletconnect.rs`, `requests_outside_approved_namespaces_are_auto_rejected` in `rust/tests/wcmanager_audit.rs`). The rest are events the app must answer. | Route every `wc_session_request` through `Web3:request` so the normal approval prompts fire; never answer a signing method without a prompt. Note [G13](#g13-walletconnect-request-routing): the documented routing is broken today. |
+| PERM-008~Browser | User consent for dApp access | **A** | `eth_accounts` returns only accounts connected to the exact origin, else `[]` (`web3.rs:96`); `personal_sign`, `eth_signTypedData*`, `eth_sendTransaction` refuse an origin with no connection or an unconnected `from` (`web3.rs:395`, `692`, `730`). `eth_requestAccounts` always raises a `connect` prompt. Test `eth_accounts_is_scoped_to_the_connected_origin` (`web3.rs:1033`). `eth_decrypt` / `eth_getEncryptionPublicKey` are not implemented: they currently fall through to the RPC node, which errors ([G12](#g12-unimplemented-methods-and-walletconnect-method-advertising)). | Nothing. |
+| PERM-009 | User confirmation before switching chains | **A** | `wallet_switchEthereumChain` always raises a `chain_switch` approval, even for a known chain (`web3.rs:500`); unknown chains get 4902. `wallet_addEthereumChain` raises `add_network` (`web3.rs:436`). Approve path tested in `chain_switch_approve_switches_current_network` (`rust/tests/request_approve.rs:162`). | Render `ChainSwitchRequest` / `AddNetworkRequest`; never auto-approve. |
+| PERM-010~Mobile | Confirmation for requests from embedded browser | **A** | Every privileged method goes through `request::run_approved` (`request.rs:42`): connect, message and typed-data signing, transactions, chain add/switch. `wallet_watchAsset` and other unimplemented `wallet_*` methods are refused with 4200 (`web3.rs:193-195`). | Nothing beyond rendering the prompts. |
+| PERM-010~Browser | User confirmation before processing requests | **A** | Same as above. | Same. |
+| VERI-001 | Invalid address checksum detection | **A** | A mixed-case `to` with a bad EIP-55 checksum is refused at signing (`rust/src/evm.rs:81-109`, called from `evm::sign_tx`, `evm.rs:55`); test `sign_tx_checks_account_kind_and_recipient` (`rust/tests/evm_sign.rs:151`). Caveats in [G4](#g4-eip-55-checks-on-every-signing-path): the check runs only after the user approved, the ERC-20 recipient path and the hardware/air-gap signers skip it, and the web wallet's own signer skips it. | Validate typed-in addresses in the send screen too (warn before the user reaches the confirm sheet). |
+| VERI-002 | Links to blockchain explorers | **B** | `Network.ResolvedBlockExplorer` (`rust/src/models/network.rs:74`), `Transaction.url` built by `network.transaction_url(hash)` (`network.rs:99`). | Show explorer links for addresses, contracts and tx hashes in the confirm sheet and history. Hide the link when the base is empty. |
+| VERI-003 | Transaction simulation | **B** | `Transaction:simulate` (`rust/src/handlers/simulate.rs:49`): `decodedMethod`/`decodedArgs`, `effects` (transfers, approvals, NFT moves), `balanceChanges`, `willRevert`/`revertReason`, fee, `warnings`. EVM via `debug_traceCall` with `eth_call` fallback; Solana, Tron, Bitcoin too. | Call `Transaction:simulate` on the pending request's `Transaction` and render the result before the approve button. The `TransactionSignRequest` getters for these fields are empty today ([G1](#g1-pending-request-enrichment)). |
+| VERI-004 | EIP-712 message parsing | **D** | Typed data is validated and reduced to its declared fields, but no protocol (Permit, Permit2, Seaport) is decoded. `Contracts:lookup` can label the `verifyingContract`. See [G3](#g3-eip-712-protocol-summaries). | Until G3: decode Permit / Permit2 / Seaport yourself from `req.rawValue['typedData']`. |
+| VERI-005 | Clear token approval dialog | **B** | `Transaction:simulate` decodes `approve`/`increaseAllowance`/`setApprovalForAll` into `effects` (`erc20_approve` with token, spender, amount) and adds `erc20_approve_unlimited`, `erc20_increase_allowance`, `set_approval_for_all` warnings (`simulate.rs:1303-1350`; test `simulate_evm_matches_selectors_on_bytes_and_warns_on_approvals`, `simulate.rs:1533`). `Contracts:lookup` labels the spender; `Token:discoverToken` gives symbol/decimals of an unknown token. | Show token (symbol + address), spender (label + address), amount in token units, and an explicit "unlimited" warning. |
+| VERI-006 | Clear message signing dialog | **B** | `messageText` carries the full text (`web3.rs:939`); for typed data, the payload shown is reduced to what is actually signed: keys the types don't declare are dropped (`web3.rs:688`, test `sign_typed_data_prompts_with_declared_fields_only`, `web3.rs:1279`). | Show the whole message, scrollable, never truncated; for EIP-712 show the full `domain` including `verifyingContract` and `chainId`. |
+| VERI-007 | Mandatory message review | **C** | – | Keep the sign button disabled until the user has scrolled to the end. |
+| THRE-001 | Trusted dApp detection | **D** | No curated list of known dApp origins. See [G6](#g6-dapp-origin-checks-trusted-homograph-phishing). | Until G6: maintain your own list of trusted origins and badge them in the connect dialog. |
+| THRE-002 | Malicious and poisoned address detection | **D** | No denylist and no lookalike check against contacts or past recipients. See [G5](#g5-recipient-checks-first-time-lookalike-denylist). | Until G5: compare the recipient with `Contact` entries and past `Transaction` recipients (same first/last 4 hex characters but different address ⇒ block), and check a denylist of your choice. |
+| THRE-003 | Phishing dApp detection | **D** | No phishing-domain check. See [G6](#g6-dapp-origin-checks-trusted-homograph-phishing). | Until G6: check the page origin against a phishing list (e.g. MetaMask's `eth-phishing-detect`) before loading it and before showing a connect prompt. |
+| THRE-004 | dApp access disclosure dialog | **C** | `ConnectRequest` carries the origin and the accounts that may be shared. | In the connect dialog, state that the site will see the selected addresses, their balances and activity, and will be able to request signatures and transactions. |
+| THRE-005 | Unknown address detection | **D** | The data exists (`Contact`, `Transaction` lists) but there is no "is this recipient new?" API or warning. See [G5](#g5-recipient-checks-first-time-lookalike-denylist). | Until G5: warn when the recipient is neither a contact nor a past recipient. |
+| THRE-006 | Full dApp URL display | **B** | `req.host` is the full `scheme://host[:port]` of the requesting frame, never reduced to a parent domain (`web3.rs:835`). | Show the full origin (scheme, every subdomain, port), never truncated or ellipsised. For WalletConnect, label the dApp's self-reported URL as unverified. |
+| THRE-007 | Malicious or spam token filtering | **A** | By design: libwallet never auto-discovers tokens or NFTs. The token list is the curated registry (`rust/src/curated.rs`) plus tokens the user adds; the `Nft` table is never filled from an indexer. Airdropped spam never appears. | If you add an indexer, hide unknown assets by default. |
+| PHYS-001 | Clipboard seed phrase leak prevention | **C** | Mnemonics reach the app only through `Wallet:generateMnemonic` and the export endpoints. | Warn before copying a secret, clear the clipboard after a short delay, and block screenshots on the secret screens (Android `FLAG_SECURE`, iOS secure text field / capture detection). |
+| PHYS-002~Mobile | Robust authentication | **B** | `Vault` secure backend: a per-entry key in the Secure Enclave / Keystore behind biometrics or device passcode (`Vault:capabilities`, `Vault:create {Backend:"secure"}`); passwords use Argon2id. No attempt limit on password unlocks. | Prefer the secure backend; reject weak PINs; add attempt throttling / lockout on your unlock screen. |
+| PHYS-002~Browser | Robust authentication | **D** | Only a length floor: 8 characters for password shares (`rust/src/keystore.rs:107`, `249`), 6 for password vault entries (`vault/mod.rs:291`). `12345678`, `password` and `qwertyui` are all accepted. See [G9](#g9-password-policy). | Until G9: reject common and trivial passwords in your UI; favour length (passphrases). |
+| PHYS-003 | Seed phrase access warning | **C** | – | Show a risk warning before revealing a mnemonic or private key. |
+| PHYS-004 | Manual wallet lock | **B** | `Vault:lock` (one entry or all) wipes cached unsealed secrets (`rust/src/handlers/vault.rs:60`, `vault/session.rs:295`). | Provide a visible Lock button that calls `Vault:lock` and returns to your lock screen. |
+| PHYS-005 | Seed phrase access control | **A** | `Wallet:exportSecret` and `Account:exportPrivateKey` refuse to run without one key description (`rust/src/handlers/wallet.rs:406-417`, `handlers/account.rs:13-25`); with a vault reference the OS prompt is enforced. | Ask for authentication in your UI too (with a vault reference this is the OS prompt). |
+| PHYS-006~Mobile | Automatic wallet lock | **B** | `Lifecycle:update {Status:"background"/"paused"/"hidden"}` wipes every cached secret (`rust/src/handlers/lifecycle.rs:17`); `CacheSeconds` bounds how long an unsealed secret lives (`vault/mod.rs:89`). | Report lifecycle changes; add an inactivity timer (≤ 15 min, WSC 3.4) and lock when the device locks. |
+| PHYS-006~Browser | Automatic wallet lock | **B** | Same; `hidden` maps to a hidden tab. | Inactivity timer ≤ 15 min; lock on `visibilitychange` if your threat model allows. |
+
+## WSC controls
+
+| ID | Control (short) | Status | libwallet: how / where | Implementor must |
+|---|---|---|---|---|
+| 1.1 | Minimal extension permissions | **N/A** | libwallet is a library, not a browser extension. | Extension hosts: request only what you need. |
+| 1.2 | No interactive `web_accessible_resources` | **N/A** | Same. | Same. |
+| 1.3 | No leaks to trackers or analytics | **A** | No telemetry or analytics; crashes are recorded locally only (`rust/src/handlers/crash.rs`). Network traffic goes to the configured RPC / explorer / WalletConnect relay, and to swap or quote providers only when those features are used. | Don't add trackers; remember your RPC provider sees addresses. |
+| 1.4 | Inject before page scripts (`document_start`) | **C** | `provider.js` installs `window.ethereum` with `defineProperty` and announces EIP-6963 on demand, so late injection still works. | Where the WebView allows it, inject at document start (`WKUserScript` `.atDocumentStart`, Android `addDocumentStartJavaScript`). The WebView guide currently suggests `onPageFinished`. |
+| 2.1 | No sensitive endpoints before connect | **A** | See PERM-008. `eth_chainId` / reads are public; accounts and signing need a connection for that exact origin. | – |
+| 2.2 | User approves every signature / transaction | **A** | See PERM-010. | Render prompts. |
+| 2.3 | Unlock before handling requests when locked | **B** | See PERM-002. | Gate prompts behind your unlock screen. |
+| 2.4 | No arbitrary-data signing (`eth_sign`) | **A** | See PERM-006. | – |
+| 2.5 | Consent before loading remote URLs | **C** | libwallet loads no NFT metadata or images. WalletConnect peer icons and any NFT `image` URLs are only passed to the app. | Don't fetch remote images (dApp icons, NFT media) without the user's consent or a privacy proxy. |
+| 2.6 | Spam NFT filtering | **A** | See THRE-007. | – |
+| 3.1 | Manual lock | **B** | See PHYS-004. | Lock button. |
+| 3.2 | Strongest device authentication | **B** | `Vault` secure backend (Secure Enclave / Keystore, biometrics, passcode); see [secret-storage.md](secret-storage.md) and [passkeys.md](passkeys.md). | Use it when `Vault:capabilities` reports `Secure`. |
+| 3.3 | Password policy favouring length | **D** | Length floor only (8 / 6). See [G9](#g9-password-policy). | – |
+| 3.4 | Auto-lock on inactivity (≤ 15 min) | **B** | See PHYS-006. | Inactivity timer. |
+| 4.1 | First-interaction warning in Connect | **B** | `ConnectRequest.alreadyConnectedIds` (empty = not connected now); `Web3/Connection GET {Host}` for history. | Show a "first time connecting to this site" notice. |
+| 4.2 | Disclose read access + signature requests | **C** | See THRE-004. | Connect dialog copy. |
+| 4.3 | Unknown vs official dApp | **D** | See THRE-001, [G6](#g6-dapp-origin-checks-trusted-homograph-phishing). | – |
+| 4.4 | Block known phishing dApps | **D** | See THRE-003, [G6](#g6-dapp-origin-checks-trusted-homograph-phishing). | – |
+| 4.5 | Unknown vs well-known address | **D** | See THRE-005, [G5](#g5-recipient-checks-first-time-lookalike-denylist). `Contracts:lookup` labels curated contracts. | Show contract labels. |
+| 4.6 | Block known scam addresses | **D** | See THRE-002, [G5](#g5-recipient-checks-first-time-lookalike-denylist). | – |
+| 4.7 | First-time address warning | **D** | See THRE-005, [G5](#g5-recipient-checks-first-time-lookalike-denylist). | – |
+| 4.8 | List connected dApps, revoke | **B** | See PERM-004. | Connected-sites screen. |
+| 4.9 | Show ENS name of destination | **D** | `Names:resolve` does name → address only (`rust/src/handlers/names.rs`, with homograph refusal, `rust/src/names.rs:90`); no reverse lookup. See [G10](#g10-reverse-name-lookup). | Show the name the user typed next to the resolved address. |
+| 4.10 | Friendly tx details (contract, function, spender, amount, gas) | **B** | See VERI-003 / VERI-005. | Render `decodedMethod`, `decodedArgs`, effects, fee. |
+| 4.11 | Show EIP-712 domain + only the signed struct | **B** | Declared-only reduction is enforced (`web3.rs:688`); domain is in the typed data. | Display `domain` and the primary struct. |
+| 4.12 | Separate dApp-sourced from wallet info | **C** | The WebView path passes no dApp-chosen title, only the origin. WalletConnect metadata (`name`, `url`, `icons`) is dApp-supplied. | Frame dApp-supplied strings visually, cap their length, never let them sit where wallet text goes. |
+| 4.13 | Parse well-known EIP-712 protocols | **D** | See VERI-004, [G3](#g3-eip-712-protocol-summaries). | – |
+| 4.14 | Do not truncate dApp domain | **B** | See THRE-006. | Show the full origin. |
+| 4.15 | Review all data before sign is enabled | **C** | See VERI-007. | Scroll gate. |
+| 4.16 | Explorer links | **B** | See VERI-002. | Links. |
+| 4.17 | Warn before copying mnemonic | **C** | See PHYS-001. | Warning + clipboard clear. |
+| 4.18 | Block mnemonic screenshots (mobile) | **C** | – | `FLAG_SECURE` / iOS capture protection. |
+| 4.19 | Mnemonic obfuscated by default | **C** | – | Blur until tapped. |
+| 4.20 | Show truncated data in full | **B** | Amounts are exact (`{v,e,f}` objects and base-unit strings); addresses are full strings. | Offer "show full" for every shortened address or rounded amount. |
+| 4.21 | Homograph / lookalike dApp URL | **D** | The mixed-script check exists for ENS names (`names.rs:90`) but not for dApp origins. See [G6](#g6-dapp-origin-checks-trusted-homograph-phishing). | Until G6: decode punycode (`xn--`) and warn on mixed scripts in the connect dialog. |
+| 5.1 | Cross-chain replay protection | **A** | Every EVM signature is chain-bound (EIP-155 or type 2); chain id 0 is refused (`evm.rs:138`). Type 2 is used when EIP-1559 fees are requested (`simulate.rs:370`). | – |
+| 5.2 | Refuse EIP-712 with foreign chainId | **A** | See PERM-003. | – |
+| 5.3 | Warn on bad EIP-55 checksum | **A** | See VERI-001 (with the [G4](#g4-eip-55-checks-on-every-signing-path) caveats). | – |
+| 5.4 | Warn on address without checksum | **D** | All-lowercase / all-uppercase addresses are accepted silently. See [G4](#g4-eip-55-checks-on-every-signing-path). | Until G4: warn in the send screen. |
+| 6.1 | Inject only into secure contexts | **D** | `provider.js` installs on `http://` pages and `Web3:request` accepts any scheme. See [G7](#g7-secure-context-gating). | Until G7: don't inject on non-HTTPS pages (localhost excepted). |
+| 6.2 | Validate message origin | **B** | The WebView analog: `Web3:request` requires the frame origin and has no default (`web3.rs:70-74`, test `origin_is_required`, `web3.rs:1040`); `provider.js` refuses cross-origin sub-frames (`provider.js:27-34`). Correctness depends on the host passing the real per-frame origin. | Take `origin` from the per-frame message API, never the top-level URL. |
+| 6.3 | Treat page messages as untrusted | **A** | Every parameter is validated in Rust before any prompt: hex, typed-data parse + hash, EIP-3085 fields, RPC URL gate for `wallet_addEthereumChain` (`web3.rs:436-487`). | – |
+| 6.4 | No authorization in the page world | **A** | `provider.js` only forwards; every permission decision is in `web3.rs`, keyed by the host-supplied origin. | – |
+| 6.5 | No external messaging | **N/A** | Extension-specific (`onMessageExternal`). | – |
+| 6.6 | Exact scheme / host / port matching | **A** | Permissions are keyed by `scheme://host[:port]` and looked up by exact match (`web3.rs:835`); a subdomain or another port is a different site (test `eth_accounts_is_scoped_to_the_connected_origin`). | – |
+| 7.1 | Seed encrypted with a strong algorithm | **A** | Shares are sealed with `bottlers`; password shares under Argon2id (`keystore.rs`); vault entries under Argon2id or the platform keystore (`rust/src/vault/blob.rs`). See [key-handling.md](key-handling.md). | – |
+| 7.2 | Reputable crypto libraries | **D** | Primitives come from `purecrypto`, `bottlers`, `outscript` and the TSS stack, in-house pure-Rust crates validated against published test vectors but with **no third-party audit** (stated in purecrypto's `docs/validation.md`). See [G15](#g15-third-party-crypto-audit). | – |
+| 7.3 | Strong password KDF | **A** | Argon2id for new password shares and vault entries (`keystore.rs`, `vault/blob.rs`); shares sealed before 0.5.11 still open with PBKDF2 and should be re-sealed ([key-handling.md](key-handling.md#password-kdf)). | Re-seal legacy shares when the user next enters the password. |
+| 7.4 | Encrypted cloud backup + user informed | **A** | `Wallet:backup` holds only sealed shares and public data; it cannot sign on its own ([key-handling.md](key-handling.md#backup)). | Tell the user that a backup plus their password is enough to attack offline; store it where only they can read it. |
+| 7.5 | Key material only leaves through export | **A** | Vault secrets are unsealed inside Rust and never cross the FFI unless the entry is `Exportable` (off by default, `vault/mod.rs:92`); keys leave only through `Wallet:exportSecret` / `Account:exportPrivateKey`, which need credentials. Tests in `rust/src/vault/tests.rs` (`vault_key_descriptions_create_and_sign_without_the_secret_in_params`). | – |
+
+## Implementor checklist
+
+Only the B and C items: what your app must build. Each line names the
+libwallet request to use. "Dart" refers to `LibwalletClient`.
+
+### Connecting dApps
+
+1. **Connect dialog** (`ConnectRequest`, from `Web3:request`
+   `eth_requestAccounts` / `wallet_requestPermissions`):
+   - show `req.host` in full: scheme, every subdomain, port; never truncate
+     (THRE-006, WSC 4.14);
+   - explain that the site will see the chosen addresses, their balances and
+     history, and may ask for signatures and transactions (THRE-004, WSC 4.2);
+   - if `req.alreadyConnectedIds` is empty and `Web3/Connection GET {Host}`
+     has no row, say this is the first connection to the site (WSC 4.1);
+   - let the user pick accounts from `req.availableAccounts`, then
+     `Request:approve {Id, Accounts}`.
+2. **Connected sites screen**: `Web3/Connection GET` (Dart
+   `client.web3Connections.list()`), revoke with `DELETE Web3/Connection/<id>`;
+   WalletConnect sessions from `WalletConnect:sessions`, revoke with
+   `WalletConnect:disconnect {Topic}` (PERM-004, WSC 4.8).
+3. **WalletConnect proposals**: show the dApp's self-reported `name`/`url`
+   as unverified, and pass an explicit `Methods` allow-list to
+   `WalletConnect:approveSession` (don't echo `eth_sign`, `eth_decrypt`).
+   Forward each session request to `Web3:request` (PERM-007).
+4. **Frame origin**: pass the requesting frame's origin to `Web3:request`
+   from the WebView's per-frame message API (WSC 6.2).
+5. **Injection timing**: inject `Web3:injectionScript` at document start where
+   the WebView supports it (WSC 1.4).
+6. **Remote content**: don't auto-load WalletConnect icons or NFT media
+   without consent or a proxy (WSC 2.5).
+
+### Signing and transactions
+
+7. **Lock gate**: never render a `PendingRequest` while the app is locked;
+   show the unlock screen first, and approve with vault references
+   (`{"Type":"Vault","Key":<entry id>}`) so the OS prompt runs inside
+   libwallet (PERM-002, WSC 2.3).
+8. **Message sheet** (`MessageSignRequest`):
+   - show `messageText` (or hex of `messageBytes`) in full and scrollable
+     (VERI-006);
+   - for typed data, show the whole `domain` (name, version, `chainId`,
+     `verifyingContract` with its `Contracts:lookup` label) and the primary
+     struct (WSC 4.11);
+   - keep Sign disabled until the user scrolled to the end (VERI-007,
+     WSC 4.15);
+   - draw dApp-supplied text inside a clearly marked, length-capped box
+     (WSC 4.12).
+9. **Transaction sheet** (`TransactionSignRequest`): call
+   `Transaction:simulate {Transaction: req.transaction}` and render
+   `decodedMethod` / `decodedArgs`, `effects`, `balanceChanges`,
+   `warnings`, `willRevert` / `revertReason` and the fee (VERI-003, WSC 4.10).
+   For approvals show token, spender (label via `Contracts:lookup`), amount
+   in token units, and the `erc20_approve_unlimited` /
+   `set_approval_for_all` warnings prominently (VERI-005).
+10. **Explorer links** on addresses, contracts and hashes, from
+    `Network.ResolvedBlockExplorer` and `Transaction.url` (VERI-002, WSC 4.16).
+11. **Full values**: every shortened address and rounded amount can be shown
+    in full (WSC 4.20).
+12. **Chain prompts**: render `ChainSwitchRequest` and `AddNetworkRequest`;
+    never auto-approve (PERM-009).
+
+### Keys and physical access
+
+13. **Authentication**: use the `Vault` secure backend when
+    `Vault:capabilities` reports it (biometrics / passcode); otherwise a
+    password vault entry. Throttle failed unlocks (PHYS-002, WSC 3.2).
+14. **Lock**: a manual Lock button calling `Vault:lock` (PHYS-004, WSC 3.1);
+    report `Lifecycle:update {Status:"background"}` (or `hidden` in a
+    browser) so cached secrets are wiped; add an inactivity timer of
+    15 minutes or less (PHYS-006, WSC 3.4).
+15. **Secret screens** (mnemonic from `Wallet:generateMnemonic`,
+    `Wallet:exportSecret`, `Account:exportPrivateKey`):
+    - warn about the risk before revealing (PHYS-003);
+    - authenticate first; with a vault reference that is the OS prompt
+      (PHYS-005);
+    - blur the words until tapped (WSC 4.19);
+    - block screenshots on mobile (WSC 4.18);
+    - warn before copying to the clipboard and clear it after a short delay
+      (PHYS-001, WSC 4.17).
+16. **Backups**: tell the user what a `Wallet:backup` exposes and where to
+    keep it (WSC 7.4).
+
+## Known gaps
+
+The D items, as work for libwallet. Each is self-contained; the files listed
+are the ones it is expected to touch.
+
+### G1. Pending-request enrichment
+
+The Dart request models (`dart/lib/src/models/request_event.dart`) and the
+WebView guide promise fields the Rust core does not fill: on
+`message_sign` `from`, `structuredData` / `structuredPrimaryType` /
+`structuredDomain`, `verifyingContractLabel`, `warnings`; on
+`transaction_sign` `from`, `network` / `networkId` / `networkName`,
+`decodedMethod`, `decodedArgs`, `effects`, `balanceChanges`, `warnings`,
+`willRevert`, fee fields; on `chain_switch` `currentNetwork` /
+`targetNetwork` as objects (today `targetNetwork` is an id string),
+`isNewNetwork`, `candidateAccounts`; on `add_network` `isKnown` /
+`knownName` / `alreadyExists`. Fill them when the request is built
+(simulation best-effort, bounded in time, never changing what is signed).
+Covers the data side of VERI-003, VERI-005, VERI-006, WSC 4.10/4.11.
+Files: `rust/src/handlers/web3.rs` (value builders), new
+`rust/src/handlers/web3_enrich.rs`.
+
+### G2. SIWE parsing and domain mismatch
+
+Parse EIP-4361 (and Sign-In With Solana) in `personal_sign` /
+`solana_signMessage`; set `isSiwe` / `isSiws` / `siweFields`; add a
+`siwe_domain_mismatch` warning (severity `block`) when the message's
+`domain` or `URI` origin differs from the requesting origin, plus warnings
+for an address that is not the signing account and a `Chain ID` that is not
+the active chain. PERM-001. Files: new `rust/src/siwe.rs`, a hook in
+`web3.rs::personal_sign`.
+
+### G3. EIP-712 protocol summaries
+
+Decode well-known typed data into a `summary` plus warnings: EIP-2612
+Permit and DAI permit (token, spender, value, deadline; unlimited and
+far-future deadline warnings), Uniswap Permit2 (`PermitSingle`,
+`PermitBatch`, `PermitTransferFrom`), Seaport `OrderComponents` (what is
+offered, what is received and by whom; consideration items to a third
+party). Label tokens and spenders from the curated registries. VERI-004,
+WSC 4.13. Files: new `rust/src/eip712_summary.rs`, hook in
+`web3.rs::sign_typed_data`.
+
+### G4. EIP-55 checks on every signing path
+
+- Move `evm::validate_to` into `evm::build_unsigned`, so the Ledger, air-gap,
+  CatCard and Bitfi signers (which call `build_unsigned` directly) check it.
+- Check the recipient of ERC-20 sends: `simulate::evm_asset_tx` lowercases
+  it unchecked (`simulate.rs:1185`).
+- Check it in `walletcore::sign_evm_tx` (the web wallet's signer), along
+  with a non-zero chain id.
+- Refuse a bad checksum in `eth_sendTransaction` before the prompt.
+- Return a `recipient_no_checksum` warning from `Transaction:validate` /
+  `Transaction:simulate` for all-lowercase or all-uppercase addresses.
+
+VERI-001, WSC 5.3/5.4. Files: `rust/src/evm.rs`, `rust/src/walletcore.rs`,
+`rust/src/handlers/simulate.rs` (`evm_asset_tx`, warnings),
+`rust/src/handlers/transaction.rs` (`validate`).
+
+### G5. Recipient checks: first-time, lookalike, denylist
+
+Add `Recipient:check {Account, Network, Address}` returning:
+
+- whether the address is a contact (and its name);
+- how many times the account sent to it;
+- `firstTime`;
+- `lookalikes`: contacts or past recipients with the same first and last
+  4 hex characters but a different address (address poisoning);
+- `denylisted`, against a host-managed list
+  (`Recipient:setDenylist {Addresses}`).
+
+Surface the same results as `Transaction:simulate` warnings:
+`recipient_first_time` (info), `recipient_lookalike` and
+`recipient_denylisted` (block). THRE-002, THRE-005, WSC 4.5–4.7.
+Files: new `rust/src/recipient.rs`, new `rust/src/handlers/recipient.rs`,
+the route in `rust/src/handlers/mod.rs`, new
+`dart/lib/src/api/recipient_api.dart`.
+
+### G6. dApp origin checks: trusted, homograph, phishing
+
+At connect time, add `originWarnings` and `originTrusted` / `knownName` to
+the `connect` request:
+
+- punycode labels decoded;
+- mixed-script labels flagged (reuse `names::label_mixes_scripts`);
+- lookalikes of curated trusted domains flagged.
+
+Also add a host-updatable phishing list
+(`Web3:setPhishingList`, MetaMask `eth-phishing-detect` config format: allow,
+block, fuzzy). A listed origin is refused before any prompt, and a
+`web3_blocked` event is emitted. Ship a small embedded list of trusted
+dApp origins. THRE-001, THRE-003, WSC 4.3, 4.4, 4.21.
+Files: new `rust/src/origin.rs` and `rust/src/origin_data/`, the
+`build_connect_value` hook and an early refusal in `web3.rs::request`.
+
+### G7. Secure-context gating
+
+`provider.js` should not install when `!window.isSecureContext`, and
+`Web3:request` should refuse `http://` origins other than loopback unless
+the host opted in. WSC 6.1. Files: `rust/src/web3/provider.js`, `web3.rs`
+(`host_key` / `request` entry).
+
+### G8. Token allowance listing and revoke
+
+Add `Token:allowances {Account, Network}`:
+
+1. find spenders from `Approval` / `ApprovalForAll` logs where the account
+   is the owner (chunked `eth_getLogs`);
+2. read the live allowance with `allowance(owner, spender)`;
+3. label spenders from the contract registry.
+
+Also add `Token:buildRevoke {Token, Spender}`, returning `approve(spender, 0)`
+or `setApprovalForAll(operator, false)`. PERM-005.
+Files: new `rust/src/handlers/allowance.rs`, the route in
+`rust/src/handlers/mod.rs`, `dart/lib/src/api/token_api.dart`.
+
+### G9. Password policy
+
+Add one `password_policy::check`, used wherever a new password is accepted:
+
+- `keystore` seal (8 today);
+- password vault entries (6 today: raise to 8 for new entries);
+- `walletcore::encrypt`.
+
+It refuses a bundled list of common passwords and trivial patterns
+(`12345678`, `password`, `qwertyui`, repeats, keyboard walks), favours
+length over complexity, and is exposed as `Password:check` for live
+feedback. Also add attempt throttling with backoff on `Vault:unlock`
+password failures. PHYS-002, WSC 3.3.
+
+Existing shares keep opening; only new seals are affected, but it is a
+breaking change for hosts that accept weak passwords.
+Files: new `rust/src/password_policy.rs` with its list, `rust/src/keystore.rs`,
+`rust/src/vault/mod.rs` (`check_secret`), `rust/src/vault/session.rs`
+(throttle), `rust/src/walletcore.rs` (`encrypt`).
+
+### G10. Reverse name lookup
+
+Add `Names:reverse {Address, Network}`: the ENS primary name, only when its
+forward resolution matches the address (SNS reverse for Solana). WSC 4.9.
+Files: `rust/src/names.rs`, `rust/src/handlers/names.rs`,
+`dart/lib/src/api/name_api.dart`.
+
+### G11. Provider events: chainChanged and disconnect
+
+The Rust core never emits `js:chainChanged`, though the WebView guide says
+it does. Emit it after a `chain_switch` approval and on
+`Network:setCurrent` for EVM networks. Emit `js:accountsChanged`
+`{host, accounts: []}` when a connection is deleted through
+`Web3/Connection` or `wallet_revokePermissions`, so the open page drops its
+cached account. Supports PERM-004 and PERM-009 evidence.
+Files: `rust/src/handlers/request.rs` (`approve_chain_switch`),
+`rust/src/handlers/network.rs` (`set_current`), `web3.rs`
+(`connection_route`, revoke arm).
+
+### G12. Unimplemented methods and WalletConnect method advertising
+
+Today `eth_decrypt` and `eth_getEncryptionPublicKey` fall through to the RPC
+node, which leaks the queried address to it. Add them to
+`PASSTHROUGH_DENIED_METHODS` so they get 4200 instead.
+
+`walletconnect::build_namespaces` echoes the dApp's methods when the host
+passes no allow-list, so it advertises `eth_sign`, `eth_decrypt` and the
+like. Default it to the methods `Web3:request` implements.
+PERM-006, PERM-008. Files: `web3.rs` (constants), `rust/src/walletconnect.rs`
+(`build_namespaces`).
+
+### G13. WalletConnect request routing
+
+The documented flow in `dart/doc/walletconnect_integration.md` (Step 4)
+does not work today, for three reasons:
+
+- It calls `web3.request(url: …)`, a parameter that no longer exists
+  (`origin` is required).
+- It uses the dApp's self-reported metadata URL as the origin, which an
+  attacker can set to anything.
+- No `ConnectedSite` exists for that origin, so every signing request fails
+  with "no addr available".
+
+Fix:
+
+- Have `WalletConnect:approveSession` record the approved accounts under an
+  origin of `wc:<sessionTopic>`, and drop that record on disconnect or
+  expiry.
+- Provide a `WalletConnect:handle {Topic, Id}` that runs the request through
+  `Web3:request` under that origin, with the claimed URL carried as
+  `claimedUrl`.
+- Optionally verify the origin through the WalletConnect Verify API.
+
+Then fix the guide. PERM-007, THRE-006.
+Files: `rust/src/wcmanager.rs`, `rust/src/handlers/wc.rs`,
+`dart/lib/src/api/wallet_connect_api.dart`,
+`dart/doc/walletconnect_integration.md`.
+
+### G14. Explorer URL validation
+
+`wallet_addEthereumChain` stores the dApp's `blockExplorerUrls[0]` unchecked
+(`web3.rs:468`, `request.rs:279`), and explorer links are built from it.
+Require `https://` and refuse internal hosts, as is already done for RPC
+URLs. Files: `rust/src/models/network.rs` (validator), `web3.rs`,
+`request.rs` (`approve_add_network`).
+
+### G15. Third-party crypto audit
+
+WSC 7.2 asks for reputable, reviewed cryptography. `purecrypto` (and the
+crates built on it) are validated against test vectors and fuzzed, but have
+had no third-party human audit. Commission one for the signing, sealing and
+TSS paths libwallet uses, and link the report from
+[key-handling.md](key-handling.md). Not a code change.
+
+### Documentation corrections found during the audit
+
+- The WebView guide promises a `WatchAssetRequest`, but
+  `wallet_watchAsset` is refused with 4200.
+- The WebView guide promises `js:chainChanged` events; see G11.
+- The guide's `TransactionSignRequest` / `MessageSignRequest` sheets read
+  fields that are empty today; see G1.
+
+## The web wallet (`web/`) as an implementor
+
+The browser wallet in `web/` (`web/app.js`, `web/index.html`) is a
+send/receive wallet for EVM, Bitcoin and Solana with a Ledger / QR hardware
+tab and an MPC console. It is **not a dApp provider**: no injected provider,
+no EIP-6963, no WalletConnect. It has no tokens, NFTs, approvals, contacts or
+history. So the PERM, VERI-004/006/007 and THRE dApp checks don't apply to
+it yet. Against what does apply:
+
+| Area | Status in `web/` |
+|---|---|
+| Manual lock (PHYS-004) | Done: Lock button (`index.html:32`), `lock()` wipes the mnemonic and handles (`app.js:429`). The MPC branch keeps the backend password in memory. |
+| Auto-lock (PHYS-006~Browser) | **Missing**: no inactivity timer, no lock on hidden tab. |
+| Password policy (PHYS-002~Browser) | Partial: 8-character minimum (`app.js:291`) and an advisory strength meter; `12345678` / `password` accepted. No throttling of wrong passwords. |
+| Seed access control (PHYS-005) | Done: the password is re-entered and the vault decrypted again (`app.js:1295-1321`). |
+| Seed access warning (PHYS-003) | Done (`app.js:1299`, `1352`, `1376`). |
+| Seed obfuscation (WSC 4.19) | Partial: blurred at onboarding, plain text in the settings reveal (`app.js:1377`). |
+| Clipboard (PHYS-001) | **Missing**: copy buttons for phrase and key with no warning and no clearing (`app.js:1360`, `1384`, `1450`). |
+| EIP-55 (VERI-001, WSC 5.3/5.4) | **Missing**: recipients checked with a regex only (`app.js:1159`), and the wasm signer `walletcore::sign_evm_tx` skips `validate_to` (G4). |
+| Unknown / poisoned recipient (THRE-002/005) | Missing (no contacts or history). |
+| Explorer links (VERI-002) | Partial: tx hash link after broadcast only (`app.js:1260`). |
+| Full values (WSC 4.20) | Partial: the recipient on the confirm screen is shortened and cannot be expanded (`app.js:1207`); balances cut to 8 decimals. |
+| Simulation (VERI-003) | Partial: EVM revert check and gas estimate for native sends (`app.js:1213`). |
+| Trackers (WSC 1.3) | Done: a single first-party script, strict CSP (`index.html:4-9`), JS frame-buster (`app.js:91`). `connect-src` allows any `https:`/`wss:`. |
+| Vault storage (WSC 7.1/7.3) | Partial: the mnemonic blob is in `localStorage`, under PBKDF2-SHA256 at 210 000 iterations (`rust/src/walletcore.rs:41`), not the Argon2id used by `Vault`. Shared GitHub Pages origin, per a code comment (`app.js:1827`). |
+| Passkeys (PHYS-002, WSC 3.2) | Done for the MPC wallets (WebAuthn PRF seal); the mnemonic vault is password-only. |
+
+## Running the Coinspect testing tool
+
+### How the dApp talks to a wallet
+
+The testing dApp (source read at commit `a817a5f`; hosted at
+[wsf.tools](https://wsf.tools)) finds wallets the standard way:
+
+- It listens for EIP-6963 `announceProvider` and falls back to
+  `window.ethereum` when nothing announces. `provider.js` does both.
+- Wallet flags (`isMetaMask`, …) are used only to label the evidence,
+  never to change behaviour.
+- The **extension** campaign (`/wizard/extension/<check>`) always uses the
+  injected provider.
+- The **mobile** campaign uses WalletConnect (Reown AppKit), except
+  `WSR-PERM-010~Mobile`, which uses the in-app browser's injected provider.
+
+Other properties that matter for a test setup:
+
+- **Polygon only.** Every action except chain switching first checks
+  `eth_chainId == 0x89` and refuses otherwise. Polygon (`evm.137`) is a seeded
+  libwallet network, so `wallet_switchEthereumChain` to `0x89` works after
+  approval.
+- **Funds.** Most steps ask the tester to reject. The THRE-002 setup step
+  approves a 0-value transaction, which needs a little POL for gas. VERI-003
+  builds a 0.01 POL swap, which needs that balance to simulate.
+- **No contract deployment** is needed.
+- **Results are not scored automatically.** Each request's
+  outcome is recorded (resolved, declined, error code, timing), and a human
+  judges the wallet's screens.
+- **Not embeddable.** It sends `X-Frame-Options: DENY`, so it cannot be
+  loaded in an iframe; it must be the top-level page.
+
+### What can connect today
+
+- **The web wallet (`web/`): no.** It is not a provider. Its WASM build
+  can't back one either: the `web3`, `request` and `wc` handler modules are
+  native-only (`rust/src/handlers/mod.rs:27-28`, `57-60`), and the approval
+  queue blocks a thread while it waits for the user, which the
+  single-threaded browser build cannot do.
+- **The Flutter test app (`dart/test_app`): not as is.** It is an
+  integration-test shell with no WebView.
+- **A Flutter app that implements
+  [webview_integration.md](../dart/doc/webview_integration.md): yes**, for
+  the extension campaign and `WSR-PERM-010~Mobile`. Nothing in the dApp
+  depends on a particular wallet brand.
+- **WalletConnect (mobile campaign): not until [G13](#g13-walletconnect-request-routing).**
+  Pairing and session approval work, but signing requests routed as the
+  guide shows fail.
+
+### Steps a human can follow today
+
+1. Build a libwallet-based app with a WebView dApp browser wired as in
+   [webview_integration.md](../dart/doc/webview_integration.md), including
+   the approval sheets from the [Implementor checklist](#implementor-checklist).
+2. Create a dedicated test wallet. Do not use real funds beyond a little POL
+   on Polygon for the THRE-002 setup transaction.
+3. Make Polygon the current network (`Network:setCurrent` to the
+   `evm.137` network).
+4. In the app's browser, open `https://wsf.tools/wizard/extension/` and work
+   through the checks. The extension campaign is the right one for an
+   in-app browser with an injected provider; also run
+   `https://wsf.tools/wizard/mobile/WSR-PERM-010`.
+5. For each step, do what the wizard says (usually reject). Take screenshots
+   of your app's prompts; they are the evidence the WSR needs.
+6. Skip the WalletConnect-only mobile checks (`WSR-PERM-002~Mobile`,
+   `WSR-PERM-007~Mobile`, and the mobile transport of the others) until G13
+   is fixed.
+
+What to expect from libwallet itself:
+
+- PERM-003, PERM-006, PERM-008 and PERM-010 are refused or prompted by the
+  core whatever the app does.
+- PERM-001, VERI-004 and THRE-001/002/003/005 will show gaps G2, G3, G6 and
+  G5 unless the app covers them.
+
+### A reproducible harness (not built yet)
+
+A scripted run is feasible because the dApp is designed to be driven by an
+automated browser. It exposes a read-only `window.sentinel` state object and a
+`#sentinel-ready` marker, the auth-bypass batch records per-method outcomes
+without input, and nothing in it checks the wallet's identity. What a
+harness needs:
+
+1. **A native libwallet driver.** A small binary linking the `libwallet`
+   rlib (e.g. `rust/examples/wsr_harness.rs`), not WASM, which can't host
+   `Web3:request` (see above). It creates a throwaway test wallet, sets
+   Polygon current, and serves `Web3:request`, `Request:approve/reject` and
+   the event stream over a localhost WebSocket.
+2. **A browser driver.** For example Playwright with Chromium, loading the
+   dApp top-level from `https://wsf.tools` (so the untrusted dApp's build
+   scripts never run locally):
+   - `page.addInitScript()` installs the script from `Web3:injectionScript`
+     (bridge name `libwalletBridge`) plus a shim that maps
+     `window.libwalletBridge.postMessage` to a function exposed with
+     `page.exposeBinding`;
+   - the binding takes the origin from `source.frame`, the real requesting
+     frame, and forwards to `Web3:request`;
+   - replies go back with `frame.evaluate('__libwalletResolve(id, payload)')`,
+     and `js:*` events go only to frames of the event's `host`.
+3. **An approval policy per check.** Listen for `request` events, record each
+   `PendingRequest` JSON as evidence of what the wallet would show, then
+   approve or reject as the wizard step expects (reject by default; approve
+   only the THRE-002 setup send). Signing approvals use the test wallet's
+   password keys.
+4. **The wizard steps.** Click the visible controls ("Run Authorization
+   Bypass Test", "Check access", …) and read the result panel or
+   `window.sentinel`. Export the dApp's evidence text next to the recorded
+   pending requests.
+
+Such a harness can prove the libwallet (A) rows mechanically, and can do so
+in CI against a recorded Polygon RPC. It cannot judge the B and C rows:
+whether a warning was shown, whether the full origin was visible. Those need
+the real app's screens, which is why the WSR asks for screenshots.
+
+---
+
+*Wallet Security Framework, Wallet Security Ranking and the testing dApp are
+by Coinspect and published under the MIT license. Check IDs and names are
+quoted from them; this page paraphrases the descriptions and adds libwallet's
+own assessment.*
