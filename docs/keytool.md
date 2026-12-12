@@ -466,17 +466,120 @@ native and wasm; the transaction requests live in `keytool_btc.rs`,
 `web/keytool/` (linked from the wallet's onboarding screen and dashboard)
 is the browser front end: a standalone page that shares nothing with the
 wallet's vault. It opens a session on load and closes it on `pagehide` and
-on "Forget everything"; it stores nothing, runs under a strict CSP
-(`connect-src 'self' https://rpc.modchain.net`, no inline code or style),
-refuses to run framed, and is offline by default: the network toggle in its
-header stays disabled until a feature needs it.
+on "Forget everything"; it stores nothing, runs under a strict CSP (no
+inline code or style, `connect-src` limited as below), refuses to run
+framed, and logs nothing. Results are put on the page as text, never as
+HTML; secrets appear only in the export dialog, and only when revealed.
 
-Transactions plug in per chain: each pane in `index.html` (`data-tx-pane`
-`bitcoin` / `evm` / `solana`) has four empty slots (`data-slot` `form`,
-`review`, `output`, `online`), and `TX_PANES` in `keytool.mjs` maps a chain
-to a lazily imported module exporting `mount(slots, api)` and `reset()`.
+### Transactions
+
+The Transactions tab has a pane per chain family, each a lazily imported
+module (`tx-bitcoin.mjs`, `tx-evm.mjs`, `tx-solana.mjs`, sharing
+`tx-common.mjs`). Each pane in `index.html` (`data-tx-pane`) has four slots
+(`data-slot` `form`, `review`, `output`, `online`); `TX_PANES` in
+`keytool.mjs` maps a chain to its module, which exports `mount(slots, api)`
+and `reset()` (run on "Forget everything", which rebuilds every form).
 `api` gives `call`, `kt`, `keys()`, `addresses(id)`, `onKeysChanged`,
-`refreshKeys`, `net` and `requireOnline(what)`.
+`onNetChanged`, `refreshKeys`, `net` and `requireOnline(what)`. Each module
+builds its request payloads in exported pure functions (`planParams`,
+`evmSpec`, `solSpec`, …), so the exact payloads can be checked in Node
+against the built WASM.
+
+Amounts are typed in human units (BTC, ETH, gwei, SOL, tokens) and shown
+next to the base units; the conversion is exact, on decimal strings (no
+floating point). Every result (raw transaction, txid, PSBT, signature,
+transaction) has a copy button and wraps in monospace.
+
+- **Bitcoin family** (`bitcoin`, `bitcoin-testnet`, `litecoin`, `dogecoin`,
+  `bitcoin-cash`, `monacoin`): coins come from a paste (`txid:vout amount
+  [address] [height]` lines, amounts in the unit chosen; or a JSON list of
+  coins, amounts in satoshi), or online from `btcUtxos` (keys ticked,
+  optional spacing between address lookups). Pasted coins without a height
+  count as confirmed (height 1) unless that box is unticked. Coins are
+  listed by key; each is *Auto* (the planner chooses), *Spend* (then only
+  those are spent: `Inputs`) or *Don't spend* (`Exclude`); "confirmed only"
+  sets `ConfirmedOnly`. Several recipients, one may take the maximum, an
+  optional OP_RETURN (text or hex, 80 bytes), a fee rate (sat/vB) or an
+  absolute fee (a rate can be asked of the node), RBF (default per chain).
+  The change destination is required — one of the held keys' addresses on
+  the chain (an address holding listed coins is marked as reuse), any
+  address, or none — and has no default. Under *Advanced*: order (random
+  default, BIP-69, as given), anti-fee-sniping (on: needs the tip height
+  typed in, or the "ask the node" box, which sends `Online` to `btcPlan`;
+  without either the locktime stays 0 and the review says so), locktime,
+  version. The review is `btcPlan`'s preview (inputs with the key that signs
+  each, outputs, fee, rate, size, warnings; `common_ownership` and
+  `foreign_inputs` shown as neutral notes). Then *Sign* (`btcSign`: raw hex,
+  txid, broadcast online) or *Export as PSBT*. The PSBT section imports a
+  PSBT (paste base64 / hex, or a `.psbt` file, binary or text), reviews it,
+  signs it with held keys (all, or those ticked), combines several,
+  finalizes (and extracts) or extracts, and saves the result as a binary
+  `.psbt` file.
+- **EVM**: sender (held secp256k1 key), chain (a list of known chains, or
+  any chain id), type, nonce, gas, fees (gwei; *Fill* asks the node for
+  what is empty), recipient, value, and a call: plain transfer, ERC-20
+  transfer or approve (token contract, amount, decimals; unlimited approval
+  is explicit), a function signature with arguments (one per line or a JSON
+  array), or raw calldata; access list and preview hints (function
+  signatures, balance) under *Advanced*. Preview, Sign (`evmSign`), Prepare
+  unsigned (`evmPrepare`: signing hash and unsigned bytes for an external
+  signer), Attach a signature (`evmAttachSignature`), Preview / broadcast a
+  raw transaction, balance of the sender (online).
+- **Solana**: fee payer (a held Ed25519 key, or another address: then the
+  result is partly signed), instructions added, removed and reordered (SOL
+  transfer, token transfer with optional recipient ATA creation, memo,
+  compute unit limit, compute unit price, raw instruction with `pubkey
+  [signer] [writable]` account lines), a recent blockhash or a durable nonce
+  (account, authority, value; `AdvanceNonceAccount` goes first), signers
+  (every held key the message needs, the ones ticked, or none). Build
+  (`solBuild`) shows complete or partly signed, the missing signers, the
+  decoded preview and fee; an existing transaction can be inspected, signed
+  with held keys or completed with external signatures; *Fetch* (online,
+  `solPrepare`) fills the blockhash or nonce value and token details;
+  simulate and send are online.
+
+### The network
+
+The page is offline when it opens. The header's toggle turns the network
+on after a confirmation that names the hosts that will see the requests:
+`rpc.modchain.net` for the Bitcoin family and Solana, the EVM chain's
+public node (shown in the EVM pane), and any custom node set. Turning it
+on fetches nothing: each online action is a button marked "online", which
+calls `requireOnline` and refuses while the network is off. A node asked
+about several addresses can link them, and sees the IP address; each
+pane's *Node* section says which node it uses.
+
+**Custom RPC and the CSP.** A static page cannot widen its own CSP at run
+time, so a custom RPC URL only works if its host is already in
+`connect-src`. The page allows exactly:
+
+- `https://rpc.modchain.net` (Bitcoin family, Solana);
+- the default public RPC host of each EVM chain in the picker, as
+  `txbuild/evm/online.rs`'s `default_rpc` picks it from the chain registry
+  (`api.mycryptoapi.com`, `mainnet.optimism.io`, `mainnet.base.org`,
+  `arb1.arbitrum.io`, `polygon.drpc.org`, `bsc-dataseed1.bnbchain.org`,
+  `api.avax.network`, `rpc.gnosischain.com`, `rpc.linea.build`,
+  `rpc.scroll.io`, `mainnet.era.zksync.io`, `mainnet.unichain.org`,
+  `rpc.sepolia.org`, `rpc.holesky.ethpandaops.io`, `sepolia.base.org`);
+- a node on the same computer: `http(s)://127.0.0.1:*` and
+  `http(s)://localhost:*`.
+
+The list lives twice, in `index.html`'s CSP and in `ALLOWED_HOSTS` /
+`EVM_CHAINS` in `tx-common.mjs`; keep them in step (and update them if the
+registry's first public endpoint of a listed chain changes). The page
+checks a custom URL against it and explains a refusal instead of letting
+the browser fail silently.
+
+Why not allow any `https:` host: the page holds private keys, and a narrow
+`connect-src` is what stops injected or compromised script from posting
+them anywhere; `connect-src https:` would make any host on the internet a
+drop box. Why not drop custom RPC entirely: running your own node is the
+most private way to go online, and a local node (or an SSH tunnel to one,
+on a loopback port) needs no new host. For any other node — a LAN address,
+your own https endpoint, an EVM chain not in the picker — use the Dart or
+native API (which takes any `Rpc`), or serve `web/` yourself with that
+origin added to `connect-src`. Offline, every chain id and every Bitcoin
+family chain works; only the online buttons are limited.
 
 ## Not supported
 
