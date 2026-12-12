@@ -785,6 +785,31 @@ mod tests {
         ok("close", json!({ "Session": s }));
     }
 
+    /// A watch-only sender (a sponsor whose owner signs elsewhere) carrying
+    /// the delegation of a held key: the authorization is signed here (with
+    /// the confirmation), the transaction is left for its owner.
+    #[test]
+    fn watch_only_sponsor_carries_a_held_keys_delegation() {
+        let (other, _, sponsor) = session_with(RANDOM2_KEY);
+        ok("close", json!({ "Session": other }));
+        let (s, id, address) = session_with("4646464646464646464646464646464646464646464646464646464646464646");
+        let w = ok("import", json!({ "Session": s, "Type": "watch", "Address": sponsor.to_lowercase() }))["Keys"][0]["Id"].as_str().unwrap().to_owned();
+        let tx = json!({ "key": w, "chainId": 1, "nonce": 3, "gas": 100000, "maxFeePerGas": "1000000000", "maxPriorityFeePerGas": "1",
+                         "to": address, "authorizationList": [{ "chainId": 1, "address": "0x69e6bd1c4082403fc7917a61f6216552fc1a541d", "key": id, "nonce": 0 }] });
+        assert!(call("evmSign", json!({ "Session": s, "Tx": tx })).unwrap_err().contains("ConfirmDelegation"));
+        let out = ok("evmSign", json!({ "Session": s, "Tx": tx, "ConfirmDelegation": true }));
+        assert_eq!(out["WatchOnly"], true);
+        assert_eq!(out["Unsigned"]["type"], "eip7702");
+        let a = &out["Tx"]["authorizationList"][0];
+        assert_eq!(a["authority"], address);
+        assert!(a["r"].is_string() && a.get("key").is_none(), "{a}");
+        assert_eq!(out["Preview"]["authorizations"][0]["authority"], address);
+        // its owner's signature then finishes it: the returned Tx is complete
+        let p = ok("evmPrepare", json!({ "Tx": out["Tx"] }));
+        assert_eq!(p["Unsigned"]["signingHash"], out["Unsigned"]["signingHash"]);
+        ok("close", json!({ "Session": s }));
+    }
+
     #[test]
     fn default_rpcs_from_the_chain_registry() {
         let out = ok("evmDefaultRpc", json!({ "ChainIds": [1, "10", 999_999_999_999u64] }));
