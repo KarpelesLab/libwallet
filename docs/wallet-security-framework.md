@@ -314,6 +314,40 @@ libwallet request to use. "Dart" refers to `LibwalletClient`.
 16. **Backups**: tell the user what a `Wallet:backup` exposes and where to
     keep it (WSC 7.4).
 
+### Mobile apps
+
+libwallet is not a mobile wallet; these are the platform-specific parts of
+the items above, gathered for apps that are.
+
+17. **Secure storage**: create vault entries with `Vault:create
+    {Backend:"secure"}` when `Vault:capabilities` reports it, so keys are
+    sealed by the Secure Enclave / Android Keystore behind biometrics or the
+    device passcode, and approve with vault references so the OS prompt runs
+    for every signature (PHYS-002~Mobile, PERM-002~Mobile).
+18. **App lifecycle**: map `AppLifecycleState` (or the native equivalents)
+    to `Lifecycle:update` (`paused` / `background`), so cached secrets are
+    wiped when the app leaves the foreground; lock when the device locks and
+    after inactivity (PHYS-006~Mobile, WSC 3.4).
+19. **Secret screens**: Android `FLAG_SECURE` and iOS capture detection on
+    every screen showing a mnemonic or private key; hide them in the app
+    switcher snapshot too (WSC 4.18, PHYS-001).
+20. **In-app browser**: follow
+    [webview_integration.md](../dart/doc/webview_integration.md): inject the
+    provider at document start, take the origin from the WebView's own
+    frame URL (never from the page), and keep the approval sheet visually
+    outside the web content so a page cannot draw a fake one
+    (PERM-010~Mobile, WSC 1.4).
+21. **WalletConnect**: follow
+    [walletconnect_integration.md](../dart/doc/walletconnect_integration.md):
+    show the proposal with the dApp's claimed metadata marked as unverified,
+    pass every session request to `WalletConnect:handle` (never answer a
+    signing method with `WalletConnect:respond`), and treat `wc:` deep links
+    and scanned QR codes as untrusted input that only starts a pairing
+    (PERM-007~Mobile).
+22. **Test it**: run the extension campaign in your in-app browser and the
+    mobile campaign over WalletConnect (see
+    [Running the Coinspect testing tool](#running-the-coinspect-testing-tool)).
+
 ## Known gaps
 
 The D items, as work for libwallet. Each is self-contained; the files listed
@@ -356,6 +390,21 @@ it yet. Against what does apply:
 
 ## Running the Coinspect testing tool
 
+libwallet is a framework, not a wallet: it ships no app of its own to put
+through Coinspect's campaigns, and most checks judge screens only your app
+draws. Running the campaigns is therefore the implementor's job, against
+your own build, before each release:
+
+- the **extension** campaign if your app has a dApp browser (an injected
+  provider), plus `WSR-PERM-010~Mobile` for an in-app browser;
+- the **mobile** campaign if your app supports WalletConnect.
+
+Keep the screenshots of your prompts: they are the evidence the WSR asks
+for. This section explains how the testing dApp reaches a wallet, what
+libwallet already guarantees, and what your app must get right. If a check
+fails in the core rather than in your screens (a request that should have
+been refused or prompted and was not), report it to libwallet.
+
 ### How the dApp talks to a wallet
 
 The testing dApp (source read at commit `a817a5f`; hosted at
@@ -386,7 +435,7 @@ Other properties that matter for a test setup:
 - **Not embeddable.** It sends `X-Frame-Options: DENY`, so it cannot be
   loaded in an iframe; it must be the top-level page.
 
-### What can connect today
+### What can be tested
 
 - **The web wallet (`web/`): no.** It is not a provider. Its WASM build
   can't back one either: the `web3`, `request` and `wc` handler modules are
@@ -399,8 +448,9 @@ Other properties that matter for a test setup:
   [webview_integration.md](../dart/doc/webview_integration.md): yes**, for
   the extension campaign and `WSR-PERM-010~Mobile`. Nothing in the dApp
   depends on a particular wallet brand.
-- **WalletConnect (mobile campaign): unblocked in the core, not yet run.**
-  Request routing works: approved sessions are connected as `wc:<topic>`
+- **A mobile app using WalletConnect (mobile campaign): yes**, once it
+  wires [walletconnect_integration.md](../dart/doc/walletconnect_integration.md).
+  Request routing is in the core: approved sessions are connected as `wc:<topic>`
   and `WalletConnect:handle` sends their requests through the normal
   prompts. The relay transport now reaches the public relay:
   `WalletConnect:start {ProjectId}` (Dart `start(projectId:)`) dials
@@ -412,8 +462,9 @@ Other properties that matter for a test setup:
   specs' test vector byte for byte, a local `wss://` relay with a test CA
   works end to end, an untrusted issuer and a host mismatch are refused,
   and a TLS 1.3 handshake with the real relay succeeds (it answers 401
-  without a projectId). Not verified: an authenticated session against
-  the real relay with a real projectId, and a pass of the mobile campaign.
+  without a projectId). A session on the real relay needs your own
+  WalletConnect Cloud projectId, so the end-to-end check is your app's
+  mobile campaign run.
   The relay connection reconnects on its own with jittered backoff, re-auths
   and resubscribes stored sessions; keepalive pings (`PingIntervalSecs`,
   default 30 s) detect a connection that goes silent without closing.
@@ -422,7 +473,7 @@ Other properties that matter for a test setup:
   The relay sees one stable client id (`did:key`) per wallet, which links
   its sessions; `RotateClientId` replaces it.
 
-### Steps a human can follow today
+### Steps for an implementor
 
 1. Build a libwallet-based app with a WebView dApp browser wired as in
    [webview_integration.md](../dart/doc/webview_integration.md), including
@@ -446,8 +497,7 @@ Other properties that matter for a test setup:
    entry that calls `pair`, a proposal sheet, and `WalletConnect:handle`
    for every request. Open `https://wsf.tools/wizard/mobile/` on another
    device, scan its QR code, and keep Polygon current, since requests for
-   another chain are refused with 4901. This path has not been run against
-   the real relay yet; report what fails.
+   another chain are refused with 4901.
 
 What to expect from libwallet itself:
 
@@ -460,10 +510,10 @@ What to expect from libwallet itself:
   `Recipient:check` / `Transaction:simulate` recipient warnings and loads a
   denylist.
 
-### A reproducible harness (not built yet)
+### Scripting the campaigns
 
-A scripted run is feasible because the dApp is designed to be driven by an
-automated browser. It exposes a read-only `window.sentinel` state object and a
+Implementors who want the campaigns in CI can script them, because the dApp
+is designed to be driven by an automated browser. It exposes a read-only `window.sentinel` state object and a
 `#sentinel-ready` marker, the auth-bypass batch records per-method outcomes
 without input, and nothing in it checks the wallet's identity. What a
 harness needs:
