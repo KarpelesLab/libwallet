@@ -147,7 +147,7 @@ fn check_chain_id(chain_id: u64) -> Result<()> {
 
 /// Attach an ECDSA signature (`r`, low-`s`, recovery `parity` 0/1) to an
 /// unsigned tx and serialize it. Legacy EIP-155: v = chain_id*2 + 35 + parity;
-/// EIP-1559: v = parity.
+/// typed transactions (EIP-2930, EIP-1559): v = yParity (0/1).
 pub fn attach_signature(mut tx: EvmTx, r: &[u8], s: &[u8], parity: u8) -> Result<Vec<u8>> {
     if parity > 1 {
         return Err(Error::Env(format!("bad signature parity {parity}")));
@@ -156,10 +156,10 @@ pub fn attach_signature(mut tx: EvmTx, r: &[u8], s: &[u8], parity: u8) -> Result
     tx.signed = true;
     tx.r = U256::from_be_bytes(r).map_err(oserr)?;
     tx.s = U256::from_be_bytes(s).map_err(oserr)?;
-    tx.y = if tx.tx_type == EvmTxType::Eip1559 {
-        U256::from(parity)
-    } else {
+    tx.y = if tx.tx_type == EvmTxType::Legacy {
         U256::from(tx.chain_id * 2 + 35 + parity as u64)
+    } else {
+        U256::from(parity)
     };
     tx.to_bytes().map_err(oserr)
 }
@@ -354,5 +354,74 @@ fn normalize_low_s(s: Vec<u8>, v: u8) -> (Vec<u8>, u8) {
         (b, v ^ 1)
     } else {
         (s, v)
+    }
+}
+
+#[cfg(test)]
+mod attach_signature_tests {
+    use super::*;
+
+    fn unhex(h: &str) -> Vec<u8> {
+        (0..h.len()).step_by(2).map(|i| u8::from_str_radix(&h[i..i + 2], 16).unwrap()).collect()
+    }
+
+    fn base(kind: EvmTxType) -> EvmTx {
+        let mut tx = EvmTx::default();
+        tx.tx_type = kind;
+        tx
+    }
+
+    // go-ethereum core/types/transaction_test.go: emptyEip2718Tx signed as
+    // signedEip2718Tx. A typed transaction carries yParity, not an EIP-155 v.
+    #[test]
+    fn eip2930_gets_y_parity() {
+        let mut tx = base(EvmTxType::Eip2930);
+        tx.chain_id = 1;
+        tx.nonce = 3;
+        tx.to = "0xb94f5374fce5edbc8e2a8697c15331677e6ebf0b".into();
+        tx.value = U256::from(10u8);
+        tx.gas = 25000;
+        tx.gas_fee_cap = U256::from(1u8);
+        tx.data = unhex("5544");
+        let r = unhex("c9519f4f2b30335884581971573fadf60c6204f59a911df35ee8a540456b2660");
+        let s = unhex("32f1e8e2c5dd761f9e4f88f41c8310aeaba26a8bfcdacfedfa12ec3862d37521");
+        let raw = attach_signature(tx, &r, &s, 1).unwrap();
+        assert_eq!(
+            raw,
+            unhex("01f8630103018261a894b94f5374fce5edbc8e2a8697c15331677e6ebf0b0a825544c001a0c9519f4f2b30335884581971573fadf60c6204f59a911df35ee8a540456b2660a032f1e8e2c5dd761f9e4f88f41c8310aeaba26a8bfcdacfedfa12ec3862d37521")
+        );
+    }
+
+    // Legacy keeps the EIP-155 v: the EIP-155 specification's example.
+    #[test]
+    fn legacy_keeps_eip155_v() {
+        let mut tx = base(EvmTxType::Legacy);
+        tx.chain_id = 1;
+        tx.nonce = 9;
+        tx.to = "0x3535353535353535353535353535353535353535".into();
+        tx.value = U256::from(1_000_000_000_000_000_000u64);
+        tx.gas = 21000;
+        tx.gas_fee_cap = U256::from(20_000_000_000u64);
+        let r = unhex("28ef61340bd939bc2195fe537567866003e1a15d3c71ff63e1590620aa636276");
+        let s = unhex("67cbe9d8997f761aecb703304b3800ccf555c9f3dc64214b297fb1966a3b6d83");
+        let raw = attach_signature(tx, &r, &s, 0).unwrap();
+        assert_eq!(
+            raw,
+            unhex("f86c098504a817c800825208943535353535353535353535353535353535353535880de0b6b3a76400008025a028ef61340bd939bc2195fe537567866003e1a15d3c71ff63e1590620aa636276a067cbe9d8997f761aecb703304b3800ccf555c9f3dc64214b297fb1966a3b6d83")
+        );
+    }
+
+    // EIP-1559 keeps yParity.
+    #[test]
+    fn eip1559_keeps_y_parity() {
+        let mut tx = base(EvmTxType::Eip1559);
+        tx.chain_id = 137;
+        tx.gas = 21000;
+        tx.gas_fee_cap = U256::from(100u8);
+        tx.gas_tip_cap = U256::from(2u8);
+        tx.to = "0x3535353535353535353535353535353535353535".into();
+        let raw = attach_signature(tx, &[1; 32], &[2; 32], 1).unwrap();
+        let back = EvmTx::from_bytes(&raw).unwrap();
+        assert_eq!(back.y, U256::from(1u8));
     }
 }
