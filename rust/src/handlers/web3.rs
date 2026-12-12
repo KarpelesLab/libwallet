@@ -187,17 +187,27 @@ pub fn request(env: &Env, params: &Value) -> ApiResult {
 }
 
 /// Namespaces never relayed to the user's RPC node: they manage the node, hold
-/// or use its keys, or expose its internals. `wallet_*` is the wallet's own
-/// namespace — the methods libwallet implements are routed before the relay, so
-/// anything left is unimplemented rather than something a node should answer.
+/// or use its keys, or expose its internals. `wallet_*`, `solana_*`,
+/// `mpurse_*`, `snap_*` and `metamask_*` are wallet namespaces — the methods
+/// libwallet implements are routed before the relay, so anything left is
+/// unimplemented rather than something a node should answer (and relaying it
+/// would hand the node the dApp's wallet-level payload). `eth_sign` is a prefix
+/// too: every signing method (`eth_sign`, `eth_signTransaction`, the
+/// `eth_signTypedData` versions libwallet does not implement) is the wallet's
+/// business, never the node's.
 const PASSTHROUGH_DENIED_NAMESPACES: &[&str] = &[
     "personal_", "admin_", "debug_", "miner_", "txpool_", "engine_", "clique_", "les_", "parity_", "signer_", "wallet_",
+    "solana_", "mpurse_", "snap_", "metamask_", "eth_sign",
 ];
 
 /// Individual methods never relayed: node-side signing with the node's own
-/// keys, and account disclosure (the wallet answers those itself, per origin).
-const PASSTHROUGH_DENIED_METHODS: &[&str] =
-    &["eth_sign", "eth_signtransaction", "eth_sendtransaction", "eth_accounts", "eth_coinbase"];
+/// keys, account disclosure (the wallet answers those itself, per origin), and
+/// the MetaMask encryption methods, which name the user's address and are not
+/// implemented (EIP-1193 4200 rather than leaking the address to the node).
+const PASSTHROUGH_DENIED_METHODS: &[&str] = &[
+    "eth_sendtransaction", "eth_accounts", "eth_requestaccounts", "eth_coinbase", "eth_decrypt",
+    "eth_getencryptionpublickey",
+];
 
 /// Whether `method` must not be forwarded by the open relay (compared
 /// case-insensitively, so a node that is lax about case cannot be reached with
@@ -1383,6 +1393,51 @@ mod tests {
             let err = request(&env, &json!({ "origin": host, "query": { "method": method, "params": params } })).unwrap_err();
             assert_eq!(err.code, 400, "{method}: {}", err.message);
         }
+    }
+
+    /// G12: the MetaMask encryption methods (which name the user's address)
+    /// and the other wallet-only methods are answered 4200 and never reach the
+    /// RPC node: a listening mock node sees no connection at all.
+    #[test]
+    fn wallet_only_methods_are_refused_without_contacting_the_node() {
+        let (env, host, addr) = connected_env();
+        let node = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        node.set_nonblocking(true).unwrap();
+        let rpc = format!("http://{}", node.local_addr().unwrap());
+        for (method, params) in [
+            ("eth_decrypt", json!(["0x7b7d", addr])),
+            ("eth_getEncryptionPublicKey", json!([addr])),
+            ("ETH_GETENCRYPTIONPUBLICKEY", json!([addr])),
+            ("eth_signTypedData_v1", json!([[], addr])),
+            ("eth_signTypedData_v2", json!([addr, {}])),
+            ("eth_requestaccounts", json!([])),
+            ("solana_signAllTransactions", json!([{ "transactions": [] }])),
+            ("solana_signIn", json!([{}])),
+            ("mpurse_unknown", json!([])),
+            ("snap_getBip32Entropy", json!([])),
+            ("metamask_getProviderState", json!([])),
+        ] {
+            let err = request(&env, &json!({
+                "origin": host, "RPC": rpc, "query": { "method": method, "params": params },
+            })).unwrap_err();
+            assert_eq!(err.code, 4200, "{method}: {}", err.message);
+        }
+        match node.accept() {
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+            other => panic!("a refused method reached the RPC node: {other:?}"),
+        }
+        // The node is reachable: a read method does get there.
+        let env = std::sync::Arc::new(env);
+        let reader = {
+            let (env, host, rpc) = (env.clone(), host.clone(), rpc.clone());
+            std::thread::spawn(move || {
+                request(&env, &json!({ "origin": host, "RPC": rpc, "query": { "method": "eth_blockNumber", "params": [] } }))
+            })
+        };
+        node.set_nonblocking(false).unwrap();
+        let (conn, _) = node.accept().expect("eth_blockNumber is relayed");
+        drop(conn);
+        let _ = reader.join();
     }
 
     #[test]

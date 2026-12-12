@@ -306,6 +306,40 @@ fn build_namespaces_filters_and_intersects() {
     assert_eq!(sol["methods"], serde_json::json!(["solana_signTransaction"]));
 }
 
+/// G12: refused methods (eth_sign, eth_decrypt, …) are never advertised, and
+/// with no host allow-list the session offers only what Web3:request
+/// implements instead of echoing the dApp's list.
+#[test]
+fn build_namespaces_never_advertises_refused_methods() {
+    let proposal = serde_json::json!({
+        "requiredNamespaces": {
+            "eip155": {
+                "chains": ["eip155:1"],
+                "methods": [
+                    "eth_sendTransaction", "personal_sign", "eth_sign", "eth_signTransaction",
+                    "eth_signTypedData", "eth_signTypedData_v4", "eth_decrypt", "eth_getEncryptionPublicKey",
+                    "personal_unlockAccount", "wallet_watchAsset", "eth_coinbase"
+                ],
+                "events": ["chainChanged", "accountsChanged"]
+            }
+        }
+    });
+    let accounts = vec!["eip155:1:0xabc".to_string()];
+    let ns = libwallet::walletconnect::build_namespaces(&proposal, &accounts, &[], &[]);
+    assert_eq!(
+        ns["eip155"]["methods"],
+        serde_json::json!(["eth_sendTransaction", "personal_sign", "eth_signTypedData", "eth_signTypedData_v4"])
+    );
+    // An explicit allow-list cannot re-enable a refused method; other host
+    // choices are kept.
+    let allow: Vec<String> =
+        ["eth_sign", "eth_decrypt", "personal_sign", "wallet_watchAsset"].iter().map(|s| s.to_string()).collect();
+    let ns = libwallet::walletconnect::build_namespaces(&proposal, &accounts, &allow, &[]);
+    assert_eq!(ns["eip155"]["methods"], serde_json::json!(["personal_sign", "wallet_watchAsset"]));
+    assert!(libwallet::walletconnect::is_refused_method("ETH_SIGN"));
+    assert!(!libwallet::walletconnect::is_refused_method("personal_sign"));
+}
+
 #[test]
 fn parse_pairing_uri_validates() {
     let sym: [u8; 32] = seq(0, 32).try_into().unwrap();

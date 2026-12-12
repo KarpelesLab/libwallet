@@ -616,12 +616,57 @@ pub fn build_jsonrpc_error(id: i64, code: i64, message: &str) -> serde_json::Val
     serde_json::json!({ "id": id, "jsonrpc": "2.0", "error": { "code": code, "message": message } })
 }
 
+/// The signing / account / chain methods `Web3:request` implements itself:
+/// what a session advertises when the host passes no `Methods` allow-list.
+/// (Read methods are the dApp's own RPC's business over WalletConnect.)
+pub const WALLET_METHODS: &[&str] = &[
+    "personal_sign",
+    "personal_ecRecover",
+    "eth_signTypedData",
+    "eth_signTypedData_v3",
+    "eth_signTypedData_v4",
+    "eth_sendTransaction",
+    "eth_accounts",
+    "eth_requestAccounts",
+    "eth_chainId",
+    "net_version",
+    "web3_clientVersion",
+    "web3_sha3",
+    "wallet_switchEthereumChain",
+    "wallet_addEthereumChain",
+    "wallet_getPermissions",
+    "wallet_requestPermissions",
+    "wallet_revokePermissions",
+    "solana_signMessage",
+    "solana_signTransaction",
+    "solana_signAndSendTransaction",
+];
+
+/// Methods `Web3:request` refuses (EIP-1193 4200) because they sign arbitrary
+/// data, use or reveal key material, or name the account to the node:
+/// `eth_sign`, `eth_signTransaction` and every other `eth_sign*` method it does
+/// not implement, `eth_decrypt`, `eth_getEncryptionPublicKey`, `eth_coinbase`,
+/// and node-side `personal_*` methods. Never advertised, even when a host's
+/// allow-list names them.
+pub fn is_refused_method(method: &str) -> bool {
+    if WALLET_METHODS.contains(&method) {
+        return false;
+    }
+    let m = method.to_ascii_lowercase();
+    m.starts_with("eth_sign")
+        || m.starts_with("personal_")
+        || matches!(m.as_str(), "eth_decrypt" | "eth_getencryptionpublickey" | "eth_coinbase")
+}
+
 /// Build the session-settle `namespaces` object for an approval (Go
 /// `buildNamespaces`). For each namespace in the proposal's required + optional
 /// namespaces (first occurrence wins), emit `{accounts, methods, events,
 /// chains}`: accounts filtered to that namespace's CAIP prefix, and methods /
-/// events intersected with the wallet's allow-lists (empty allow-list = echo
-/// the requested set). `accounts` are CAIP-10 (e.g. "eip155:1:0x…").
+/// events intersected with the wallet's allow-lists. An empty `methods`
+/// allow-list means [`WALLET_METHODS`]; methods libwallet refuses
+/// ([`is_refused_method`]) are dropped whatever the allow-list says. An empty
+/// `events` allow-list echoes the requested events. `accounts` are CAIP-10
+/// (e.g. "eip155:1:0x…").
 pub fn build_namespaces(
     proposal: &serde_json::Value,
     accounts: &[String],
@@ -652,7 +697,14 @@ pub fn build_namespaces(
 
             let mut entry = Map::new();
             entry.insert("accounts".into(), Value::Array(ns_accounts));
-            entry.insert("methods".into(), Value::Array(merge_string_list(&req_methods, methods)));
+            let mut ns_methods = if methods.is_empty() {
+                let defaults: Vec<String> = WALLET_METHODS.iter().map(|m| (*m).to_owned()).collect();
+                merge_string_list(&req_methods, &defaults)
+            } else {
+                merge_string_list(&req_methods, methods)
+            };
+            ns_methods.retain(|m| m.as_str().is_some_and(|m| !is_refused_method(m)));
+            entry.insert("methods".into(), Value::Array(ns_methods));
             entry.insert("events".into(), Value::Array(merge_string_list(&req_events, events)));
             entry.insert("chains".into(), Value::Array(req_chains));
             result.insert(name.clone(), Value::Object(entry));
