@@ -414,8 +414,11 @@ Other properties that matter for a test setup:
   and a TLS 1.3 handshake with the real relay succeeds (it answers 401
   without a projectId). Not verified: an authenticated session against
   the real relay with a real projectId, and a pass of the mobile campaign.
-  The relay connection does not reconnect on its own: if it drops, call
-  `stop()` and `start()` again (stored sessions are resubscribed).
+  The relay connection reconnects on its own with jittered backoff, re-auths
+  and resubscribes stored sessions; keepalive pings (`PingIntervalSecs`,
+  default 30 s) detect a connection that goes silent without closing.
+  The host sees `wc:connection` events (`connected` / `reconnecting` /
+  `stopped`).
   The relay sees one stable client id (`did:key`) per wallet, which links
   its sessions; `RotateClientId` replaces it.
 
