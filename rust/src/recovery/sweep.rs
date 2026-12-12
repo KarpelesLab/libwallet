@@ -154,14 +154,34 @@ fn erc20_transfer(to: &str, amount: &BigInt) -> String {
     format!("0xa9059cbb{:0>64}{:0>64}", to.trim_start_matches("0x").to_lowercase(), amount.to_str_radix(16))
 }
 
+/// The sweep destination, checked with the rule every EVM signer applies
+/// ([`crate::evm::check_address`]): a mixed-case address must be its exact
+/// EIP-55 checksum (else refused: a typo or an altered address), an
+/// all-lowercase or all-uppercase one is accepted. Returned in its EIP-55
+/// spelling, the same 20 bytes.
+fn evm_destination(to: &str) -> Result<String, ApiError> {
+    let to = to.trim();
+    match crate::evm::check_address_str(to) {
+        Ok(c) => Ok(c.checksummed),
+        Err(e) if e.contains("checksum") => Err(ApiError::new(400, format!("{to} has a bad EIP-55 checksum: it was mistyped or altered. Copy the address again from its source."))),
+        Err(_) => Err(ApiError::new(400, "That isn't an Ethereum address. Sending to another network's address would lose the funds.")),
+    }
+}
+
+/// Check a token contract address by the same rule as [`evm_destination`].
+fn evm_token(token: &str) -> Result<(), ApiError> {
+    crate::evm::check_address_str(token).map(|_| ()).map_err(|_| ApiError::new(400, format!("{token} is not a token contract")))
+}
+
 /// Build and sign an Ethereum transfer of ETH (`token` None) or an ERC-20 from
 /// `from` (`key`'s address). `amount` None moves everything: for ETH, the
 /// balance less the worst-case fee.
 pub async fn prepare_ethereum(key: &PrivateKey, from: &str, url: &str, to: &str, amount: Option<BigInt>, token: Option<&str>) -> Result<Value, ApiError> {
-    let to = to.trim();
-    outscript::decode_evm_address(to).map_err(|_| ApiError::new(400, "That isn't an Ethereum address. Sending to another network's address would lose the funds."))?;
+    let to = evm_destination(to)?;
+    let to = to.as_str();
+    // The token keeps the caller's spelling: it names the asset in the reply.
     if let Some(token) = token {
-        outscript::decode_evm_address(token).map_err(|_| ApiError::new(400, format!("{token} is not a token contract")))?;
+        evm_token(token)?;
     }
     let assets = crate::rpc::call_async(url, "modchain_assets", json!([from])).await.map_err(ApiError::internal)?;
     let assets = scan::ethereum_assets(&assets).map_err(|e| ApiError::new(502, e))?;
@@ -405,4 +425,27 @@ pub async fn broadcast(chain: &super::Chain, raw: &str, rpc: Option<&str>) -> Re
     }
     .map_err(|e| ApiError::new(502, e.to_string()))?;
     reply.as_str().map(str::to_owned).ok_or_else(|| ApiError::new(502, "the node returned no transaction id"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Sweep destinations follow `evm::check_address`: all-lowercase and
+    /// all-uppercase accepted, a bad mixed-case checksum refused.
+    #[test]
+    fn sweep_destination_uses_the_shared_eip55_rule() {
+        let good = "0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed";
+        assert_eq!(evm_destination(good).unwrap(), good);
+        assert_eq!(evm_destination(&format!(" {} ", good.to_lowercase())).unwrap(), good);
+        assert_eq!(evm_destination("0x5AAEB6053F3E94C9B9A09F33669435E7EF1BEAED").unwrap(), good);
+        let bad = evm_destination("0x5AAeb6053F3E94C9b9A09f33669435E7Ef1BeAed").unwrap_err();
+        assert!(bad.message.contains("checksum"), "{}", bad.message);
+        for junk in ["", "0x1234", "bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq", "5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed"] {
+            assert_eq!(evm_destination(junk).unwrap_err().code, 400, "{junk}");
+        }
+        assert!(evm_token("0xA0B86991C6218B36C1D19D4A2E9EB0CE3606EB48").is_ok());
+        assert!(evm_token("0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48").is_ok());
+        assert!(evm_token("0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB4A").is_err());
+    }
 }
