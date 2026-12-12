@@ -15,6 +15,13 @@ on:
 permissions:
   contents: read
 
+# A newer push to master supersedes a master build still in progress. Tag
+# builds (release assets) are never cancelled: each tag is its own group and
+# cancel-in-progress is off for tags.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
 jobs:
   build-linux:
     runs-on: ubuntu-latest
