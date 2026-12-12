@@ -234,3 +234,9 @@
   .kt-kv dd { margin-bottom: 6px; }
   .kt-lookup { flex-wrap: wrap; }
 }
+
+/* EIP-7702: a delegation hands an account to contract code */
+.kt-danger { padding: 12px 14px; border-radius: var(--r-chip); border: 2px solid var(--danger); color: var(--danger); background: color-mix(in srgb, var(--danger) 8%, var(--surface)); overflow-wrap: anywhere; }
+.kt-danger.revoke { border-color: var(--warn); color: var(--warn); background: color-mix(in srgb, var(--warn) 8%, var(--surface)); }
+.kt-danger .kt-check { color: var(--text); font-weight: 600; }
+.kt-danger-addr { font-size: 15px; font-weight: 600; }

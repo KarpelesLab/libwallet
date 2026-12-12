@@ -1,5 +1,6 @@
 // EVM transactions in the key tool (docs/keytool.md, "EVM"): any chain id,
-// legacy / EIP-2930 / EIP-1559, a call builder (ABI signature, ERC-20
+// legacy / EIP-2930 / EIP-1559 / EIP-4844 (blob hashes given) / EIP-7702
+// (set code: delegations, signed here only after an explicit confirmation), a call builder (ABI signature, ERC-20
 // transfer / approve, raw calldata), access list; preview, sign, prepare for
 // an external signer and attach its signature, preview any raw transaction.
 // Fill and broadcast are online and only run when pressed.
@@ -7,7 +8,7 @@
 import {
   EVM_CHAINS, toBase, fromBase, wholeNumber, group, el, button, input, textarea, select, setOptions, field, row, stack,
   errorLine, hint, note, subhead, details, buttons, busy, outBlock, kvList, warningList, keyName, rpcChooser,
-  parseJson, lines,
+  parseJson, lines, checkbox,
 } from './tx-common.mjs';
 
 const NATIVE_DECIMALS = 18;
@@ -43,11 +44,68 @@ export function abiArgs(text) {
 
 const opt = v => String(v ?? '').trim();
 
+/** The types whose fee is maxFeePerGas + maxPriorityFeePerGas. */
+export const dynamicFee = t => t === 'eip1559' || t === 'eip4844' || t === 'eip7702';
+export const ZERO_ADDRESS = '0x0000000000000000000000000000000000000000';
+
+/**
+ * The authorizationList of an EIP-7702 form state:
+ * {mode: none|delegate|revoke, authorityKey, delegate, nonce, anyChain, presigned (JSON text)}.
+ * Pre-signed entries go first, as given; then the one a held key signs here
+ * (the engine signs it only with the confirmation flags).
+ */
+export function authorizationList(a, chainId) {
+  const list = [];
+  if (opt(a?.presigned)) {
+    const pre = parseJson(a.presigned, 'Signed authorizations');
+    const arr = Array.isArray(pre) ? pre : [pre];
+    for (const e of arr) {
+      if (!e || typeof e !== 'object' || e.r == null || e.s == null || (e.yParity ?? e.v) == null) {
+        throw new Error('Signed authorizations: each {chainId, address, nonce, yParity, r, s}.');
+      }
+    }
+    list.push(...arr);
+  }
+  if (a && a.mode && a.mode !== 'none') {
+    if (!a.authorityKey) throw new Error('Choose the key whose account is delegated.');
+    let address = ZERO_ADDRESS;
+    if (a.mode === 'delegate') {
+      address = opt(a.delegate);
+      if (!/^0x[0-9a-fA-F]{40}$/.test(address)) throw new Error('Delegate: the contract address, 0x + 40 hex digits.');
+      if (/^0x0{40}$/.test(address)) throw new Error('Delegate: the zero address revokes; choose “Revoke” for that.');
+    }
+    const e = { chainId: a.anyChain ? 0 : Number(chainId), address, key: a.authorityKey };
+    if (opt(a.nonce)) e.nonce = Number(wholeNumber(a.nonce, 'Authorization nonce'));
+    list.push(e);
+  }
+  if (!list.length) throw new Error('An EIP-7702 transaction carries at least one authorization.');
+  return list;
+}
+
+/** The confirmation flags of evmSign / evmSignAuthorization: only what was ticked. */
+export function confirmFlags(a) {
+  const f = {};
+  if (a?.confirmDelegation) f.ConfirmDelegation = true;
+  if (a?.confirmAnyChain) f.ConfirmAnyChain = true;
+  return f;
+}
+
+/** BlobSidecar parameter: go-ethereum's {blobs, commitments, proofs} JSON, or nothing. */
+export function blobSidecar(text) {
+  if (!opt(text)) return {};
+  const sc = parseJson(text, 'Blob sidecar');
+  if (!sc || !Array.isArray(sc.blobs) || !Array.isArray(sc.commitments) || !Array.isArray(sc.proofs ?? sc.cellProofs)) {
+    throw new Error('Blob sidecar: {blobs, commitments, proofs}, 0x hex each.');
+  }
+  return { BlobSidecar: { blobs: sc.blobs, commitments: sc.commitments, proofs: sc.proofs ?? sc.cellProofs, ...(sc.version != null ? { version: sc.version } : {}) } };
+}
+
 /**
  * The engine's Tx spec for a form state:
  * {key, chainId, type, nonce, gas, gasPrice, maxFee, maxPriority (gwei),
  *  to, value (native coin), call: {mode: none|abi|erc20Transfer|erc20Approve|raw,
- *  signature, args, recipient, amount, decimals, max, data}, accessList (JSON text)}
+ *  signature, args, recipient, amount, decimals, max, data}, accessList (JSON text),
+ *  blob: {hashes (one per line), maxFeePerBlobGas (gwei)}, auth: see authorizationList}
  * Empty nonce / gas / fees are left out (Fill completes them).
  */
 export function evmSpec(s) {
@@ -57,7 +115,7 @@ export function evmSpec(s) {
   if (opt(s.nonce)) tx.nonce = Number(wholeNumber(s.nonce, 'Nonce'));
   if (opt(s.gas)) tx.gas = Number(wholeNumber(s.gas, 'Gas limit'));
   const gwei = (v, what) => { try { return toBase(v, GWEI); } catch (e) { throw new Error(`${what}: ${e.message}`); } };
-  if (s.type === 'eip1559') {
+  if (dynamicFee(s.type)) {
     if (opt(s.maxFee)) tx.maxFeePerGas = gwei(s.maxFee, 'Max fee');
     if (opt(s.maxPriority)) tx.maxPriorityFeePerGas = gwei(s.maxPriority, 'Priority fee');
   } else if (opt(s.gasPrice)) {
@@ -98,6 +156,18 @@ export function evmSpec(s) {
     const al = parseJson(s.accessList, 'Access list');
     if (!Array.isArray(al)) throw new Error('Access list: a JSON array of {address, storageKeys}.');
     tx.accessList = al;
+  }
+  if (s.type === 'eip4844') {
+    if (!tx.to) throw new Error('A blob transaction needs a recipient: it cannot deploy a contract.');
+    const hashes = lines(s.blob?.hashes);
+    if (!hashes.length) throw new Error('Blob versioned hashes: one or more, one per line (0x01…).');
+    for (const h of hashes) if (!/^0x01[0-9a-fA-F]{62}$/.test(h)) throw new Error(`Blob versioned hash ${h}: 0x01 + 31 bytes.`);
+    tx.blobVersionedHashes = hashes;
+    if (opt(s.blob?.maxFeePerBlobGas)) tx.maxFeePerBlobGas = gwei(s.blob.maxFeePerBlobGas, 'Max fee per blob gas');
+  }
+  if (s.type === 'eip7702') {
+    if (!tx.to) throw new Error('A set-code transaction needs a recipient: it cannot deploy a contract.');
+    tx.authorizationList = authorizationList(s.auth, tx.chainId);
   }
   return tx;
 }
@@ -144,7 +214,8 @@ function build() {
   ui.chain = select([...EVM_CHAINS.map(c => [String(c.id), `${c.name} (${c.id})`]), ['custom', 'Another chain id…']], { value: '1' });
   ui.chainId = input({ mono: true, inputMode: 'numeric', placeholder: 'e.g. 31337 or 0x7a69' });
   ui.chainIdField = field('Chain id', ui.chainId, 'Offline, any chain id works. Online, a chain not listed needs a custom RPC on a host this page may reach.');
-  ui.type = select([['eip1559', 'EIP-1559 (type 2)'], ['legacy', 'Legacy (type 0, EIP-155)'], ['eip2930', 'EIP-2930 (type 1, access list)']], { value: 'eip1559' });
+  ui.type = select([['eip1559', 'EIP-1559 (type 2)'], ['legacy', 'Legacy (type 0, EIP-155)'], ['eip2930', 'EIP-2930 (type 1, access list)'],
+    ['eip7702', 'EIP-7702 (type 4, set code: delegation)'], ['eip4844', 'EIP-4844 (type 3, blobs)']], { value: 'eip1559' });
   ui.chain.addEventListener('change', chainChanged);
   ui.type.addEventListener('change', typeChanged);
   ui.keyHint = hint('');
@@ -188,6 +259,9 @@ function build() {
   ui.raw = stack(12, field('Calldata', ui.rawData));
   ui.callMode.addEventListener('change', callChanged);
   form.append(field('What', ui.callMode), toField, ui.erc20, ui.abi, ui.raw, ui.valueField);
+  ui.setCode = buildSetCode();
+  ui.blob = buildBlob();
+  form.append(ui.setCode, ui.blob);
 
   // Nonce, gas, fees
   ui.nonce = input({ mono: true, inputMode: 'numeric', placeholder: 'e.g. 0', cls: 'kt-num' });
@@ -253,6 +327,8 @@ function refreshKeys() {
     : [['', 'Add a secp256k1 key on the Keys tab first']]);
   if (keys.some(k => k.Id === prev)) ui.key.value = prev;
   keyChanged();
+  refreshAuthKeys();
+  authChanged();
 }
 
 /** A watch-only sender: Sign builds the transaction unsigned, for its owner. */
@@ -273,9 +349,114 @@ function chainChanged() {
 
 function typeChanged() {
   const t = ui.type.value;
-  ui.fees1559.hidden = t !== 'eip1559';
-  ui.feesLegacy.hidden = t === 'eip1559';
+  ui.fees1559.hidden = !dynamicFee(t);
+  ui.feesLegacy.hidden = dynamicFee(t);
+  ui.setCode.hidden = t !== 'eip7702';
+  ui.blob.hidden = t !== 'eip4844';
   feeHint();
+  authChanged();
+}
+
+// --- EIP-7702: delegation ---------------------------------------------------------------
+
+function buildSetCode() {
+  ui.authKey = select([]);
+  ui.authMode = select([['delegate', 'Delegate the account to a contract'], ['revoke', 'Revoke its delegation (zero address)'],
+    ['none', 'None of mine (only signed ones below)']], { value: 'delegate' });
+  ui.delegate = input({ mono: true, placeholder: '0x… the contract whose code the account will run' });
+  ui.authNonce = input({ mono: true, inputMode: 'numeric', placeholder: 'empty: the sender’s, tx nonce + 1', cls: 'kt-num' });
+  ui.anyChain = checkbox('Valid on every chain (chain id 0)');
+  ui.authPresigned = textarea({ rows: 3, placeholder: '[{"chainId": 1, "address": "0x…", "nonce": 0, "yParity": 1, "r": "0x…", "s": "0x…"}]' });
+  ui.danger = el('div', 'kt-danger stack gap-8');
+  ui.dangerText = el('p', 'kt-danger-text');
+  ui.dangerDelegate = el('p', 'kt-mono kt-danger-addr');
+  ui.confirmDelegation = checkbox('');
+  ui.confirmAnyChain = checkbox('I understand this authorization is valid on EVERY EVM chain, and anyone can submit it there');
+  ui.danger.append(el('strong', '', 'Delegation hands over this account'), ui.dangerText, ui.dangerDelegate, ui.confirmDelegation.label, ui.confirmAnyChain.label);
+  ui.authSoloErr = errorLine();
+  ui.authSoloBtn = button('btn subtle sm', 'Sign this authorization only (for a sponsor)', signAuthorizationOnly);
+  ui.authSoloOut = el('div', 'stack gap-8');
+  // a confirmation stands for what was shown: any change clears it
+  for (const c of [ui.authKey, ui.authMode, ui.delegate, ui.anyChain.box, ui.chain, ui.chainId]) {
+    c.addEventListener(c.tagName === 'SELECT' || c.type === 'checkbox' ? 'change' : 'input', () => {
+      ui.confirmDelegation.box.checked = false;
+      ui.confirmAnyChain.box.checked = false;
+      authChanged();
+    });
+  }
+  return stack(12, subhead('Authorizations (EIP-7702)'),
+    row(field('Account delegated (held key)', ui.authKey, null, { grow: true }), field('Action', ui.authMode)),
+    field('Delegate contract', ui.delegate, 'From then on its code runs whenever the account is called, and can move everything the account holds.'),
+    row(field('Authorization nonce', ui.authNonce, 'The account’s current nonce; + 1 when it also sends this transaction (the default then).', { optional: true })),
+    ui.anyChain.label,
+    ui.danger,
+    field('Signed authorizations', ui.authPresigned, 'Signed elsewhere, carried as is (their signatures are checked).', { optional: true }),
+    ui.authSoloBtn, ui.authSoloErr, ui.authSoloOut);
+}
+
+function refreshAuthKeys() {
+  const prev = ui.authKey.value;
+  const keys = api.keys().filter(k => k.Curve === 'secp256k1' && !k.Watch);
+  setOptions(ui.authKey, keys.length ? keys.map(k => [k.Id, `${keyName(k)} · ${k.Addresses?.evm || ''}`]) : [['', 'No secp256k1 key with its secret']]);
+  if (keys.some(k => k.Id === prev)) ui.authKey.value = prev;
+  else if (keys.some(k => k.Id === ui.key.value)) ui.authKey.value = ui.key.value;
+}
+
+function authChanged() {
+  if (!ui.setCode) return;
+  const mode = ui.authMode.value;
+  const authority = api.keys().find(k => k.Id === ui.authKey.value)?.Addresses?.evm || 'the account';
+  const delegate = opt(ui.delegate.value);
+  const any = ui.anyChain.box.checked;
+  const chainText = any ? 'on EVERY EVM chain (chain id 0)' : `on chain ${ui.chain.value === 'custom' ? opt(ui.chainId.value) || '?' : ui.chain.value}`;
+  ui.delegate.disabled = mode !== 'delegate';
+  ui.authNonce.disabled = mode === 'none';
+  ui.anyChain.label.hidden = mode === 'none';
+  ui.danger.hidden = mode === 'none' || ui.type.value !== 'eip7702';
+  ui.danger.classList.toggle('revoke', mode === 'revoke');
+  ui.confirmAnyChain.label.hidden = !any;
+  if (mode === 'revoke') {
+    ui.dangerText.textContent = `This clears the delegation of ${authority} ${chainText}: it becomes a plain account again.`;
+    ui.dangerDelegate.textContent = '';
+    ui.confirmDelegation.label.hidden = true;
+  } else {
+    ui.dangerText.textContent = `Signing this authorization lets the contract below control ${authority} ${chainText}: its code can move every coin and token the account holds, now and later, until the delegation is revoked. Only for a contract you have checked and trust.`;
+    ui.dangerDelegate.textContent = `Delegate: ${delegate || '(enter the contract address)'}`;
+    ui.confirmDelegation.label.hidden = false;
+    ui.confirmDelegation.label.lastChild.textContent = ` I trust the contract ${delegate || '…'} with everything ${authority} holds`;
+  }
+}
+
+const authState = () => ({
+  mode: ui.authMode.value, authorityKey: ui.authKey.value, delegate: ui.delegate.value, nonce: ui.authNonce.value,
+  anyChain: ui.anyChain.box.checked, presigned: ui.authPresigned.value,
+  confirmDelegation: ui.confirmDelegation.box.checked, confirmAnyChain: ui.confirmAnyChain.box.checked,
+});
+
+async function signAuthorizationOnly() {
+  await busy(ui.authSoloBtn, 'Signing…', ui.authSoloErr, async () => {
+    const a = authState();
+    if (a.mode === 'none') throw new Error('Choose Delegate or Revoke first.');
+    if (!opt(a.nonce)) throw new Error('Authorization nonce: the account’s current nonce (+ 1 if it also sends the transaction).');
+    const [entry] = authorizationList({ ...a, presigned: '' }, chainIdOf(ui.chain.value === 'custom' ? ui.chainId.value : ui.chain.value));
+    const { key, ...Authorization } = entry;
+    const r = await api.kt('evmSignAuthorization', { Key: key, Authorization, ...confirmFlags(a) });
+    const w = warningList(r.Warnings);
+    ui.authSoloOut.replaceChildren(...[w, outBlock('Signed authorization (for the sponsor’s authorizationList)', JSON.stringify(r.Authorization, null, 2), { rows: true })].filter(Boolean));
+  });
+}
+
+// --- EIP-4844: blobs --------------------------------------------------------------------
+
+function buildBlob() {
+  ui.blobHashes = textarea({ rows: 2, placeholder: '0x01… one versioned hash per line' });
+  ui.blobFee = input({ mono: true, inputMode: 'decimal', placeholder: 'gwei' });
+  ui.blobSidecar = textarea({ rows: 3, placeholder: '{"blobs": ["0x…"], "commitments": ["0x…"], "proofs": ["0x…"]}' });
+  return stack(12, subhead('Blobs (EIP-4844)'),
+    note('This page has no KZG library: the blobs’ versioned hashes, commitments and proofs are computed elsewhere. The transaction signed here names the blobs by their hashes; nodes take it with the blobs (the sidecar) only.'),
+    field('Blob versioned hashes', ui.blobHashes),
+    field('Max fee per blob gas (gwei)', ui.blobFee, 'Fill asks the node (twice the blob base fee).', { optional: true }),
+    field('Blob sidecar (JSON)', ui.blobSidecar, 'go-ethereum’s form. Needed to broadcast: it gives the network form. Checked against the hashes; the proofs are the node’s to verify.', { optional: true }));
 }
 
 function callChanged() {
@@ -313,9 +494,9 @@ function feeHint() {
   ui.feeHint.className = 'kt-hint';
   try {
     const gas = ui.gas.value.trim();
-    const price = ui.type.value === 'eip1559' ? ui.maxFee.value.trim() : ui.gasPrice.value.trim();
+    const price = dynamicFee(ui.type.value) ? ui.maxFee.value.trim() : ui.gasPrice.value.trim();
     const parts = [];
-    for (const [label, i] of ui.type.value === 'eip1559' ? [['max fee', ui.maxFee], ['priority', ui.maxPriority]] : [['gas price', ui.gasPrice]]) {
+    for (const [label, i] of dynamicFee(ui.type.value) ? [['max fee', ui.maxFee], ['priority', ui.maxPriority]] : [['gas price', ui.gasPrice]]) {
       if (i.value.trim()) parts.push(`${label} ${group(toBase(i.value, GWEI))} wei`);
     }
     if (gas && price && /^\d+$/.test(gas)) {
@@ -344,8 +525,16 @@ function readState() {
       amount: ui.erc20Amount.value, decimals: ui.erc20Decimals.value, max: ui.approveMaxBox.checked, data: ui.rawData.value,
     },
     accessList: ui.accessList.value,
+    blob: { hashes: ui.blobHashes.value, maxFeePerBlobGas: ui.blobFee.value },
+    auth: authState(),
   };
 }
+
+/** What evmSign / evmAttachSignature take beyond Tx: the confirmations, the blob sidecar. */
+const signExtras = () => ({
+  ...(ui.type.value === 'eip7702' ? confirmFlags(authState()) : {}),
+  ...(ui.type.value === 'eip4844' ? blobSidecar(ui.blobSidecar.value) : {}),
+});
 
 const specOf = () => {
   const s = readState();
@@ -367,7 +556,7 @@ async function preview() {
 
 async function sign() {
   const Tx = specOf();
-  const r = await api.kt('evmSign', { Tx, ...hints() });
+  const r = await api.kt('evmSign', { Tx, ...hints(), ...signExtras() });
   lastTx = r.Tx;
   if (r.WatchOnly) {
     showReview(r.Preview, 'Unsigned transaction (watch-only sender)');
@@ -442,6 +631,9 @@ async function fill() {
     if (t.maxFeePerGas) ui.maxFee.value = fromBase(t.maxFeePerGas, GWEI);
     if (t.maxPriorityFeePerGas) ui.maxPriority.value = fromBase(t.maxPriorityFeePerGas, GWEI);
     if (t.gasPrice) ui.gasPrice.value = fromBase(t.gasPrice, GWEI);
+    if (t.maxFeePerBlobGas) ui.blobFee.value = fromBase(t.maxFeePerBlobGas, GWEI);
+    const mine = (t.authorizationList || []).find(a => a.key && a.nonce !== undefined);
+    if (mine && !opt(ui.authNonce.value)) ui.authNonce.value = String(mine.nonce);
     if (t.call && t.call.decimals !== undefined) { ui.erc20Decimals.value = String(t.call.decimals); erc20Hint(); }
     feeHint();
     const host = (() => { try { return new URL(r.Rpc).host; } catch { return 'the node'; } })();
@@ -466,7 +658,7 @@ function previewNode(p) {
   const dec = p.nativeDecimals ?? NATIVE_DECIMALS;
   const sym = p.nativeSymbol || 'native coin';
   const wrap = el('div', 'stack gap-12');
-  const fees = p.type === 'eip1559'
+  const fees = dynamicFee(p.type)
     ? `max ${gweiText(p.maxFeePerGas || '0')}, priority ${gweiText(p.maxPriorityFeePerGas || '0')}`
     : p.gasPrice ? gweiText(p.gasPrice) : '';
   wrap.append(kvList([
@@ -479,6 +671,7 @@ function previewNode(p) {
     ['Gas limit', group(p.gas)],
     ['Fees per gas', fees],
     ['Fee at most', p.maxFeeCost ? `${fromBase(p.maxFeeCost, dec)} ${sym}` : ''],
+    ['Blob fee at most', p.maxBlobFeeCost ? `${fromBase(p.maxBlobFeeCost, dec)} ${sym} (${group(p.blobGas)} blob gas × ${gweiText(p.maxFeePerBlobGas)})` : ''],
     ['Total at most', p.maxTotalCost ? `${fromBase(p.maxTotalCost, dec)} ${sym}` : ''],
     ['Hash', p.hash, { mono: true }],
     ['Signing hash', p.signingHash, { mono: true }],
@@ -495,6 +688,20 @@ function previewNode(p) {
   }
   if (p.data && p.data !== '0x') wrap.append(details('Calldata', outBlock('Calldata (hex)', p.data, { rows: true })));
   if (p.accessList?.length) wrap.append(details('Access list', outBlock('Access list', JSON.stringify(p.accessList, null, 2), { rows: true })));
+  for (const a of p.authorizations || []) {
+    const box = el('div', `kt-danger stack gap-6${a.revocation ? ' revoke' : ''}`);
+    const chainText = a.chainId === '0' ? 'EVERY chain' : `chain ${a.chainId}`;
+    box.append(el('strong', '', a.revocation ? 'Revokes a delegation' : 'Delegates an account'),
+      kvList([
+        ['Account', a.authority || '(signed when the transaction is)', { mono: true }],
+        [a.revocation ? 'Delegate' : 'To the code of', a.revocation ? 'none (zero address)' : a.address, { mono: true }],
+        ['Valid on', chainText],
+        ['Nonce', String(a.nonce)],
+        ['Signed', a.signed ? 'yes' : 'not yet'],
+      ]));
+    wrap.append(box);
+  }
+  if (p.blobVersionedHashes?.length) wrap.append(details(`Blobs (${p.blobVersionedHashes.length})`, outBlock('Versioned hashes', p.blobVersionedHashes.join('\n'), { rows: true })));
   const w = warningList(p.warnings);
   if (w) wrap.append(w);
   return wrap;
@@ -512,7 +719,8 @@ function showSigned(s) {
     kvList([['From', s.from, { mono: true }], ['Chain id', String(s.chainId)], ['Type', s.type]]),
     outBlock('Transaction hash', s.hash),
     outBlock('Raw transaction (hex)', s.raw, { rows: true }),
-    broadcastNode(s.raw, s.chainId));
+    ...(s.networkRaw ? [outBlock('Network form, with the blobs (hex): the one to broadcast', s.networkRaw, { rows: true })] : []),
+    broadcastNode(s.networkRaw || s.raw, s.chainId));
   ui.output.replaceChildren(box);
   box.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
 }
@@ -559,7 +767,7 @@ async function attach() {
   await busy(ui.attachBtn, 'Attaching…', ui.attachErr, async () => {
     const Tx = parseJson(ui.attachTx.value.trim() || 'null', 'Transaction spec');
     if (!Tx || typeof Tx !== 'object') throw new Error('Paste the transaction spec (JSON) first, or use “Prepare unsigned”.');
-    const params = { Tx, ...signatureParams(ui.attachSig.value) };
+    const params = { Tx, ...signatureParams(ui.attachSig.value), ...(Tx.blobVersionedHashes ? blobSidecar(ui.blobSidecar.value) : {}) };
     if (ui.attachFrom.value.trim()) params.From = ui.attachFrom.value.trim();
     const r = await api.kt('evmAttachSignature', params);
     showReview(r.Preview, 'Signed with the external signature');

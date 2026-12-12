@@ -776,7 +776,19 @@ transaction) has a copy button and wraps in monospace.
   signatures, balance) under *Advanced*. Preview, Sign (`evmSign`), Prepare
   unsigned (`evmPrepare`: signing hash and unsigned bytes for an external
   signer), Attach a signature (`evmAttachSignature`), Preview / broadcast a
-  raw transaction, balance of the sender (online).
+  raw transaction, balance of the sender (online). Type EIP-7702 adds an
+  *Authorizations* section: the held key whose account is delegated, the
+  action (delegate to a contract, revoke, or none), the delegate contract,
+  the nonce (empty: the sender's, tx nonce + 1), "valid on every chain",
+  and pasted signed authorizations. A red box names the account, the
+  delegate and the chain, and Sign sends `ConfirmDelegation` only when its
+  "I trust the contract …" box is ticked (`ConfirmAnyChain`: a second box,
+  for chain id 0); any change to the key, delegate, chain or action clears
+  them. *Sign this authorization only* (`evmSignAuthorization`) gives the
+  signed entry for a sponsor. The review shows each authorization in the
+  same red box. Type EIP-4844 adds the blob versioned hashes, the max fee
+  per blob gas and an optional sidecar (JSON); with it the signed output
+  carries the network form, which Broadcast sends.
 - **Solana**: fee payer (a held Ed25519 key, or another address: then the
   result is partly signed), instructions added, removed and reordered (SOL
   transfer, token transfer with optional recipient ATA creation, memo,
