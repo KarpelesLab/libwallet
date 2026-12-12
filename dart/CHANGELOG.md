@@ -26,6 +26,29 @@
   device to sign an output the network would not relay. The web wallet's
   Bitcoin signer takes the same floor (546 satoshi: it signs Bitcoin
   only). Bitcoin transactions are unchanged.
+- **(change) Air-gapped PSBT summary: dropped change is fee.** In
+  `AirgapSignRequest.payload['summary']`, `fee_sats` now includes a change
+  left to the fee (at or below the chain's dust floor) and `change_sats` is
+  0 when there is no change output, so `amount_sats + fee_sats +
+  change_sats` is what the inputs hold. It used to report that change as
+  `change_sats` and leave it out of `fee_sats`. The PSBT is unchanged.
+- **(change) Air-gapped Litecoin, Dogecoin and Bitcoin Cash use their own
+  account.** `airgap.signRequest` signs a bitcoin-family `ChainId` only
+  with the signer's account of that coin type (Litecoin 2, e.g.
+  `m/49'/2'/0'`; Dogecoin 3, `m/44'/3'/0'`; Bitcoin Cash 145; Bitcoin 0).
+  A request with another chain's account (typically the Bitcoin one) used
+  to name `m/84'/0'` keys in the PSBT, or failed with "address encode:
+  unsupported network" for Dogecoin change; it is now refused, the error
+  naming the wallet's account for that chain, or saying the device
+  exported none. Dogecoin and Bitcoin Cash are signed with a P2PKH account
+  and coins (P2PKH change). Any other `ChainId` is refused, and the
+  recipient must be an address of the request's chain (a testnet or
+  Litecoin address on a Bitcoin request is refused). Pass the chain's
+  account and its `ChainId`. Bitcoin requests are unchanged.
+- **(change) Web wallet Bitcoin signer checks its addresses.** The wasm
+  `sign_bitcoin_tx` refuses a `to` or `changeAddress` that is not a Bitcoin
+  mainnet address (testnet, Litecoin, Bitcoin Cash, malformed) before
+  signing, the change address even when no change output is made.
 
 - **(new) WalletConnect reconnects to the relay by itself.** When the
   relay drops the connection, libwallet dials again with jittered

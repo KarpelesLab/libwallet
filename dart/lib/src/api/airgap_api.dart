@@ -190,6 +190,14 @@ class AirgapApi {
   /// Missing nonce/gas/fees/blockhash/UTXOs are filled from the node ([rpc] or
   /// [network], else the account chain's current/default network) unless
   /// [offline] is true, in which case the transaction must be complete.
+  ///
+  /// A bitcoin-family `ChainId` (`bitcoin` by default, `litecoin`, `dogecoin`,
+  /// `bitcoin-cash`) is signed only with the signer's account for that chain,
+  /// by the coin type of its path: Bitcoin `m/…/0'/…`, Litecoin `m/…/2'/…`,
+  /// Dogecoin `m/…/3'/…` (P2PKH, as Dogecoin has no segwit), Bitcoin Cash
+  /// `m/…/145'/…` (P2PKH). Another account is refused, the error naming the
+  /// wallet's account for the chain when it has one. The recipient must be an
+  /// address of that chain.
   Future<AirgapSignRequest> signRequest({
     required String account,
     required Map<String, dynamic> transaction,
@@ -459,6 +467,12 @@ class AirgapSignRequest {
   final List<String> parts;
   /// The unsigned material for other channels: `psbt` (base64), `signData`
   /// (hex), `message` (base58), plus a `summary`.
+  ///
+  /// A bitcoin `summary` is `{to, amount_sats, fee_sats, change_sats, inputs,
+  /// outputs, feeRate, chainId}`: `fee_sats` is what the transaction pays
+  /// (inputs minus outputs), including a change too small to be an output
+  /// (at most the chain's dust floor), and `change_sats` is the change
+  /// output's amount, 0 when there is none.
   final Map<String, dynamic> payload;
 
   AirgapSignRequest.fromJson(Map<String, dynamic> j)

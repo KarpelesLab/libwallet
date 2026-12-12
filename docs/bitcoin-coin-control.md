@@ -51,7 +51,10 @@ address (`m/1/<n>`). A change at or below the chain's floor is not made an
 output: it is left to the fee. The floor is 546 satoshi, Litecoin 5460,
 Dogecoin 0.01 DOGE (see the dust table in [keytool.md](keytool.md)), and
 every signer uses it: this plan, the air-gapped signer's request and the
-web wallet's Bitcoin signer.
+web wallet's Bitcoin signer. Change left to the fee is fee everywhere it is
+reported: in this plan's `Fee`, and in the air-gapped request's
+`payload.summary`, whose `fee_sats` includes it and whose `change_sats` is
+0 when there is no change output.
 
 The reply (amounts in satoshi):
 
@@ -166,6 +169,21 @@ behaviour; delete it and create it again to reach the key's own coins.
 the change address in the account's own script type. The prepared
 `Transaction` is the explicit `{UTXOs, Outputs}` form the Ledger, CatCard and
 air-gapped paths already take; the device then shows and signs it.
+
+A Ledger or a CatCard signs Bitcoin only. An air-gapped signer
+(`Airgap:signRequest`) also signs Litecoin, Dogecoin and Bitcoin Cash, each
+with **its own account**: a multi-coin device (Keystone, Passport…) exports
+one account per coin, and the request's `ChainId` must match the coin type
+of the account's path: `bitcoin` 0 (`m/84'/0'/0'`…), `litecoin` 2
+(`m/49'/2'/0'` on a Keystone), `dogecoin` 3 (`m/44'/3'/0'`), `bitcoin-cash`
+145. A request with another chain's account (a Litecoin send from the
+Bitcoin `m/84'/0'` account, say) is refused, and the error names the
+wallet's account for that chain, or says the device exported none. Dogecoin
+and Bitcoin Cash have no segwit: they are signed with a P2PKH account and
+P2PKH coins only, so their change is P2PKH. Any other `ChainId` is refused.
+Every output address, as for the wallet's own sends, must be one of the
+request's chain: a testnet or Litecoin address on a Bitcoin request is
+refused.
 
 ## Dart
 

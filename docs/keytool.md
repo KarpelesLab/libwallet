@@ -317,8 +317,9 @@ per soft-dust output is not added to the fee). Every other signer uses the
 same per-chain floor (`bitcoin::change_floor`): 546, Litecoin 5460 (its
 highest, P2PKH), Dogecoin 0.01 DOGE. That is the wallet's own sends
 (`bitcoin.rs`), the air-gapped signer's `{To, Amount}` request
-(`airgap/sign.rs`) and the web wallet's signer (`walletcore.rs`, Bitcoin
-only, so 546).
+(`airgap/sign.rs`, whose `summary.fee_sats` counts the dropped change) and
+the web wallet's signer (`walletcore.rs`, Bitcoin only, so 546; it refuses
+a recipient or change address that is not a Bitcoin mainnet one).
 
 Privacy defaults, applied here rather than in the engine:
 

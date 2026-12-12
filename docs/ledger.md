@@ -94,6 +94,9 @@ address on the device and fails if it is not the one libwallet holds.
 > explicit `{UTXOs: [{txid, vout, amount, path}], Outputs: [{address, amount,
 > path?}]}` — every input is spent, what is left over is the fee, and an
 > output with a `path` (`m/1/5`) is marked as the account's own.
+> An air-gapped signer also signs Litecoin, Dogecoin and Bitcoin Cash, each
+> with the device's account for that coin type only (see
+> [bitcoin-coin-control.md](bitcoin-coin-control.md#hardware-wallets)).
 
 ```
 Ledger:signTransaction {Account, Transaction, Network?|RPC?, Offline?, Broadcast?}
