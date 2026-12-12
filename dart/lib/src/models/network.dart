@@ -122,8 +122,8 @@ class Network {
           json['ResolvedBlockExplorer'] as String? ?? '',
       testNet: json['TestNet'] as bool? ?? false,
       priority: json['Priority'] as int? ?? 0,
-      created: DateTime.parse(json['Created'] as String),
-      updated: DateTime.parse(json['Updated'] as String),
+      created: _time(json['Created']),
+      updated: _time(json['Updated']),
       txHistoryProvider: json['TxHistoryProvider'] as String? ?? '',
     );
   }
@@ -185,4 +185,14 @@ class Network {
     }
     return '?cluster=$chainId';
   }
+}
+
+/// A `Created` / `Updated` timestamp; a network libwallet has not saved
+/// (a dApp proposal, a registry chain) may have none: epoch then.
+DateTime _time(dynamic v) {
+  if (v is String && v.isNotEmpty) {
+    final t = DateTime.tryParse(v);
+    if (t != null) return t;
+  }
+  return DateTime.fromMillisecondsSinceEpoch(0, isUtc: true);
 }

@@ -1,5 +1,6 @@
 import '../client/transport.dart';
 import '../client/response.dart';
+import '../models/address_validation.dart';
 import '../models/key_description.dart';
 import '../models/max_sendable_result.dart';
 import '../models/transaction.dart';
@@ -105,6 +106,21 @@ class TransactionApi {
   Future<TransactionSimulation> simulate(UnsignedTransaction tx) async {
     final data = await _conn.request('Transaction:simulate', 'POST', tx.toJson());
     return TransactionSimulation.fromJson(data as Map<String, dynamic>);
+  }
+
+  /// Check an EVM address the way every libwallet signer does
+  /// (`Address:validate`), so a send form can refuse a bad EIP-55
+  /// checksum before anything is built and warn about an address
+  /// written without one. [chain] is `evm` (the only one supported).
+  Future<AddressValidation> validateAddress(
+    String address, {
+    String chain = 'evm',
+  }) async {
+    final data = await _conn.request('Address:validate', 'POST', {
+      'Address': address,
+      'Chain': chain,
+    });
+    return AddressValidation.fromJson(Map<String, dynamic>.from(data as Map));
   }
 
   /// Sign and send a transaction. Yields progress, then the final signed

@@ -238,7 +238,12 @@ class ConnectRequest extends PendingRequest {
 ///
 /// The payload carries pre-decoded data so the approval sheet can
 /// render rich content without a follow-up `Transaction:simulate`
-/// round-trip:
+/// round-trip. libwallet simulates the transaction when it raises the
+/// request, best-effort and bounded in time (`Web3:setSimulationTimeout`,
+/// 2.5 s by default): when the simulation failed or ran out of time,
+/// [effectsUnavailable] says why, the decoded/effect fields are empty, and
+/// [warnings] carries `simulation_unavailable`. The simulation never
+/// changes what is signed.
 /// - [decodedMethod] / [decodedArgs] — recognised top-level
 ///   operation ("native_transfer", "erc20_transfer",
 ///   "erc20_approve", …)
@@ -248,8 +253,10 @@ class ConnectRequest extends PendingRequest {
 ///   erc20_approve_unlimited, …)
 /// - [willRevert] / [revertReason]
 /// - [feeAmount] / [feeDecimals] / [feeSymbol]
-/// - [networkName] for context
-/// - [sizeBytes] / [raw] for the developer view
+/// - [from], [network] / [networkId] / [networkName] for context
+/// - [sizeBytes] / [raw] for the developer view (Solana / Bitcoin
+///   family; an EVM request is not built before approval, see
+///   [evmTransaction])
 /// - chain-specific extras: [evmTransaction], [solanaUnitsConsumed],
 ///   [solanaLogs], [bitcoinInputs], [bitcoinOutputs], [bitcoinFeeSats]
 class TransactionSignRequest extends PendingRequest {
@@ -297,10 +304,11 @@ class TransactionSignRequest extends PendingRequest {
   /// Network display name.
   String get networkName => _v?['networkName'] as String? ?? '';
 
-  /// Approximate serialized tx size in bytes.
+  /// Size of [raw] in bytes (Solana / Bitcoin family; 0 on EVM).
   int get sizeBytes => (_v?['sizeBytes'] as num?)?.toInt() ?? 0;
 
-  /// Raw tx — hex on EVM/Bitcoin, base64 on Solana. For dev-mode
+  /// Raw tx — hex on Bitcoin, base64 on Solana; empty on EVM (the
+  /// transaction is built and signed on approval). For dev-mode
   /// "see raw" panels.
   String get raw => _v?['raw'] as String? ?? '';
 
@@ -346,6 +354,16 @@ class TransactionSignRequest extends PendingRequest {
         .toList();
   }
 
+  /// True when the transaction was simulated (the decoded / effect /
+  /// fee fields come from that simulation).
+  bool get simulated => _v?['simulated'] == true;
+
+  /// Why the transaction could not be simulated (failed, timed out, or
+  /// simulation turned off); empty when it was. Show the user that the
+  /// effects are unknown.
+  String get effectsUnavailable =>
+      _v?['effectsUnavailable'] as String? ?? '';
+
   /// True when simulate predicts the tx will revert / fail.
   bool get willRevert => _v?['willRevert'] == true;
 
@@ -362,8 +380,9 @@ class TransactionSignRequest extends PendingRequest {
   /// Native currency symbol for the fee.
   String get feeSymbol => _v?['feeSymbol'] as String? ?? '';
 
-  /// EVM-specific: full Transaction record (gas, nonce, data, etc.).
-  /// Null on non-EVM chains.
+  /// EVM-specific: the transaction as it will be signed (to, value,
+  /// data, any gas / nonce / fee fields the dApp set). Gas, nonce and
+  /// fees it left out are filled in on approval. Null on non-EVM chains.
   Transaction? get evmTransaction {
     final v = _v?['evmTransaction'];
     return v is Map ? Transaction.fromJson(Map<String, dynamic>.from(v)) : null;
@@ -434,7 +453,9 @@ class TransactionSignRequest extends PendingRequest {
 ///   message (ERC-2612 / DAI permit, Permit2, Seaport order)
 /// - [isSiwe] / [isSiws] / [siweFields] — auto-detected
 ///   Sign-In-With-Ethereum / Sign-In-With-Solana pattern
-/// - [warnings] — advisories (e.g. message contains a URL)
+/// - [from] — the signing address
+/// - [warnings] — advisories (`message_not_text` for a message that is
+///   not readable text, sign-in and typed-data warnings)
 class MessageSignRequest extends PendingRequest {
   MessageSignRequest._(Map<String, dynamic> j)
       : super(
@@ -483,7 +504,8 @@ class MessageSignRequest extends PendingRequest {
   /// (hex-encoded display) for binary messages.
   String get messageText => _v?['messageText'] as String? ?? '';
 
-  /// EIP-712 parsed object `{types, domain, primaryType, message}`.
+  /// EIP-712 parsed object `{types, domain, primaryType, message}`,
+  /// reduced to the fields its types declare: exactly what is signed.
   /// Null for non-typed-data methods.
   Map<String, dynamic>? get structuredData {
     final v = _v?['structuredData'];
@@ -812,8 +834,11 @@ class TxSignBitcoinIO {
 /// - [knownName] — the name the registry associates with this
 ///   chainId. Mismatch vs. [network.name] is a phishing vector
 ///   ("chain 1 with name MyMainnet" = definitely not Ethereum)
-/// - [alreadyExists] — true when the chain is already registered;
-///   approval is a no-op
+/// - [alreadyExists] — true when the chain is already registered
+///   (libwallet answers such a request without a prompt, so this is
+///   false in practice)
+/// - [warnings] — `network_symbol_mismatch` when the proposed currency
+///   symbol is not the registry's for that chainId
 class AddNetworkRequest extends PendingRequest {
   AddNetworkRequest._(Map<String, dynamic> j)
       : super(
@@ -860,59 +885,46 @@ class AddNetworkRequest extends PendingRequest {
 
   /// True when [network.name] differs from [knownName] — the dApp
   /// is proposing a different label for a well-known chainId.
-  /// Surface as a strong warning.
+  /// Registry names are often longer than what dApps send
+  /// ("Ethereum Mainnet" / "Ethereum"), so show both rather than
+  /// blocking on this alone.
   bool get nameMismatch {
     if (!isKnown || knownName.isEmpty) return false;
     final n = network?.name ?? '';
     return n.isNotEmpty && n != knownName;
   }
+
+  /// Advisories the approval sheet should surface.
+  List<TxSignWarning> get warnings {
+    final list = _v?['warnings'];
+    if (list is! List) return const [];
+    return list
+        .whereType<Map>()
+        .map((e) => TxSignWarning.fromJson(Map<String, dynamic>.from(e)))
+        .toList();
+  }
 }
 
 
-/// Every network switch comes through this single request type —
-/// whether the dApp explicitly asked for a specific chain
-/// (`wallet_switchEthereumChain`) or triggered it implicitly by
-/// calling an action method on a chain family that doesn't match
-/// the wallet's current network.
+/// A dApp asked to switch the wallet's EVM chain
+/// (`wallet_switchEthereumChain`). libwallet raises it only for a chain
+/// that is stored or in its chain registry (others get EIP-1193 4902).
 ///
-/// Two shapes distinguished by which fields are populated:
+/// [targetNetwork] is the chain asked for and [currentNetwork] the one
+/// in use. Render a confirm sheet ("Switch to Polygon?"). When
+/// [isNewNetwork] is true the target is not a network the user saved:
+/// it comes from the chain registry, with its default RPC — say so.
 ///
-/// **Pre-specified target** (dApp named a chain):
-/// [targetNetwork] is non-null. Render a simple confirm sheet
-/// ("Switch to Polygon?"). When [isNewNetwork] is true, the target
-/// isn't in the wallet yet and approval implies Add + Switch —
-/// render "Add and switch to Polygon?" with appropriate warning
-/// copy. [candidateNetworks] is empty in this shape.
+/// Approve with `client.requests.approve(req.id)`. libwallet makes the
+/// target the current network (a registry chain is selected as is, not
+/// saved) and emits `js:chainChanged` to the connected origins and to
+/// the requesting one. The account is unchanged (EVM addresses are the
+/// same on every chain), so `accounts` is not needed; a `network`
+/// passed to approve overrides the target. Hosts do NOT need to call
+/// `client.networks.setCurrent(...)` separately.
 ///
-/// **Picker** (cross-family action method):
-/// [targetNetwork] null, [candidateNetworks] populated. Render a
-/// picker so the user chooses one.
-///
-/// [candidateAccounts] is always populated (accounts whose curve
-/// is compatible with [requestedFamily]); the user always picks an
-/// account to bind to the dApp on the chosen chain.
-///
-/// Approve:
-///
-/// ```dart
-/// // Pre-specified target — Network can be omitted:
-/// await client.requests.approve(
-///   req.id,
-///   accounts: [accountId],
-/// );
-///
-/// // Picker — Network is required:
-/// await client.requests.approve(
-///   req.id,
-///   network: pickedNetwork.id,
-///   accounts: [pickedAccount.id],
-/// );
-/// ```
-///
-/// On approval, libwallet atomically: saves the network if new,
-/// calls SetCurrent, and connects the dApp to the chosen account.
-/// Hosts do NOT need to call `client.networks.setCurrent(...)`
-/// separately.
+/// [candidateNetworks] (a picker for a cross-family switch) is not
+/// raised by libwallet today and is always empty.
 class ChainSwitchRequest extends PendingRequest {
   ChainSwitchRequest._(Map<String, dynamic> j)
       : super(
@@ -950,18 +962,19 @@ class ChainSwitchRequest extends PendingRequest {
     return v is Map ? Network.fromJson(Map<String, dynamic>.from(v)) : null;
   }
 
-  /// Set when the dApp named a specific chain
-  /// (`wallet_switchEthereumChain`). UI shows a single-option
-  /// confirm sheet against this network. Null in picker mode.
+  /// The network the dApp asked for. Its `id` is `evm.<chainId>` for a
+  /// registry chain the user has not saved.
   Network? get targetNetwork {
     final v = _v?['targetNetwork'];
     return v is Map ? Network.fromJson(Map<String, dynamic>.from(v)) : null;
   }
 
-  /// True when [targetNetwork] is set and not yet saved in the
-  /// wallet — approval implies Add + Switch. Render with
-  /// appropriate warning copy (user is agreeing to both persist
-  /// AND switch to a brand-new chain).
+  /// The id the approval switches to (`evm.<chainId>`).
+  String get targetNetworkId => _v?['targetNetworkId'] as String? ?? '';
+
+  /// True when [targetNetwork] is not a network the user saved: it
+  /// comes from libwallet's chain registry (name, currency, default
+  /// RPC). Approval selects it without saving it.
   bool get isNewNetwork => _v?['isNewNetwork'] == true;
 
   /// Networks of [requestedFamily] the user can choose from when
@@ -976,8 +989,8 @@ class ChainSwitchRequest extends PendingRequest {
   }
 
   /// Accounts whose key curve is compatible with [requestedFamily]
-  /// (secp256k1 for EVM/Bitcoin, ed25519 for Solana). Always
-  /// populated; the user picks one.
+  /// (secp256k1 for EVM). For context: the approval does not change
+  /// which accounts the dApp is connected to.
   List<Account> get candidateAccounts {
     final list = _v?['candidateAccounts'];
     if (list is! List) return const [];
@@ -990,6 +1003,10 @@ class ChainSwitchRequest extends PendingRequest {
 
 /// dApp is asking the wallet to start tracking a custom token
 /// (`wallet_watchAsset`, EIP-747).
+///
+/// **Not raised by libwallet today**: `wallet_watchAsset` is refused
+/// with EIP-1193 4200 (unsupported method) before any prompt. The type
+/// stays for forward compatibility; a host never receives it.
 ///
 /// Typed accessors for the standard EIP-747 fields plus wallet-side
 /// flags:

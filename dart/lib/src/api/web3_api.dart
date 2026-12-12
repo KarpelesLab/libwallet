@@ -37,6 +37,18 @@ class Web3Api {
     });
   }
 
+  /// How long libwallet waits for a transaction's simulation when it
+  /// raises a `TransactionSignRequest` (`Web3:setSimulationTimeout`).
+  /// Default 2500 ms, at most 10000; `Duration.zero` turns simulation
+  /// off. When the bound is hit the request is raised anyway, with
+  /// `effectsUnavailable` set. Returns the bound now in force.
+  Future<Duration> setSimulationTimeout(Duration timeout) async {
+    final data = await _conn.request('Web3:setSimulationTimeout', 'POST', {
+      'Ms': timeout.inMilliseconds,
+    });
+    return Duration(milliseconds: ((data as Map)['ms'] as num).toInt());
+  }
+
   /// Generate JavaScript to inject into a WebView. Exposes libwallet as:
   ///
   /// - **`window.ethereum`** — EIP-1193 provider, announced via EIP-6963.

@@ -540,6 +540,168 @@ void main() {
     });
   });
 
+  group('Pending request enrichment', () {
+    test('transaction_sign: simulation fields and effectsUnavailable', () {
+      final ok = PendingRequest.fromJson({
+        'Id': 'r1',
+        'Type': 'transaction_sign',
+        'Status': 'pending',
+        'Host': 'https://dapp.example',
+        'Value': {
+          'method': 'eth_sendTransaction',
+          'chain': 'evm',
+          'from': '0x1111111111111111111111111111111111111111',
+          'networkId': 'evm.1',
+          'networkName': 'Ethereum',
+          'network': {
+            'Id': 'evm.1',
+            'Type': 'evm',
+            'ChainId': '1',
+            'Name': 'Ethereum',
+            'CurrencySymbol': 'ETH',
+            'CurrencyDecimals': 18,
+            'Created': '2026-01-01T00:00:00Z',
+            'Updated': '2026-01-01T00:00:00Z',
+          },
+          'simulated': true,
+          'decodedMethod': 'native_transfer',
+          'decodedArgs': {'amount': '1'},
+          'effects': [
+            {'type': 'native_transfer', 'from': '0xaa', 'to': '0xbb', 'amount': '1'}
+          ],
+          'willRevert': false,
+          'feeAmount': '21000000000000',
+          'feeDecimals': 18,
+          'feeSymbol': 'ETH',
+        },
+      }) as TransactionSignRequest;
+      expect(ok.simulated, true);
+      expect(ok.effectsUnavailable, '');
+      expect(ok.network!.chainId, '1');
+      expect(ok.networkName, 'Ethereum');
+      expect(ok.effects.single.isNative, true);
+      expect(ok.feeAmount, '21000000000000');
+
+      final none = PendingRequest.fromJson({
+        'Id': 'r2',
+        'Type': 'transaction_sign',
+        'Status': 'pending',
+        'Host': 'https://dapp.example',
+        'Value': {
+          'method': 'eth_sendTransaction',
+          'chain': 'evm',
+          'effectsUnavailable': 'simulation timed out after 2500 ms',
+          'warnings': [
+            {'code': 'simulation_unavailable', 'severity': 'warn', 'message': 'x', 'field': ''}
+          ],
+        },
+      }) as TransactionSignRequest;
+      expect(none.simulated, false);
+      expect(none.effectsUnavailable, contains('timed out'));
+      expect(none.effects, isEmpty);
+      expect(none.warnings.single.code, 'simulation_unavailable');
+    });
+
+    test('chain_switch: network objects without timestamps', () {
+      final req = PendingRequest.fromJson({
+        'Id': 'r3',
+        'Type': 'chain_switch',
+        'Status': 'pending',
+        'Host': 'https://dapp.example',
+        'Value': {
+          'method': 'wallet_switchEthereumChain',
+          'requestedMethod': 'wallet_switchEthereumChain',
+          'requestedFamily': 'evm',
+          'targetNetworkId': 'evm.100',
+          'targetNetwork': {'Id': 'evm.100', 'Type': 'evm', 'ChainId': '100', 'Name': 'Gnosis'},
+          'currentNetwork': {'Id': 'net-1', 'Type': 'evm', 'ChainId': '1', 'Name': 'Ethereum'},
+          'isNewNetwork': true,
+          'candidateAccounts': [],
+        },
+      }) as ChainSwitchRequest;
+      expect(req.targetNetworkId, 'evm.100');
+      expect(req.targetNetwork!.chainId, '100');
+      expect(req.targetNetwork!.created.millisecondsSinceEpoch, 0);
+      expect(req.currentNetwork!.name, 'Ethereum');
+      expect(req.isNewNetwork, true);
+      expect(req.candidateNetworks, isEmpty);
+    });
+
+    test('add_network: registry facts and warnings', () {
+      final req = PendingRequest.fromJson({
+        'Id': 'r4',
+        'Type': 'add_network',
+        'Status': 'pending',
+        'Host': 'https://dapp.example',
+        'Value': {
+          'method': 'wallet_addEthereumChain',
+          'network': {'Id': 'evm.100', 'Type': 'evm', 'ChainId': '100', 'Name': 'Gnosis', 'CurrencySymbol': 'BNB'},
+          'isKnown': true,
+          'knownName': 'Gnosis',
+          'alreadyExists': false,
+          'warnings': [
+            {'code': 'network_symbol_mismatch', 'severity': 'warn', 'message': 'x', 'field': 'network.CurrencySymbol'}
+          ],
+        },
+      }) as AddNetworkRequest;
+      expect(req.network!.currencySymbol, 'BNB');
+      expect(req.isKnown, true);
+      expect(req.nameMismatch, false);
+      expect(req.warnings.single.code, 'network_symbol_mismatch');
+    });
+
+    test('message_sign: structured view and from', () {
+      final req = PendingRequest.fromJson({
+        'Id': 'r5',
+        'Type': 'message_sign',
+        'Status': 'pending',
+        'Host': 'https://dapp.example',
+        'Value': {
+          'method': 'eth_signTypedData_v4',
+          'chain': 'evm',
+          'from': '0x1111111111111111111111111111111111111111',
+          'structuredPrimaryType': 'PermitSingle',
+          'structuredDomain': {'name': 'Permit2', 'chainId': 1},
+          'structuredData': {'primaryType': 'PermitSingle', 'message': {}},
+          'verifyingContractLabel': 'Uniswap: Permit2',
+        },
+      }) as MessageSignRequest;
+      expect(req.from, '0x1111111111111111111111111111111111111111');
+      expect(req.structuredPrimaryType, 'PermitSingle');
+      expect(req.structuredDomain!['name'], 'Permit2');
+      expect(req.structuredData!['primaryType'], 'PermitSingle');
+      expect(req.verifyingContractLabel, 'Uniswap: Permit2');
+    });
+  });
+
+  group('AddressValidation', () {
+    test('valid, no checksum, invalid', () {
+      final ok = AddressValidation.fromJson({
+        'valid': true,
+        'checksummed': '0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed',
+        'warning': null,
+      });
+      expect(ok.valid, true);
+      expect(ok.hasNoChecksum, false);
+      final low = AddressValidation.fromJson({
+        'valid': true,
+        'checksummed': '0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed',
+        'warning': {'code': 'recipient_no_checksum', 'severity': 'info', 'message': 'x', 'field': 'to'},
+      });
+      expect(low.hasNoChecksum, true);
+      expect(low.warningCode, 'recipient_no_checksum');
+      final bad = AddressValidation.fromJson({
+        'valid': false,
+        'checksummed': null,
+        'warning': null,
+        'error': 'bad EIP-55 checksum',
+      });
+      expect(bad.valid, false);
+      expect(bad.checksummed, isNull);
+      expect(bad.error, contains('checksum'));
+    });
+  });
+
   group('Asset', () {
     Asset assetWithKey(String key) => Asset(
       id: 'a',
