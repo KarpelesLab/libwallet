@@ -531,8 +531,36 @@ pub(crate) fn next_change_index(all: &[DiscoveredUtxo]) -> u32 {
 }
 
 /// Outputs below this many satoshi are dust: a change this small is left to
-/// the fee instead of being made an output.
+/// the fee instead of being made an output. Bitcoin Core's dust threshold of
+/// a P2PKH output (the highest of the standard kinds) at its default 3000
+/// sat/kvB `DUST_RELAY_TX_FEE`; also Bitcoin Cash Node's and Monacoin's.
+/// Chains whose nodes draw the line higher: see [`change_floor`].
 pub(crate) const DUST_SATS: u64 = 546;
+
+/// Litecoin Core (v0.21.5.8 `src/policy/policy.h`) relays dust at
+/// `DUST_RELAY_TX_FEE = 30'000` sat/kvB, ten times Bitcoin's: a P2PKH output
+/// (34 bytes, spent by a 148-byte input) is dust below 182 × 30 = 5460
+/// litoshi, the highest of the wallet's address kinds (P2WPKH: 2940).
+pub(crate) const LITECOIN_DUST_SATS: u64 = 5_460;
+
+/// Dogecoin Core (v1.14.9 `src/policy/policy.h`): `DEFAULT_DUST_LIMIT =
+/// RECOMMENDED_MIN_TX_FEE = COIN / 100`, 0.01 DOGE whatever the script.
+/// Below it an output costs 0.01 DOGE more fee (`GetDogecoinDustFee`), below
+/// a tenth of it (`DEFAULT_HARD_DUST_LIMIT`) it is not relayed; its wallet
+/// discards change under 0.01 DOGE (`DEFAULT_DISCARD_THRESHOLD`).
+pub(crate) const DOGECOIN_DUST_SATS: u64 = 1_000_000;
+
+/// The smallest change (or "max" output) a send on `chain_id` makes an
+/// output: more than this, or it is left to the fee. [`DUST_SATS`] except
+/// where the chain's nodes draw the dust line higher (Litecoin, Dogecoin),
+/// so a send never makes an output its nodes would refuse to relay.
+pub(crate) fn change_floor(chain_id: &str) -> u64 {
+    match chain_id {
+        "litecoin" => LITECOIN_DUST_SATS,
+        "dogecoin" => DOGECOIN_DUST_SATS,
+        _ => DUST_SATS,
+    }
+}
 
 /// [`select_utxos`] for a transaction of `outs` outputs (the change included).
 pub(crate) fn select_utxos_for(all: &[DiscoveredUtxo], want_sats: u64, outs: u64, fee_rate: u64) -> Result<(Vec<DiscoveredUtxo>, u64)> {
@@ -997,8 +1025,9 @@ pub fn describe_utxos(
 /// account's address kind when it isn't the chain's usual one (a hardware
 /// wallet's). The plan is deterministic for given arguments.
 ///
-/// A change of [`DUST_SATS`] or less is not made an output: it is left to the
-/// fee, which is then a little above the rate.
+/// A change of [`change_floor`] or less (546 satoshi; Litecoin 5460,
+/// Dogecoin 0.01 DOGE) is not made an output: it is left to the fee, which
+/// is then a little above the rate.
 pub fn plan_transfer(
     acct: &crate::models::account::Account,
     chain_id: &str,
@@ -1043,6 +1072,7 @@ pub fn plan_transfer_with(
         return Err(Error::Env("no spendable UTXOs".into()));
     }
     let (default_script, network) = hd_address_kind(chain_id)?;
+    let floor = change_floor(chain_id);
     // A single-key account's change goes back to the key's primary address.
     let single = acct.is_single_key();
     let own_script = if single {
@@ -1095,7 +1125,7 @@ pub fn plan_transfer_with(
             let fee = fee_for(&selected, 1)?;
             let amount = total_of(&selected)?
                 .checked_sub(fee)
-                .filter(|a| *a > DUST_SATS)
+                .filter(|a| *a > floor)
                 .ok_or_else(|| Error::Env("the balance does not cover the network fee".into()))?;
             (selected, vec![PlannedOutput { address: to.clone(), amount, path: None }])
         }
@@ -1120,7 +1150,7 @@ pub fn plan_transfer_with(
             // With a change output if what is left is worth one; else the
             // remainder goes to the fee, which must still cover the rate.
             let with_change = fee_for(&selected, n + 1)?;
-            let change = want.checked_add(with_change).and_then(|need| total.checked_sub(need)).filter(|c| *c > DUST_SATS);
+            let change = want.checked_add(with_change).and_then(|need| total.checked_sub(need)).filter(|c| *c > floor);
             match change {
                 Some(amount) if options.change_to_sender => {
                     // Back to the first input's own address.
@@ -2858,6 +2888,65 @@ mod tests {
         assert_eq!(plan.outputs.len(), 1);
         assert_eq!(plan.fee, with_change + 500);
         parse_planned(&a, &plan.to_json(), None).unwrap();
+    }
+
+    // The change floor per chain: 546 where the chain's nodes use Bitcoin's
+    // dust line (Bitcoin unchanged), higher where theirs is (Litecoin Core's
+    // 30 000 sat/kvB dust relay fee, Dogecoin Core's flat 0.01 DOGE), and
+    // never below the KeyTool engine's own per-script dust threshold.
+    #[test]
+    fn the_change_floor_follows_each_chains_dust_limit() {
+        for id in ["bitcoin", "bitcoin-cash", "monacoin", crate::zcash::CHAIN_ID] {
+            assert_eq!(change_floor(id), 546, "{id}");
+        }
+        assert_eq!(change_floor("litecoin"), 5_460);
+        assert_eq!(change_floor("dogecoin"), 1_000_000);
+        let pk = any_pubkey();
+        for id in ["bitcoin", "litecoin", "monacoin", "dogecoin", "bitcoin-cash"] {
+            let chain = crate::txbuild::bitcoin::chain(id).unwrap();
+            for t in crate::txbuild::bitcoin::ALL_SCRIPT_TYPES.into_iter().filter(|t| chain.allows(*t)) {
+                let spk = t.script_pubkey(&pk, None).unwrap();
+                assert!(change_floor(id) >= chain.dust_threshold(&spk), "{id} {t:?}");
+            }
+        }
+        // Bitcoin Core's own numbers (policy.cpp comments): P2PKH 546, P2WPKH 294.
+        let btc = crate::txbuild::bitcoin::chain("bitcoin").unwrap();
+        assert_eq!(btc.dust_threshold(&crate::txbuild::bitcoin::ScriptType::P2pkh.script_pubkey(&pk, None).unwrap()), 546);
+        assert_eq!(btc.dust_threshold(&crate::txbuild::bitcoin::ScriptType::P2wpkh.script_pubkey(&pk, None).unwrap()), 294);
+    }
+
+    #[test]
+    fn a_litecoin_or_dogecoin_change_under_the_chains_dust_limit_is_left_to_the_fee() {
+        let (_env, a, _) = plan_account();
+        let pk = any_pubkey();
+        // (chain, address kind, a change the floor drops, one it keeps)
+        for (chain, kind, net, dropped, kept) in [
+            ("litecoin", "p2wpkh", "litecoin", 5_000u64, 5_461u64),
+            ("dogecoin", "p2pkh", "dogecoin", 999_999, 1_000_001),
+            // Bitcoin as before: anything over 546 is change.
+            ("bitcoin", "p2wpkh", "bitcoin", 546, 547),
+        ] {
+            let to = address_for(&pk, kind, net).unwrap();
+            let mut c = coin(1, 50_000_000, "m/0/0", 9);
+            c.script = kind.into();
+            let all = vec![c];
+            let with_change = fee_sats(&all, 2, 5).unwrap();
+            for (left, change) in [(dropped, false), (kept, true)] {
+                let want = 50_000_000 - with_change - left;
+                let plan = plan_transfer(&a, chain, None, &Spend::Outputs(vec![(to.clone(), want)]), 5, &all, &CoinControl::default()).unwrap();
+                assert_eq!(plan.outputs.len(), if change { 2 } else { 1 }, "{chain} left {left}");
+                if change {
+                    assert_eq!(plan.change(), left, "{chain}");
+                } else {
+                    assert_eq!(plan.fee, with_change + left, "{chain}");
+                }
+            }
+        }
+        // Max: a Dogecoin balance that would leave an output under 0.01 DOGE is refused.
+        let mut c = coin(2, 1_000_000, "m/0/0", 9);
+        c.script = "p2pkh".into();
+        let to = address_for(&pk, "p2pkh", "dogecoin").unwrap();
+        assert!(plan_transfer(&a, "dogecoin", None, &Spend::Max(to), 1, &[c], &CoinControl::default()).unwrap_err().to_string().contains("does not cover"));
     }
 
     // A Zcash plan pays ZIP-317's fee and sends change to a t1 address; it is
