@@ -1,7 +1,8 @@
 //! WalletConnect v2 envelope cryptography + pairing-URI parsing (port of the
-//! deterministic parts of `wltwc`). The relay transport (WebSocket to the `irn`
-//! relay) and session state machine need a live relay and land separately; this
-//! module is the self-contained, verifiable crypto core.
+//! deterministic parts of `wltwc`), the `irn` relay protocol client, and the
+//! relay connection itself: `ws://` / `wss://` (TLS via rsurl's purecrypto
+//! backend) with the relay's client authentication (`projectId` + an Ed25519
+//! did-jwt). The session state machine lives in `wcmanager`.
 //!
 //! Envelope formats (then base64-encoded):
 //!   Type 0 — `[0x00][nonce:12][ciphertext][tag:16]`, keyed by the shared symKey.
@@ -355,9 +356,10 @@ impl<T: RelayTransport> RelayClient<T> {
 }
 
 /// A [`RelayTransport`] backed by a tungstenite WebSocket over any byte stream
-/// (`S`). The caller performs the ws/wss handshake (TLS is out of scope for this
-/// layer); this wraps the resulting socket. Set the stream non-blocking for a
-/// `recv_text` that returns `None` instead of blocking.
+/// (`S`). The caller performs the ws/wss handshake ([`connect_relay`] does it
+/// for a relay URL); this wraps the resulting socket. Give the stream a read
+/// timeout (or make it non-blocking) for a `recv_text` that returns `None`
+/// instead of blocking.
 pub struct WsTransport<S: std::io::Read + std::io::Write> {
     socket: tungstenite::WebSocket<S>,
 }
@@ -379,22 +381,352 @@ impl RelayTransport for Box<dyn RelayTransport + Send> {
     }
 }
 
-/// Connect a non-blocking `WsTransport` to a `ws://host:port/path` relay (plain
-/// TCP; `wss://` TLS needs a tungstenite TLS feature and is out of scope here).
-/// The handshake runs blocking, then the socket is switched to non-blocking so
-/// the reader loop's `recv_text` returns `None` instead of blocking.
-pub fn connect_ws(url: &str) -> Result<WsTransport<std::net::TcpStream>> {
-    let rest = url.strip_prefix("ws://").ok_or_else(|| Error::Env("relay URL must be ws://".into()))?;
-    let authority = rest.split('/').next().unwrap_or(rest);
-    let hostport = if authority.contains(':') { authority.to_owned() } else { format!("{authority}:80") };
-    let stream = std::net::TcpStream::connect(&hostport)
-        .map_err(|e| Error::Env(format!("relay connect {hostport}: {e}")))?;
-    let (socket, _resp) =
-        tungstenite::client(url, stream).map_err(|e| Error::Env(format!("ws handshake: {e}")))?;
-    if let Ok(s) = socket.get_ref().set_nonblocking(true) {
-        let _ = s;
+// ── Relay endpoint, client authentication and the live (ws/wss) socket ──────
+
+/// The public WalletConnect relay, the one dApps' SDKs connect to by default.
+pub const DEFAULT_RELAY_URL: &str = "wss://relay.walletconnect.org";
+
+/// Lifetime of a relay auth JWT: one day, as the WalletConnect SDKs issue it.
+/// A fresh token is minted on every connect.
+pub const RELAY_AUTH_TTL_SECS: i64 = 86_400;
+
+/// How long one `recv_text` waits for bytes before reporting "no frame yet".
+/// The reader thread holds the manager lock for at most this long per poll.
+const RELAY_POLL_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(20);
+
+/// Bound on the TCP connect, the TLS handshake, the WebSocket upgrade and any
+/// later blocking write.
+const RELAY_IO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// A parsed `ws://` / `wss://` relay URL.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RelayEndpoint {
+    /// `wss://` (TLS) rather than `ws://`.
+    pub tls: bool,
+    /// The host, without IPv6 brackets: the TLS reference identity.
+    pub host: String,
+    /// The TCP port (default 443 for `wss`, 80 for `ws`).
+    pub port: u16,
+    /// The authority exactly as written (`host[:port]`, IPv6 bracketed).
+    authority: String,
+    /// Path plus query (`/…[?…]`), fragment dropped; `/` when empty.
+    path_query: String,
+}
+
+impl RelayEndpoint {
+    /// `ws` or `wss`.
+    pub fn scheme(&self) -> &'static str {
+        if self.tls { "wss" } else { "ws" }
     }
+
+    /// The relay auth JWT's audience: `scheme://authority`, with no path or
+    /// query (what the SDKs pass: their configured relay URL, e.g.
+    /// `wss://relay.walletconnect.org`).
+    pub fn audience(&self) -> String {
+        format!("{}://{}", self.scheme(), self.authority)
+    }
+
+    /// The URL to dial (as parsed, fragment dropped).
+    pub fn url(&self) -> String {
+        format!("{}://{}{}", self.scheme(), self.authority, self.path_query)
+    }
+
+    /// Whether the URL's query already carries `key`.
+    fn has_query_key(&self, key: &str) -> bool {
+        self.path_query
+            .split_once('?')
+            .map(|(_, q)| q.split('&').any(|kv| kv.split('=').next() == Some(key)))
+            .unwrap_or(false)
+    }
+
+    /// The URL with `params` appended to its query (values percent-encoded).
+    fn url_with_query(&self, params: &[(&str, &str)]) -> String {
+        let mut url = self.url();
+        for (i, (k, v)) in params.iter().enumerate() {
+            let sep = if i == 0 && !self.path_query.contains('?') { '?' } else { '&' };
+            url.push(sep);
+            url.push_str(k);
+            url.push('=');
+            url.push_str(&query_escape(v));
+        }
+        url
+    }
+
+    /// `host:port` for the TCP connect (IPv6 re-bracketed).
+    fn dial_addr(&self) -> String {
+        if self.host.contains(':') {
+            format!("[{}]:{}", self.host, self.port)
+        } else {
+            format!("{}:{}", self.host, self.port)
+        }
+    }
+}
+
+/// Percent-encode a query value (RFC 3986 unreserved characters pass through).
+fn query_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// Parse a relay URL. Only `ws://` and `wss://` are accepted; userinfo is
+/// refused (it would be sent nowhere useful and hides the real host).
+pub fn parse_relay_url(url: &str) -> Result<RelayEndpoint> {
+    let bad = |why: &str| Error::Env(format!("relay URL {url:?}: {why}"));
+    let (tls, rest) = if let Some(r) = url.strip_prefix("wss://") {
+        (true, r)
+    } else if let Some(r) = url.strip_prefix("ws://") {
+        (false, r)
+    } else {
+        return Err(bad("must start with ws:// or wss://"));
+    };
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..end];
+    let mut tail = &rest[end..];
+    if let Some(i) = tail.find('#') {
+        tail = &tail[..i];
+    }
+    if authority.contains('@') {
+        return Err(bad("userinfo is not allowed"));
+    }
+    let (host, port) = if let Some(r) = authority.strip_prefix('[') {
+        let close = r.find(']').ok_or_else(|| bad("unclosed IPv6 bracket"))?;
+        let after = &r[close + 1..];
+        let port = match after {
+            "" => None,
+            p => Some(p.strip_prefix(':').ok_or_else(|| bad("junk after IPv6 host"))?),
+        };
+        (&r[..close], port)
+    } else {
+        match authority.rsplit_once(':') {
+            Some((h, p)) => (h, Some(p)),
+            None => (authority, None),
+        }
+    };
+    if host.is_empty() || host.contains(|c: char| c.is_whitespace() || c.is_control()) {
+        return Err(bad("missing or invalid host"));
+    }
+    let port = match port {
+        Some(p) => p.parse::<u16>().ok().filter(|p| *p != 0).ok_or_else(|| bad("invalid port"))?,
+        None if tls => 443,
+        None => 80,
+    };
+    let path_query = match tail {
+        "" => "/".to_owned(),
+        t if t.starts_with('?') => format!("/{t}"),
+        t => t.to_owned(),
+    };
+    if path_query.contains(|c: char| c.is_whitespace() || c.is_control()) {
+        return Err(bad("invalid path"));
+    }
+    Ok(RelayEndpoint { tls, host: host.to_owned(), port, authority: authority.to_owned(), path_query })
+}
+
+/// Check a WalletConnect Cloud project id: a short token of URL-safe
+/// characters (they are 32 hex characters in practice).
+pub fn validate_project_id(project_id: &str) -> Result<()> {
+    let ok = !project_id.is_empty()
+        && project_id.len() <= 128
+        && project_id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    if ok {
+        Ok(())
+    } else {
+        Err(Error::Env("invalid WalletConnect project id".into()))
+    }
+}
+
+/// The multicodec prefix of an Ed25519 public key (varint 0xed).
+const MULTICODEC_ED25519: [u8; 2] = [0xed, 0x01];
+
+/// The `did:key` of an Ed25519 public key (`did:key:z` + base58btc of the
+/// multicodec-prefixed key): the relay's client id.
+pub fn did_key_ed25519(public_key: &[u8; 32]) -> String {
+    let mut b = Vec::with_capacity(34);
+    b.extend_from_slice(&MULTICODEC_ED25519);
+    b.extend_from_slice(public_key);
+    format!("did:key:z{}", bs58::encode(b).into_string())
+}
+
+/// The relay client id (`did:key`) for a relay client key.
+pub fn relay_client_id(key: &purecrypto::ec::ed25519::Ed25519PrivateKey) -> String {
+    did_key_ed25519(&key.public_key().to_bytes())
+}
+
+/// The relay auth claims, in the order the WalletConnect SDKs serialize them
+/// (`iss, sub, aud, iat, exp`; the spec's test vector depends on it).
+#[derive(serde::Serialize)]
+struct RelayAuthClaims<'a> {
+    iss: &'a str,
+    sub: &'a str,
+    aud: &'a str,
+    iat: i64,
+    exp: i64,
+}
+
+/// Sign a relay client-auth did-jwt (WalletConnect specs: "Relay Client Auth"
+/// and "Crypto Authentication"): header `{"alg":"EdDSA","typ":"JWT"}`, claims
+/// `iss` = the key's `did:key`, `sub` = a per-connection nonce, `aud` = the
+/// relay URL, `iat`/`exp` in seconds; base64url (no padding) parts joined by
+/// `.`, the Ed25519 signature over `header.payload`.
+///
+/// No `act` claim: the spec's prose lists `act: "client_auth"`, but its own
+/// test vector, the JS SDK (`@walletconnect/relay-auth`) and the Rust SDK
+/// (`relay_rpc::auth`) all omit it, and the relay accepts their tokens.
+pub fn sign_relay_jwt(
+    key: &purecrypto::ec::ed25519::Ed25519PrivateKey,
+    sub: &str,
+    aud: &str,
+    iat: i64,
+    ttl_secs: i64,
+) -> String {
+    let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    let iss = relay_client_id(key);
+    let claims = RelayAuthClaims { iss: &iss, sub, aud, iat, exp: iat + ttl_secs };
+    let header = b64.encode(br#"{"alg":"EdDSA","typ":"JWT"}"#);
+    let payload = b64.encode(serde_json::to_vec(&claims).expect("claims serialize"));
+    let message = format!("{header}.{payload}");
+    let sig = key.sign(message.as_bytes()).to_bytes();
+    format!("{message}.{}", b64.encode(sig))
+}
+
+/// A fresh relay auth JWT for `endpoint`: a random 32-byte hex `sub`, issued
+/// now, valid for [`RELAY_AUTH_TTL_SECS`].
+pub fn relay_auth_jwt(key: &purecrypto::ec::ed25519::Ed25519PrivateKey, endpoint: &RelayEndpoint) -> String {
+    use purecrypto::rng::RngCore;
+    let mut nonce = [0u8; 32];
+    purecrypto::rng::OsRng.fill_bytes(&mut nonce);
+    let iat = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    sign_relay_jwt(key, &hex_lower(&nonce), &endpoint.audience(), iat, RELAY_AUTH_TTL_SECS)
+}
+
+/// The URL to dial for an authenticated relay connection: the relay URL plus
+/// `projectId=<id>&auth=<jwt>` (the query form of the relay's client auth,
+/// which is what the SDKs send; no `ua`, to stay as anonymous as the relay
+/// permits). The JWT's audience is the relay URL without path or query.
+/// Refuses a relay URL that already carries `projectId` or `auth`.
+pub fn authenticated_relay_url(
+    relay_url: &str,
+    project_id: &str,
+    key: &purecrypto::ec::ed25519::Ed25519PrivateKey,
+) -> Result<String> {
+    validate_project_id(project_id)?;
+    let ep = parse_relay_url(relay_url)?;
+    if ep.has_query_key("projectId") || ep.has_query_key("auth") {
+        return Err(Error::Env("relay URL must not carry projectId/auth itself".into()));
+    }
+    let jwt = relay_auth_jwt(key, &ep);
+    Ok(ep.url_with_query(&[("projectId", project_id), ("auth", &jwt)]))
+}
+
+/// The byte stream under a relay WebSocket: plain TCP (`ws://`) or TLS over
+/// TCP (`wss://`, rsurl's purecrypto-tls).
+pub enum RelayStream {
+    Plain(std::net::TcpStream),
+    Tls(Box<rsurl::tls::TlsStream<std::net::TcpStream>>),
+}
+
+impl std::io::Read for RelayStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            RelayStream::Plain(s) => s.read(buf),
+            RelayStream::Tls(s) => s.read(buf),
+        }
+    }
+}
+
+impl std::io::Write for RelayStream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            RelayStream::Plain(s) => s.write(buf),
+            RelayStream::Tls(s) => s.write(buf),
+        }
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            RelayStream::Plain(s) => s.flush(),
+            RelayStream::Tls(s) => s.flush(),
+        }
+    }
+}
+
+/// Connect a [`WsTransport`] to a `ws://` or `wss://` relay URL (dialled as
+/// given: build an authenticated one with [`authenticated_relay_url`]).
+///
+/// `wss://` runs TLS 1.2/1.3 through rsurl's purecrypto backend with
+/// verification always on: the chain must lead to a trusted root and the
+/// leaf must match the URL's host (SAN DNS name or IP). `roots` replaces the
+/// default trust store (the Mozilla-derived roots `cacrt` embeds, the same
+/// set every rsurl HTTPS request in libwallet uses; the OS store is not
+/// read); it exists so tests can trust a private CA, and is never a way to
+/// skip verification.
+///
+/// The handshakes run blocking (bounded by a 20 s timeout); afterwards reads
+/// time out after 20 ms, so `recv_text` returns `None` instead of blocking.
+/// (A read timeout rather than a non-blocking socket: TLS writes must not be
+/// cut short mid-record.)
+pub fn connect_relay(
+    url: &str,
+    roots: Option<rsurl::tls::RootCertStore>,
+) -> Result<WsTransport<RelayStream>> {
+    use std::net::ToSocketAddrs;
+    let ep = parse_relay_url(url)?;
+    let dial = ep.dial_addr();
+    let addrs = dial.to_socket_addrs().map_err(|e| Error::Env(format!("relay resolve {}: {e}", ep.host)))?;
+    let mut last = None;
+    let mut tcp = None;
+    for a in addrs {
+        match std::net::TcpStream::connect_timeout(&a, RELAY_IO_TIMEOUT) {
+            Ok(s) => {
+                tcp = Some(s);
+                break;
+            }
+            Err(e) => last = Some(e),
+        }
+    }
+    let tcp = tcp.ok_or_else(|| {
+        Error::Env(format!(
+            "relay connect {dial}: {}",
+            last.map(|e| e.to_string()).unwrap_or_else(|| "no address".into())
+        ))
+    })?;
+    let io = |e: std::io::Error| Error::Env(format!("relay socket: {e}"));
+    tcp.set_read_timeout(Some(RELAY_IO_TIMEOUT)).map_err(io)?;
+    tcp.set_write_timeout(Some(RELAY_IO_TIMEOUT)).map_err(io)?;
+    let _ = tcp.set_nodelay(true);
+    // A handle on the same socket, to shorten the read timeout once the
+    // handshakes are done (socket options are per socket, not per handle).
+    let ctl = tcp.try_clone().map_err(io)?;
+    let stream = if ep.tls {
+        let mut opts = rsurl::tls::TlsOpts::verifying();
+        opts.roots = roots;
+        debug_assert!(opts.verify && opts.verify_callback.is_none());
+        let tls = rsurl::tls::connect_over_tls(tcp, &ep.host, opts)
+            .map_err(|e| Error::Env(format!("relay TLS {}: {e}", ep.host)))?;
+        RelayStream::Tls(Box::new(tls))
+    } else {
+        RelayStream::Plain(tcp)
+    };
+    let (socket, _resp) = tungstenite::client(url, stream).map_err(|e| Error::Env(format!("ws handshake: {e}")))?;
+    ctl.set_read_timeout(Some(RELAY_POLL_TIMEOUT)).map_err(io)?;
     Ok(WsTransport::new(socket))
+}
+
+/// Connect to a plain `ws://` relay. Kept for callers that only dial local or
+/// test relays; [`connect_relay`] handles both schemes.
+pub fn connect_ws(url: &str) -> Result<WsTransport<RelayStream>> {
+    if !url.starts_with("ws://") {
+        return Err(Error::Env("relay URL must be ws://".into()));
+    }
+    connect_relay(url, None)
 }
 
 impl<S: std::io::Read + std::io::Write> RelayTransport for WsTransport<S> {
@@ -408,7 +740,12 @@ impl<S: std::io::Read + std::io::Write> RelayTransport for WsTransport<S> {
         match self.socket.read() {
             Ok(tungstenite::Message::Text(t)) => Ok(Some(t.as_str().to_owned())),
             Ok(_) => Ok(None), // ping/pong/binary/close — no payload for the client
-            Err(tungstenite::Error::Io(e)) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
+            // No bytes within the read timeout (or on a non-blocking socket).
+            Err(tungstenite::Error::Io(e))
+                if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) =>
+            {
+                Ok(None)
+            }
             Err(e) => Err(Error::Env(format!("ws read: {e}"))),
         }
     }

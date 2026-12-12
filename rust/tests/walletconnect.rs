@@ -465,3 +465,361 @@ fn request_account_violation_enforces_approved_accounts() {
         assert_eq!(wc::request_account_violation(legacy, "eip155:1", "personal_sign", &json!(["0x", "0xdef"])), None, "{legacy:?}");
     }
 }
+
+// ── Relay client auth (did-jwt) and relay URLs ──────────────────────────────
+
+/// The did-jwt test vector of the WalletConnect specs ("Crypto
+/// Authentication", docs/specs/clients/core/crypto/crypto-authentication.md):
+/// a fixed Ed25519 seed, sub, aud and iat give this exact token. Ed25519
+/// signatures are deterministic, so the whole string must match byte for byte.
+#[test]
+fn relay_jwt_matches_walletconnect_spec_vector() {
+    let seed: [u8; 32] = hex32("58e0254c211b858ef7896b00e3f36beeb13d568d47c6031c4218b87718061295");
+    let key = purecrypto::ec::ed25519::Ed25519PrivateKey::from_bytes(seed);
+    assert_eq!(
+        wc::hex_lower(&key.public_key().to_bytes()),
+        "884ab67f787b69e534bfdba8d5beb4e719700e90ac06317ed177d49e5a33be5a"
+    );
+    assert_eq!(wc::relay_client_id(&key), "did:key:z6MkodHZwneVRShtaLf8JKYkxpDGp1vGZnpGmdBpX8M2exxH");
+    let jwt = wc::sign_relay_jwt(
+        &key,
+        "c479fe5dc464e771e78b193d239a65b58d278cad1c34bfb0b5716e5bb514928e",
+        "wss://relay.walletconnect.com",
+        1656910097,
+        86400,
+    );
+    assert_eq!(
+        jwt,
+        "eyJhbGciOiJFZERTQSIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJkaWQ6a2V5Ono2TWtvZEhad25lVlJTaHRhTGY4SktZa3hwREdwMXZHWm5wR21kQnBYOE0yZXh4SCIsInN1YiI6ImM0NzlmZTVkYzQ2NGU3NzFlNzhiMTkzZDIzOWE2NWI1OGQyNzhjYWQxYzM0YmZiMGI1NzE2ZTViYjUxNDkyOGUiLCJhdWQiOiJ3c3M6Ly9yZWxheS53YWxsZXRjb25uZWN0LmNvbSIsImlhdCI6MTY1NjkxMDA5NywiZXhwIjoxNjU2OTk2NDk3fQ.bAKl1swvwqqV_FgwvD4Bx3Yp987B9gTpZctyBviA-EkAuWc8iI8SyokOjkv9GJESgid4U8Tf2foCgrQp2qrxBA"
+    );
+}
+
+fn hex32(s: &str) -> [u8; 32] {
+    (0..32).map(|i| u8::from_str_radix(&s[2 * i..2 * i + 2], 16).unwrap()).collect::<Vec<u8>>().try_into().unwrap()
+}
+
+fn b64url(s: &str) -> Vec<u8> {
+    use base64::Engine;
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(s).unwrap()
+}
+
+/// Decode and verify a relay JWT the way the relay does: the signature over
+/// `header.payload` must verify under the key named by `iss` (`did:key`).
+fn verify_relay_jwt(jwt: &str) -> serde_json::Value {
+    let parts: Vec<&str> = jwt.split('.').collect();
+    assert_eq!(parts.len(), 3, "jwt: {jwt}");
+    let header: serde_json::Value = serde_json::from_slice(&b64url(parts[0])).unwrap();
+    assert_eq!(header, serde_json::json!({ "alg": "EdDSA", "typ": "JWT" }));
+    let claims: serde_json::Value = serde_json::from_slice(&b64url(parts[1])).unwrap();
+    let iss = claims["iss"].as_str().unwrap();
+    let mc = bs58::decode(iss.strip_prefix("did:key:z").expect("did:key multibase z")).into_vec().unwrap();
+    assert_eq!(&mc[..2], &[0xed, 0x01], "ed25519 multicodec");
+    let pk = purecrypto::ec::ed25519::Ed25519PublicKey::from_bytes(mc[2..].try_into().unwrap());
+    let sig = purecrypto::ec::ed25519::Ed25519Signature::from_bytes(b64url(parts[2]).try_into().unwrap());
+    pk.verify(format!("{}.{}", parts[0], parts[1]).as_bytes(), &sig).expect("jwt signature verifies under iss");
+    claims
+}
+
+/// The query value of `key` in `url` (no percent-decoding needed for the
+/// URL-safe values used here).
+fn query_param<'a>(url: &'a str, key: &str) -> Option<&'a str> {
+    url.split_once('?')?.1.split('&').find_map(|kv| kv.strip_prefix(key)?.strip_prefix('='))
+}
+
+#[test]
+fn relay_url_parsing() {
+    let ep = wc::parse_relay_url("wss://relay.walletconnect.org").unwrap();
+    assert!(ep.tls);
+    assert_eq!((ep.host.as_str(), ep.port), ("relay.walletconnect.org", 443));
+    assert_eq!(ep.audience(), "wss://relay.walletconnect.org");
+    assert_eq!(ep.url(), "wss://relay.walletconnect.org/");
+
+    let ep = wc::parse_relay_url("ws://127.0.0.1:5555/relay?x=1#frag").unwrap();
+    assert!(!ep.tls);
+    assert_eq!((ep.host.as_str(), ep.port), ("127.0.0.1", 5555));
+    assert_eq!(ep.audience(), "ws://127.0.0.1:5555");
+    assert_eq!(ep.url(), "ws://127.0.0.1:5555/relay?x=1");
+
+    let ep = wc::parse_relay_url("wss://[::1]:8443?a=b").unwrap();
+    assert_eq!((ep.host.as_str(), ep.port), ("::1", 8443));
+    assert_eq!(ep.url(), "wss://[::1]:8443/?a=b");
+
+    for bad in [
+        "https://relay.walletconnect.org",
+        "relay.walletconnect.org",
+        "wss://",
+        "wss://user:pw@relay.walletconnect.org",
+        "wss://relay.walletconnect.org:0",
+        "wss://relay.walletconnect.org:99999",
+        "wss://[::1",
+        "wss://host/pa th",
+    ] {
+        assert!(wc::parse_relay_url(bad).is_err(), "{bad} should be refused");
+    }
+}
+
+#[test]
+fn authenticated_relay_url_carries_project_id_and_a_valid_jwt() {
+    let key = purecrypto::ec::ed25519::Ed25519PrivateKey::from_bytes([7u8; 32]);
+    let url = wc::authenticated_relay_url("wss://relay.walletconnect.org", "0123456789abcdef0123456789abcdef", &key).unwrap();
+    assert!(url.starts_with("wss://relay.walletconnect.org/?projectId=0123456789abcdef0123456789abcdef&auth="), "{url}");
+    let claims = verify_relay_jwt(query_param(&url, "auth").unwrap());
+    assert_eq!(claims["iss"], wc::relay_client_id(&key));
+    assert_eq!(claims["aud"], "wss://relay.walletconnect.org");
+    let (iat, exp) = (claims["iat"].as_i64().unwrap(), claims["exp"].as_i64().unwrap());
+    assert_eq!(exp - iat, wc::RELAY_AUTH_TTL_SECS);
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+    assert!((iat - now).abs() < 60, "iat is now");
+    let sub = claims["sub"].as_str().unwrap();
+    assert_eq!(sub.len(), 64, "32-byte hex nonce");
+    // A fresh nonce per connection.
+    let again = wc::authenticated_relay_url("wss://relay.walletconnect.org", "p1", &key).unwrap();
+    assert_ne!(verify_relay_jwt(query_param(&again, "auth").unwrap())["sub"], sub);
+
+    // An existing query is kept; the audience never includes path or query.
+    let url = wc::authenticated_relay_url("ws://127.0.0.1:9/r?x=1", "p1", &key).unwrap();
+    assert!(url.starts_with("ws://127.0.0.1:9/r?x=1&projectId=p1&auth="), "{url}");
+    assert_eq!(verify_relay_jwt(query_param(&url, "auth").unwrap())["aud"], "ws://127.0.0.1:9");
+
+    // Refused: bad project ids, and a URL that already carries the auth params.
+    for pid in ["", "a b", "x&auth=y", "p?", &"a".repeat(129)] {
+        assert!(wc::authenticated_relay_url("wss://r.example", pid, &key).is_err(), "{pid:?}");
+    }
+    assert!(wc::authenticated_relay_url("wss://r.example/?projectId=x", "p1", &key).is_err());
+    assert!(wc::authenticated_relay_url("wss://r.example/?auth=x", "p1", &key).is_err());
+}
+
+// ── Local TLS relay (wss://) ────────────────────────────────────────────────
+//
+// A test-only CA and a `localhost` leaf (P-256, SAN DNS:localhost only),
+// generated once with OpenSSL, valid 2020–2120. The CA is trusted only by
+// passing it to `connect_relay` as the root store: it is never in the default
+// roots, which the "untrusted" test relies on.
+
+const TEST_CA_PEM: &str = "-----BEGIN CERTIFICATE-----
+MIIBpTCCAUugAwIBAgIUeFMIy/79C5zZ1jfnzHrwuLEBwlAwCgYIKoZIzj0EAwIw
+HzEdMBsGA1UEAwwUbGlid2FsbGV0LXdjLXRlc3QtY2EwIBcNMjAwMTAxMDAwMDAw
+WhgPMjEyMDAxMDEwMDAwMDBaMB8xHTAbBgNVBAMMFGxpYndhbGxldC13Yy10ZXN0
+LWNhMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAENefz8zV10SMruhWP2muo/FC8
+LZVXBiX2rDlQaowU8dG3yQr1YyXSdSWSDp4849sQTXfSBdFDgywXlNht7xx4xqNj
+MGEwHQYDVR0OBBYEFF9ytB9Ka0bniKZtxOkPIP7Ma+6XMB8GA1UdIwQYMBaAFF9y
+tB9Ka0bniKZtxOkPIP7Ma+6XMA8GA1UdEwEB/wQFMAMBAf8wDgYDVR0PAQH/BAQD
+AgEGMAoGCCqGSM49BAMCA0gAMEUCIF2DxNnhtGY5GhmCJbi5aeD+RqAN/ozi4dBf
+noeNgzRFAiEAsxN1EF6E3tQVtfnz/RqOx5lmYJRoIp7LV5tvX/AQY9Y=
+-----END CERTIFICATE-----
+";
+
+const TEST_LEAF_PEM: &str = "-----BEGIN CERTIFICATE-----
+MIIBrzCCAVWgAwIBAgICEAEwCgYIKoZIzj0EAwIwHzEdMBsGA1UEAwwUbGlid2Fs
+bGV0LXdjLXRlc3QtY2EwIBcNMjAwMTAxMDAwMDAwWhgPMjEyMDAxMDEwMDAwMDBa
+MBQxEjAQBgNVBAMMCWxvY2FsaG9zdDBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IA
+BN0LgTbH0Wyt/p5R3raDY9vetNjGn+ypPCMD9G2mlVCrJq4vedC5yjzYGT6WAjcf
+JkN79hrNT9MWv0ZMks42RX+jgYkwgYYwFAYDVR0RBA0wC4IJbG9jYWxob3N0MAkG
+A1UdEwQCMAAwDgYDVR0PAQH/BAQDAgeAMBMGA1UdJQQMMAoGCCsGAQUFBwMBMB0G
+A1UdDgQWBBSLQqWl6TNUEtCHdK76yiRtBSXAvjAfBgNVHSMEGDAWgBRfcrQfSmtG
+54imbcTpDyD+zGvulzAKBggqhkjOPQQDAgNIADBFAiA/zSoirBkrMvNE7B5ln2yU
+oqLmpY1dmjh+48PF92TPrwIhALIUuSHMn4WeG1p0FF6Hdk9EHi+KO4TTE1ot22hX
+jhTE
+-----END CERTIFICATE-----
+";
+
+const TEST_LEAF_KEY_PEM: &str = "-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgTMks8fhjAxmUtsHc
+USJ4i+E+leA+sIYO2bMiB0Oq5+ehRANCAATdC4E2x9Fsrf6eUd62g2Pb3rTYxp/s
+qTwjA/RtppVQqyauL3nQuco82Bk+lgI3HyZDe/YazU/TFr9GTJLONkV/
+-----END PRIVATE KEY-----
+";
+
+fn pem_to_der(pem: &str) -> Vec<u8> {
+    use base64::Engine;
+    let body: String = pem.lines().filter(|l| !l.starts_with("-----")).collect();
+    base64::engine::general_purpose::STANDARD.decode(body).unwrap()
+}
+
+fn test_roots() -> rsurl::tls::RootCertStore {
+    let mut roots = rsurl::tls::RootCertStore::new();
+    roots.add_pem(TEST_CA_PEM).unwrap();
+    roots
+}
+
+/// A blocking server-side TLS stream over purecrypto's sans-I/O engine.
+struct ServerTls {
+    conn: purecrypto::tls::Connection,
+    sock: std::net::TcpStream,
+    plaintext: Vec<u8>,
+}
+
+impl ServerTls {
+    fn accept(sock: std::net::TcpStream) -> std::io::Result<Self> {
+        use purecrypto::tls::{Config, Connection, HandshakeStatus, SigningKey};
+        use std::io::Read;
+        let key = purecrypto::ec::BoxedEcdsaPrivateKey::from_pkcs8_pem(TEST_LEAF_KEY_PEM).unwrap();
+        let cfg = Config::builder()
+            .tls_only()
+            .identity(vec![pem_to_der(TEST_LEAF_PEM)], SigningKey::Ecdsa(key))
+            .rng(std::sync::Arc::new(purecrypto::rng::OsRng))
+            .build();
+        let mut s = ServerTls { conn: Connection::server(&cfg).map_err(other)?, sock, plaintext: Vec::new() };
+        let mut buf = [0u8; 16 * 1024];
+        loop {
+            s.flush_tls()?;
+            match s.conn.handshake().map_err(other)? {
+                HandshakeStatus::Complete => break,
+                HandshakeStatus::WantWrite => continue,
+                HandshakeStatus::WantRead => {
+                    let n = s.sock.read(&mut buf)?;
+                    if n == 0 {
+                        return Err(std::io::ErrorKind::UnexpectedEof.into());
+                    }
+                    s.feed(&buf[..n])?;
+                }
+            }
+        }
+        s.flush_tls()?;
+        Ok(s)
+    }
+
+    fn feed(&mut self, mut wire: &[u8]) -> std::io::Result<()> {
+        while !wire.is_empty() {
+            let n = self.conn.feed(wire).map_err(other)?;
+            if n == 0 {
+                return Err(std::io::Error::other("server engine refused input"));
+            }
+            wire = &wire[n..];
+        }
+        Ok(())
+    }
+
+    fn flush_tls(&mut self) -> std::io::Result<()> {
+        use std::io::Write;
+        loop {
+            let out = self.conn.pop().map_err(other)?;
+            if out.is_empty() {
+                return self.sock.flush();
+            }
+            self.sock.write_all(&out)?;
+        }
+    }
+}
+
+impl std::io::Read for ServerTls {
+    fn read(&mut self, dst: &mut [u8]) -> std::io::Result<usize> {
+        let mut buf = [0u8; 16 * 1024];
+        while self.plaintext.is_empty() {
+            let app = self.conn.recv().map_err(other)?;
+            if !app.is_empty() {
+                self.plaintext = app;
+                break;
+            }
+            let n = self.sock.read(&mut buf)?;
+            if n == 0 {
+                return Ok(0);
+            }
+            self.feed(&buf[..n])?;
+            self.flush_tls()?;
+        }
+        let n = dst.len().min(self.plaintext.len());
+        dst[..n].copy_from_slice(&self.plaintext[..n]);
+        self.plaintext.drain(..n);
+        Ok(n)
+    }
+}
+
+impl std::io::Write for ServerTls {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        self.conn.send(data).map_err(other)?;
+        self.flush_tls()?;
+        Ok(data.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.flush_tls()
+    }
+}
+
+fn other(e: purecrypto::tls::Error) -> std::io::Error {
+    std::io::Error::other(format!("tls server: {e:?}"))
+}
+
+/// Accept one TLS connection on `listener`; `Err` when the client aborts the
+/// handshake (an untrusted or mismatched certificate).
+fn tls_accept(listener: &std::net::TcpListener) -> std::io::Result<ServerTls> {
+    let (sock, _) = listener.accept()?;
+    sock.set_read_timeout(Some(std::time::Duration::from_secs(10)))?;
+    ServerTls::accept(sock)
+}
+
+#[test]
+fn wss_relay_over_local_tls_with_test_root() {
+    use std::net::TcpListener;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let key = purecrypto::ec::ed25519::Ed25519PrivateKey::from_bytes([9u8; 32]);
+    let client_id = wc::relay_client_id(&key);
+    let server = std::thread::spawn(move || {
+        let tls = tls_accept(&listener).expect("TLS handshake");
+        let mut seen_uri = String::new();
+        let mut ws = tungstenite::accept_hdr(tls, |req: &tungstenite::handshake::server::Request, resp| {
+            seen_uri = req.uri().to_string();
+            Ok(resp)
+        })
+        .unwrap();
+        let text = ws.read().unwrap().into_text().unwrap();
+        assert!(text.contains("irn_subscribe") && text.contains("mytopic"), "got {text}");
+        ws.send(tungstenite::Message::Text(
+            r#"{"id":42,"method":"irn_subscription","params":{"data":{"topic":"mytopic","message":"CIPHER","tag":1108}}}"#.into(),
+        ))
+        .unwrap();
+        let ack = ws.read().unwrap().into_text().unwrap();
+        assert!(ack.contains("\"id\":42") && ack.contains("\"result\":true"), "ack: {ack}");
+        seen_uri
+    });
+
+    let url = wc::authenticated_relay_url(&format!("wss://localhost:{port}"), "testproject", &key).unwrap();
+    let transport = wc::connect_relay(&url, Some(test_roots())).expect("wss connect with the test root");
+    let mut client = wc::RelayClient::new(transport);
+    client.subscribe("mytopic").unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let frame = loop {
+        if let Some(f) = client.poll().unwrap() {
+            break f;
+        }
+        assert!(std::time::Instant::now() < deadline, "no frame over TLS");
+    };
+    assert_eq!(
+        frame,
+        wc::RelayFrame::Subscription { ack_id: 42, topic: "mytopic".into(), message: "CIPHER".into(), tag: 1108 }
+    );
+    let uri = server.join().unwrap();
+    // The relay saw the project id and an auth JWT issued by our client id,
+    // with the relay URL as its audience.
+    assert_eq!(query_param(&uri, "projectId"), Some("testproject"), "{uri}");
+    let claims = verify_relay_jwt(query_param(&uri, "auth").expect("auth param"));
+    assert_eq!(claims["iss"], client_id);
+    assert_eq!(claims["aud"], format!("wss://localhost:{port}"));
+}
+
+#[test]
+fn wss_relay_refuses_a_certificate_outside_the_trust_store() {
+    use std::net::TcpListener;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = std::thread::spawn(move || tls_accept(&listener).is_ok());
+    // Default roots (the embedded Mozilla-derived set): the test CA is not in it.
+    let err = wc::connect_relay(&format!("wss://localhost:{port}/"), None).err().expect("untrusted cert refused");
+    assert!(err.to_string().contains("TLS"), "{err}");
+    assert!(!server.join().unwrap(), "the handshake must not complete");
+}
+
+#[test]
+fn wss_relay_refuses_a_certificate_for_another_host() {
+    use std::net::TcpListener;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = std::thread::spawn(move || tls_accept(&listener).is_ok());
+    // Trusted chain, but the leaf names only DNS:localhost, not 127.0.0.1.
+    let err = wc::connect_relay(&format!("wss://127.0.0.1:{port}/"), Some(test_roots()))
+        .err()
+        .expect("host mismatch refused");
+    assert!(err.to_string().contains("TLS"), "{err}");
+    let _ = server.join();
+}
