@@ -48,32 +48,99 @@ export function satsOf(text, unit, what = 'Amount') {
   try { return toBase(s, DECIMALS); } catch (e) { throw new Error(`${what}: ${e.message}`); }
 }
 
+const CONFIRMED_WORDS = new Set(['confirmed', 'conf', 'c']);
+const UNCONFIRMED_WORDS = new Set(['unconfirmed', 'unconf', 'mempool', 'u']);
+
 /**
- * Coins the user pasted: lines `txid:vout amount [address] [height]`, or a
- * JSON list of coins (or {UTXOs}). `owner` (a held address) is used for
- * lines without one; `resolve(address)` → {key} or null names the held key.
- * Coins without a height are confirmed (height 1) when `confirmed`.
+ * A coin's confirmation fields, read from what a node or explorer gives:
+ * `height` (0 or less: unconfirmed), `confirmations`, `confirmed`, or
+ * Esplora's `status: {confirmed, block_height}`. Returns only the fields
+ * that were given (none: unknown); throws on a malformed one.
  */
-export function parseCoins(text, { unit = 'base', owner = '', confirmed = true, resolve = () => null } = {}) {
+export function confirmationFields(c, what = 'Coin') {
+  const out = {};
+  const int = (v, name, min) => {
+    const n = typeof v === 'string' && /^-?\d+$/.test(v.trim()) ? Number(v) : v;
+    if (!Number.isSafeInteger(n) || n < min) throw new Error(`${what}: “${name}” must be a whole number${min === 0 ? ' (0 or more)' : ''}.`);
+    return n;
+  };
+  if (c.height !== undefined && c.height !== null) out.height = int(c.height, 'height', -1);
+  if (c.confirmations !== undefined && c.confirmations !== null) out.confirmations = int(c.confirmations, 'confirmations', 0);
+  if (c.confirmed !== undefined && c.confirmed !== null) {
+    if (typeof c.confirmed !== 'boolean') throw new Error(`${what}: “confirmed” must be true or false.`);
+    out.confirmed = c.confirmed;
+  }
+  const st = c.status;
+  if (st && typeof st === 'object') {
+    if (typeof st.confirmed === 'boolean' && out.confirmed === undefined) out.confirmed = st.confirmed;
+    if (st.block_height != null && out.height === undefined) out.height = int(st.block_height, 'status.block_height', 0);
+  }
+  const said = [out.confirmed, out.confirmations === undefined ? undefined : out.confirmations > 0, out.height === undefined ? undefined : out.height > 0]
+    .filter(v => v !== undefined);
+  if (said.some(v => v !== said[0])) throw new Error(`${what}: its confirmed / confirmations / height disagree.`);
+  return out;
+}
+
+/**
+ * Whether a coin (or a preview input) is confirmed: {state: 'confirmed' |
+ * 'unconfirmed' | 'unknown', label}. `tip` (the chain's height, if known)
+ * turns a height into a number of confirmations.
+ */
+export function coinConfirmation(c, tip) {
+  const f = (() => { try { return confirmationFields(c); } catch { return {}; } })();
+  const known = f.confirmed ?? (f.confirmations !== undefined ? f.confirmations > 0 : f.height !== undefined ? f.height > 0 : undefined);
+  if (known === undefined) return { state: 'unknown', label: 'confirmation unknown' };
+  if (!known) return { state: 'unconfirmed', label: 'unconfirmed' };
+  const t = Number(tip);
+  if (f.height > 0 && Number.isSafeInteger(t) && t > 0) {
+    if (f.height > t) return { state: 'confirmed', label: `height ${f.height} (above the tip ${t}?)` };
+    const n = t - f.height + 1;
+    return { state: 'confirmed', label: `${n} confirmation${n === 1 ? '' : 's'}` };
+  }
+  if (f.confirmations > 0) return { state: 'confirmed', label: `${f.confirmations} confirmation${f.confirmations === 1 ? '' : 's'}` };
+  if (f.height > 0) return { state: 'confirmed', label: `height ${f.height}` };
+  return { state: 'confirmed', label: 'confirmed' };
+}
+
+/**
+ * Coins the user pasted: lines `txid:vout amount [address] [state]`, or a
+ * JSON list of coins (or {UTXOs}). `state` is a block height (digits,
+ * 0 = unconfirmed), `conf=N` (confirmations), or the word `confirmed` /
+ * `unconfirmed`; JSON coins carry `height`, `confirmations`, `confirmed`
+ * or Esplora's `status`. `owner` (a held address) is used for lines
+ * without one; `resolve(address)` → {key} or null names the held key.
+ * A coin that says nothing of its confirmation is unknown, unless
+ * `confirmed` ('yes' / 'no') says what the user knows of such coins.
+ */
+export function parseCoins(text, { unit = 'base', owner = '', confirmed = 'unknown', resolve = () => null } = {}) {
   const src = String(text || '').trim();
   if (!src) throw new Error('Paste one coin per line, or a JSON list.');
+  const assume = coin => {
+    if (coin.height === undefined && coin.confirmations === undefined && coin.confirmed === undefined) {
+      if (confirmed === 'yes' || confirmed === true) coin.confirmed = true;
+      else if (confirmed === 'no') coin.confirmed = false;
+    }
+    return coin;
+  };
   if (src.startsWith('[') || src.startsWith('{')) {
     const j = parseJson(src, 'Coins');
     const list = Array.isArray(j) ? j : j.UTXOs || j.Coins;
     if (!Array.isArray(list)) throw new Error('Coins: a JSON list of coins, or {"UTXOs": […]}.');
     return list.map((c, i) => {
-      if (!c || typeof c !== 'object' || !TXO.test(String(c.txo || ''))) throw new Error(`Coin ${i + 1}: “txo” must be txid:vout.`);
-      const amount = c.amount_sats ?? c.amount;
+      if (!c || typeof c !== 'object') throw new Error(`Coin ${i + 1}: an object expected.`);
+      const txo = c.txo ?? (c.txid !== undefined && c.vout !== undefined ? `${c.txid}:${c.vout}` : '');
+      if (!TXO.test(String(txo))) throw new Error(`Coin ${i + 1}: “txo” must be txid:vout.`);
+      const amount = c.amount_sats ?? c.amount ?? c.value;
       if (!/^\d+$/.test(String(amount ?? ''))) throw new Error(`Coin ${i + 1}: “amount_sats” must be a whole number of satoshi.`);
-      const coin = { ...c, txo: c.txo.toLowerCase(), amount_sats: String(amount) };
-      delete coin.amount;
+      const coin = { ...c, txo: String(txo).toLowerCase(), amount_sats: String(amount) };
+      for (const k of ['amount', 'value', 'txid', 'vout', 'status', 'height', 'confirmations', 'confirmed']) delete coin[k];
+      Object.assign(coin, confirmationFields(c, `Coin ${i + 1}`));
       if (!coin.key) {
         const who = coin.address && resolve(coin.address);
         if (who) coin.key = who.key;
         else if (!coin.script_pubkey) throw new Error(`Coin ${i + 1}: no held key owns ${coin.address || 'it'}.`);
       }
-      if (coin.height === undefined && confirmed) coin.height = 1;
-      return coin;
+      return assume(coin);
     });
   }
   return lines(src).map((line, i) => {
@@ -82,19 +149,49 @@ export function parseCoins(text, { unit = 'base', owner = '', confirmed = true, 
     if (!TXO.test(txo || '')) throw new Error(`Line ${i + 1}: start with txid:vout.`);
     const sats = satsOf(amount, unit, `Line ${i + 1}`);
     let address = owner;
-    let height;
+    const given = {};
     for (const p of rest) {
-      if (/^\d+$/.test(p)) height = Number(p);
+      const low = p.toLowerCase();
+      const kv = /^(h|height|c|conf|confs|confirmations)=(-?\d+)$/.exec(low);
+      if (/^\d+$/.test(p)) given.height = Number(p);
+      else if (kv) given[kv[1].startsWith('h') ? 'height' : 'confirmations'] = Number(kv[2]);
+      else if (CONFIRMED_WORDS.has(low)) given.confirmed = true;
+      else if (UNCONFIRMED_WORDS.has(low)) given.confirmed = false;
       else address = p;
     }
     if (!address) throw new Error(`Line ${i + 1}: which address holds this coin? Add it to the line or choose one above.`);
     const who = resolve(address);
     if (!who) throw new Error(`Line ${i + 1}: ${address} is not an address of a key in this page.`);
-    const coin = { txo: txo.toLowerCase(), amount_sats: sats, key: who.key, address };
-    if (height !== undefined) coin.height = height;
-    else if (confirmed) coin.height = 1;
-    return coin;
+    const coin = { txo: txo.toLowerCase(), amount_sats: sats, key: who.key, address, ...confirmationFields(given, `Line ${i + 1}`) };
+    return assume(coin);
   });
+}
+
+/**
+ * Previous transactions as PrevTxs ({txid: hex}): a JSON object as it is,
+ * or raw hex one per line, each keyed by `txidOf(hex)` (KeyTool:btcTxid,
+ * offline; signed or not).
+ */
+export async function prevTxsFrom(text, txidOf) {
+  const src = String(text || '').trim();
+  if (!src) return {};
+  if (src.startsWith('{')) {
+    const j = parseJson(src, 'Previous transactions');
+    if (!j || Array.isArray(j) || typeof j !== 'object') throw new Error('Previous transactions: {"txid": "raw hex", …}.');
+    const out = {};
+    for (const [id, raw] of Object.entries(j)) {
+      if (!/^[0-9a-fA-F]{64}$/.test(id) || typeof raw !== 'string') throw new Error('Previous transactions: {"txid": "raw hex", …}.');
+      out[id.toLowerCase()] = raw.trim().replace(/^0x/i, '').toLowerCase();
+    }
+    return out;
+  }
+  const out = {};
+  for (const raw of lines(src)) {
+    const hex = raw.replace(/^0x/i, '').toLowerCase();
+    if (!/^([0-9a-f]{2})+$/.test(hex)) throw new Error('Previous transactions: raw hex, one per line.');
+    out[await txidOf(hex)] = hex;
+  }
+  return out;
 }
 
 /**
@@ -292,9 +389,13 @@ function buildCoins() {
     note('Coins of several keys can go into one transaction, each input signed by the key that holds it. Add them by pasting, or fetch them from a node.'));
 
   // Paste
-  ui.coinText = textarea({ rows: 4, placeholder: 'txid:vout amount [address] [height]\n…or a JSON list of coins' });
+  ui.coinText = textarea({ rows: 4, placeholder: 'txid:vout amount [address] [height | conf=N | confirmed | unconfirmed]\n…or a JSON list of coins' });
   ui.coinOwner = select([]);
-  ui.coinConfirmed = checkbox('Coins without a height are confirmed', true);
+  ui.coinConfirmed = select([
+    ['unknown', 'Unknown (shown as such; “confirmed only” skips them)'],
+    ['yes', 'Confirmed: I checked'],
+    ['no', 'Unconfirmed'],
+  ], { value: 'unknown' });
   ui.coinErr = errorLine();
   ui.coinUnitHint = hint('');
   const addBtn = button('btn ghost sm', 'Add coins', addPasted);
@@ -302,7 +403,9 @@ function buildCoins() {
     stack(12,
       field('Coins', ui.coinText, ui.coinUnitHint),
       field('Address of lines that name none', ui.coinOwner),
-      ui.coinConfirmed.label, ui.coinErr, addBtn));
+      field('Coins that don’t say whether they are confirmed', ui.coinConfirmed,
+        'A height (0 = unconfirmed), conf=N or the word confirmed / unconfirmed on a line, or height / confirmations / confirmed in JSON, says it per coin.'),
+      ui.coinErr, addBtn));
   paste.open = true;
 
   // Fetch online
@@ -358,7 +461,7 @@ function addPasted() {
   ui.coinErr.textContent = '';
   try {
     const coins = parseCoins(ui.coinText.value, {
-      unit: unit(), owner: ui.coinOwner.value, confirmed: ui.coinConfirmed.box.checked, resolve: resolveAddress,
+      unit: unit(), owner: ui.coinOwner.value, confirmed: ui.coinConfirmed.value, resolve: resolveAddress,
     });
     const n = mergeCoins(coins);
     ui.coinText.value = '';
@@ -427,7 +530,7 @@ function coinRow(entry) {
   mode.setAttribute('aria-label', `Coin ${c.txo}`);
   mode.addEventListener('change', () => { entry.mode = mode.value; r.className = `kt-coin ${entry.mode}`; });
   const remove = button('copy', 'Remove', () => { state.coins = state.coins.filter(e => e !== entry); renderCoins(); });
-  const confirmed = Number(c.height) > 0;
+  const conf = coinConfirmation(c, ui.height && ui.height.value.trim());
   const top = el('div', 'kt-coin-top');
   top.append(mode, el('span', 'kt-coin-amt', amountText(c.amount_sats)), remove);
   const meta = el('div', 'kt-coin-meta');
@@ -435,7 +538,7 @@ function coinRow(entry) {
   if (c.address) meta.append(mono(c.address));
   const tags = el('div', 'kt-tags');
   if (c.script) tags.append(el('span', 'kt-tag', KIND_NAMES[c.script] || c.script));
-  tags.append(el('span', `kt-tag${confirmed ? '' : ' warn'}`, confirmed ? (Number(c.height) > 1 ? `height ${c.height}` : 'confirmed') : 'unconfirmed'));
+  tags.append(el('span', `kt-tag${conf.state === 'confirmed' ? '' : ' warn'}`, conf.label));
   meta.append(tags);
   r.append(top, meta);
   return r;
@@ -632,6 +735,9 @@ function buildAdvanced() {
   ui.order = select([['random', 'Random (default)'], ['bip69', 'BIP-69 (sorted)'], ['as-given', 'As given']], { value: 'random' });
   ui.afs = checkbox('Anti-fee-sniping: lock to the current block height', true);
   ui.height = input({ mono: true, inputMode: 'numeric', placeholder: 'e.g. 875000', cls: 'kt-num' });
+  ui.height.addEventListener('change', () => renderCoins());
+  ui.tipErr = errorLine();
+  ui.tipBtn = button('btn ghost sm', 'Ask the node for the tip height (online)', askTipHeight);
   ui.useNode = checkbox('Ask the node for the tip height and missing previous transactions (online)');
   ui.locktime = input({ mono: true, inputMode: 'numeric', placeholder: 'from anti-fee-sniping, or 0', cls: 'kt-num' });
   ui.version = input({ mono: true, inputMode: 'numeric', placeholder: '2', cls: 'kt-num' });
@@ -639,12 +745,24 @@ function buildAdvanced() {
     stack(12,
       field('Input and output order', ui.order, 'Random hides which output is the change. “As given” keeps your order (inputs as marked Spend, outputs as listed).'),
       ui.afs.label,
-      field('Tip height', ui.height, 'Offline, anti-fee-sniping needs the current height; without it the locktime stays 0.', { optional: true }),
+      field('Tip height', ui.height, 'Offline, anti-fee-sniping needs the current height; without it the locktime stays 0. It also turns coins’ heights into confirmations.', { optional: true }),
+      ui.tipErr, ui.tipBtn,
       ui.useNode.label,
       row(field('Locktime', ui.locktime, 'Overrides anti-fee-sniping.', { optional: true }), field('Version', ui.version, null, { optional: true }))));
   const wrap = el('section', 'kt-sub');
   wrap.append(sec);
   return wrap;
+}
+
+async function askTipHeight() {
+  await busy(ui.tipBtn, 'Asking…', ui.tipErr, async () => {
+    const params = { ChainId: chainOf(), ...ui.rpc.params() };
+    api.requireOnline('The tip height');
+    const r = await api.kt('btcTipHeight', params);
+    ui.height.value = String(r.Height);
+    ui.tipErr.textContent = '';
+    renderCoins();
+  });
 }
 
 // --- Chain and keys changing ---------------------------------------------------------------
@@ -653,6 +771,7 @@ function chainChanged() {
   const info = chainInfo(chainOf());
   setOptions(ui.unit, [['coin', info.symbol], ['base', 'satoshi']]);
   ui.rbf.box.checked = info.rbf;
+  if (ui.height) ui.height.value = ''; // a tip height is one chain's
   if (state.coins.length) {
     state.coins = [];
     ui.coinUnitHint.textContent = 'The coin list was cleared: coins belong to one chain.';
@@ -679,19 +798,8 @@ function clearResults() {
 
 // --- Plan, review, sign ------------------------------------------------------------------------
 
-async function readPrevTxs() {
-  const text = ui.prevTxs.value.trim();
-  if (!text) return {};
-  if (text.startsWith('{')) return parseJson(text, 'Previous transactions');
-  const out = {};
-  for (const raw of lines(text)) {
-    const hex = raw.replace(/^0x/i, '');
-    if (!/^([0-9a-fA-F]{2})+$/.test(hex)) throw new Error('Previous transactions: raw hex, one per line.');
-    const { Preview } = await api.call('KeyTool:btcPreview', { ChainId: chainOf(), Raw: hex });
-    if (!Preview.Txid) throw new Error('A previous transaction is not signed, so its id is unknown.');
-    out[Preview.Txid] = hex.toLowerCase();
-  }
-  return out;
+function readPrevTxs() {
+  return prevTxsFrom(ui.prevTxs.value, async hex => (await api.kt('btcTxid', { ChainId: chainOf(), Raw: hex })).Txid);
 }
 
 /** The form, as planParams reads it. */
@@ -768,6 +876,9 @@ function previewNode(pv, { lockNote } = {}) {
     ['Complete', pv.Complete ? 'yes, fully signed' : ''],
   ]));
   wrap.append(el('h4', 'kt-h4', `Inputs (${pv.Inputs.length})`));
+  // A plan's inputs say whether they are confirmed; a raw transaction's or
+  // PSBT's never do, so "unknown" is only worth showing for a plan.
+  const unknownConf = (pv.Warnings || []).some(w => w.code === 'confirmation_unknown');
   const ins = el('ol', 'kt-io');
   for (const i of pv.Inputs) {
     const li = el('li');
@@ -780,7 +891,8 @@ function previewNode(pv, { lockNote } = {}) {
     if (i.script) tags.append(el('span', 'kt-tag', KIND_NAMES[i.script] || i.script));
     if (i.sighash && i.sighash !== 'ALL' && i.sighash !== 'DEFAULT') tags.append(el('span', 'kt-tag warn', i.sighash));
     if (i.signed) tags.append(el('span', 'kt-tag', 'signed'));
-    if (i.height !== undefined && Number(i.height) <= 0) tags.append(el('span', 'kt-tag warn', 'unconfirmed'));
+    if (i.confirmed === false) tags.append(el('span', 'kt-tag warn', 'unconfirmed'));
+    else if (i.confirmed === undefined && unknownConf) tags.append(el('span', 'kt-tag warn', 'confirmation unknown'));
     if (!i.amount_verified) tags.append(el('span', 'kt-tag warn', 'amount not proven'));
     li.append(tags);
     ins.append(li);

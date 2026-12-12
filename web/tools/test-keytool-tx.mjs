@@ -13,6 +13,7 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { openSession } from '../examples/solana-sign.mjs';
+import { parseCoins, confirmationFields, coinConfirmation, prevTxsFrom, planParams } from '../keytool/tx-bitcoin.mjs';
 
 const pkg = resolve(process.argv[2] || 'web/pkg');
 const wasm = await import(pathToFileURL(`${pkg}/libwallet.js`).href);
@@ -137,6 +138,136 @@ await test('Bitcoin: one transaction spending coins of two held keys, direct and
   const both = await kt('btcPsbtCombine', { Psbts: [s1.Psbt, s2.Psbt] });
   const fin = await kt('btcPsbtFinalize', { Psbt: both.Psbt, Extract: true });
   assert.equal(fin.Signed.Txid, signed.Signed.Txid);
+});
+
+/** The unsigned network serialization of a plan (no scriptSig, no witness). */
+function unsignedRaw(plan) {
+  const u32 = n => { const b = Buffer.alloc(4); b.writeUInt32LE(n >>> 0); return b; };
+  const u64 = n => { const b = Buffer.alloc(8); b.writeBigUInt64LE(BigInt(n)); return b; };
+  const parts = [u32(plan.Version), Buffer.from([plan.Inputs.length])];
+  for (const i of plan.Inputs) {
+    const [id, vout] = i.txo.split(':');
+    parts.push(Buffer.from(id, 'hex').reverse(), u32(Number(vout)), Buffer.from([0]), u32(i.sequence));
+  }
+  parts.push(Buffer.from([plan.Outputs.length]));
+  for (const o of plan.Outputs) {
+    const spk = Buffer.from(o.script_pubkey, 'hex');
+    parts.push(u64(o.amount), Buffer.from([spk.length]), spk);
+  }
+  parts.push(u32(plan.Locktime));
+  return Buffer.concat(parts).toString('hex');
+}
+
+await test('Bitcoin: btcTxid keys previous transactions offline, signed or not', async () => {
+  const k1 = await importHex(hex(fill(0x11)), 'secp256k1');
+  const txo = n => `${n.toString(16).padStart(2, '0').repeat(32)}:${n}`;
+  const { Plan } = await kt('btcPlan', {
+    Session,
+    Tx: {
+      ChainId: 'bitcoin', FeeRate: 2,
+      UTXOs: [{ txo: txo(3), amount_sats: 90000, key: k1.Id, script: 'p2wpkh', confirmed: true }],
+      Outputs: [{ address: 'bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq', amount: 40000 }],
+      Change: { key: k1.Id, script: 'p2tr' },
+    },
+  });
+  const signed = await kt('btcSign', { Session, Plan });
+  const raw = unsignedRaw(Plan);
+  const u = await kt('btcTxid', { ChainId: 'bitcoin', Raw: raw });
+  assert.equal(u.Txid, signed.Signed.Txid, 'a native segwit input leaves the txid as it was unsigned');
+  assert.deepEqual(u.UnsignedInputs, [0]);
+  const s = await kt('btcTxid', { Raw: signed.Signed.Raw });
+  assert.equal(s.Txid, signed.Signed.Txid);
+  assert.equal(s.Wtxid, signed.Signed.Wtxid);
+  assert.equal(s.Segwit, true);
+  // the page's reader: hex lines keyed by btcTxid, or a JSON object as it is
+  const txidOf = async h => (await kt('btcTxid', { ChainId: 'bitcoin', Raw: h })).Txid;
+  const prev = await prevTxsFrom(`${raw}\n0x${signed.Signed.Raw.toUpperCase()}`, txidOf);
+  assert.deepEqual(prev, { [u.Txid]: signed.Signed.Raw.toLowerCase() }, 'one txid; the later line wins');
+  assert.deepEqual(await prevTxsFrom(JSON.stringify({ [u.Txid.toUpperCase()]: raw }), txidOf), { [u.Txid]: raw });
+  await assert.rejects(prevTxsFrom('nothex', txidOf), /raw hex/);
+  await assert.rejects(kt('btcTxid', { Raw: raw + '00' }), /transaction/);
+});
+
+await test('Bitcoin: online-only requests stay online (btcTipHeight, evmBlockNumber, solSlot)', async () => {
+  await assert.rejects(kt('btcTipHeight', { ChainId: 'bitcoin' }), /network access attempted|fetch|network/i);
+  await assert.rejects(kt('evmBlockNumber', { ChainId: 1 }), /network access attempted|fetch|network/i);
+  await assert.rejects(kt('solSlot', {}), /network access attempted|fetch|network/i);
+  const d = await kt('evmDefaultRpc', { ChainIds: [1, 8453] });
+  assert.ok(d.Rpcs.every(r => r.Rpc.startsWith('https://')), JSON.stringify(d));
+});
+
+await test('Bitcoin: pasted coins carry their confirmation, or it stays unknown', async () => {
+  const k1 = await importHex(hex(fill(0x11)), 'secp256k1');
+  const addr = k1.Addresses['bitcoin:p2wpkh'];
+  const resolve = a => (a === addr ? { key: k1.Id } : null);
+  const id = n => n.toString(16).padStart(2, '0').repeat(32);
+  const coins = parseCoins([
+    `${id(1)}:0 1000 ${addr}`,
+    `${id(2)}:0 2000 ${addr} 812000`,
+    `${id(3)}:0 3000 ${addr} 0`,
+    `${id(4)}:0 4000 ${addr} conf=3`,
+    `${id(5)}:0 5000 ${addr} unconfirmed`,
+    `${id(6)}:0 6000 ${addr} confirmed`,
+  ].join('\n'), { resolve });
+  assert.deepEqual(coins.map(c => [c.height, c.confirmations, c.confirmed]), [
+    [undefined, undefined, undefined], [812000, undefined, undefined], [0, undefined, undefined],
+    [undefined, 3, undefined], [undefined, undefined, false], [undefined, undefined, true],
+  ]);
+  assert.deepEqual(coins.map(c => coinConfirmation(c).state), ['unknown', 'confirmed', 'unconfirmed', 'confirmed', 'unconfirmed', 'confirmed']);
+  assert.equal(coinConfirmation(coins[1], '812009').label, '10 confirmations');
+  assert.equal(coinConfirmation(coins[0], '812009').label, 'confirmation unknown');
+  // the user's say for coins that say nothing
+  assert.equal(parseCoins(`${id(1)}:0 1000 ${addr}`, { resolve, confirmed: 'yes' })[0].confirmed, true);
+  assert.equal(parseCoins(`${id(1)}:0 1000 ${addr} 7`, { resolve, confirmed: 'no' })[0].confirmed, undefined, 'a coin that says keeps its own');
+  // JSON: node, explorer (Esplora status) and plain fields
+  const j = parseCoins(JSON.stringify([
+    { txo: `${id(7)}:1`, amount_sats: 7000, address: addr, confirmations: 0 },
+    { txid: id(8), vout: 2, value: 8000, address: addr, status: { confirmed: true, block_height: 800000 } },
+    { txo: `${id(9)}:0`, amount: '9000', key: k1.Id, script: 'p2wpkh' },
+  ]), { resolve });
+  assert.deepEqual(j.map(c => [c.txo.slice(-2), c.amount_sats, c.height, c.confirmations, c.confirmed]), [
+    ['…:1'.slice(-2), '7000', undefined, 0, undefined], [':2', '8000', 800000, undefined, true], [':0', '9000', undefined, undefined, undefined],
+  ]);
+  assert.throws(() => parseCoins(JSON.stringify([{ txo: `${id(7)}:1`, amount_sats: 1, key: 'x', confirmed: 'yes' }])), /true or false/);
+  assert.throws(() => confirmationFields({ confirmed: false, confirmations: 2 }), /disagree/);
+
+  // through the planner: ConfirmedOnly never takes an unknown coin for confirmed
+  const state = {
+    chain: 'bitcoin', unit: 'base', confirmedOnly: true,
+    coins: [{ coin: coins[0], mode: 'auto' }],
+    outputs: [{ address: 'bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq', amount: '500' }],
+    fee: { mode: 'rate', value: '1' }, change: { mode: 'none' }, antiFeeSniping: false,
+  };
+  state.coins[0].coin = { ...coins[0], amount_sats: '100000' };
+  await assert.rejects(kt('btcPlan', { Session, ...planParams(state) }), /unknown/);
+  state.confirmedOnly = false;
+  const { Plan, Preview } = await kt('btcPlan', { Session, ...planParams(state) });
+  assert.equal(Plan.Inputs[0].confirmed, undefined);
+  assert.equal(Plan.Inputs[0].height, undefined);
+  assert.ok(Preview.Warnings.some(w => w.code === 'confirmation_unknown'));
+  state.coins[0].coin = { ...coins[5], amount_sats: '100000' };
+  state.confirmedOnly = true;
+  const ok = await kt('btcPlan', { Session, ...planParams(state) });
+  assert.equal(ok.Plan.Inputs[0].confirmed, true);
+  assert.ok(!ok.Preview.Warnings.some(w => w.code === 'confirmation_unknown' || w.code === 'unconfirmed_inputs'));
+});
+
+await test('Dogecoin: a change under the 0.01 DOGE dust limit is left to the fee', async () => {
+  const k1 = await importHex(hex(fill(0x11)), 'secp256k1');
+  const { Keys } = await kt('addresses', { Session, Key: k1.Id, Chains: ['dogecoin'] });
+  const doge = Keys[0].Addresses.find(a => a.Kind === 'p2pkh').Address;
+  const plan = async amount => (await kt('btcPlan', {
+    Session,
+    Tx: {
+      ChainId: 'dogecoin', FeeRate: 1, Change: { key: k1.Id, script: 'p2pkh' },
+      UTXOs: [{ txo: `${'0d'.repeat(32)}:0`, amount_sats: 100000000, key: k1.Id, script: 'p2pkh', confirmed: true }],
+      Outputs: [{ address: doge, amount }],
+    },
+  })).Plan;
+  const p = await plan(99000000);
+  assert.equal(p.Outputs.length, 1, '1 DOGE less the fee is under 0.01 DOGE of change: left to the fee');
+  assert.equal(p.Fee, 1000000);
+  assert.equal((await plan(98000000)).Outputs.length, 2);
 });
 
 assert.equal((await kt('close', { Session })).Closed, true);
