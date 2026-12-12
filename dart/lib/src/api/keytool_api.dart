@@ -268,6 +268,53 @@ class KeyToolSession {
         if (label != null) 'Label': label,
       }));
 
+  /// Watch-only entries: held with no secret, so they can't sign or be
+  /// exported — someone else's coins, to track and to plan for (their owner
+  /// signs, through a PSBT). Give one of:
+  /// - [key]: an address, a public key or an extended public key, told
+  ///   apart by its form;
+  /// - [address]: a Bitcoin-family (on [chain], else the first network that
+  ///   reads it), EVM, Tron or Solana address;
+  /// - [publicKey]: hex, 33-byte compressed or 65-byte uncompressed
+  ///   secp256k1, or 32 bytes with [curve] `secp256k1` (x-only, taproot) or
+  ///   `ed25519`.
+  /// An xpub / ypub / zpub / tpub / upub / vpub gives one entry per public
+  /// child: [paths] (non-hardened, below it) or a range of [rangeCount]
+  /// addresses from [rangeStart] on branch [rangeBranch] (`0` receive, `1`
+  /// change). Its key [origin] (`73c5da0a/84'/0'/0'`, or written in front of
+  /// the key as `[73c5da0a/84'/0'/0']xpub…`) goes into exported PSBTs so the
+  /// owner's wallet recognises its inputs.
+  Future<KeyToolImport> importWatch({
+    String? key,
+    String? address,
+    String? publicKey,
+    String? curve,
+    String? chain,
+    String? origin,
+    List<String>? paths,
+    int? rangeCount,
+    int? rangeStart,
+    String? rangeBranch,
+    String? label,
+  }) async =>
+      KeyToolImport.fromJson(await _call('import', {
+        'Type': 'watch',
+        if (key != null) 'Key': key,
+        if (address != null) 'Address': address,
+        if (publicKey != null) 'PublicKey': publicKey,
+        if (curve != null) 'Curve': curve,
+        if (chain != null) 'Chain': chain,
+        if (origin != null) 'Origin': origin,
+        if (paths != null) 'Paths': paths,
+        if (rangeCount != null)
+          'Range': {
+            'Count': rangeCount,
+            if (rangeStart != null) 'Start': rangeStart,
+            if (rangeBranch != null) 'Branch': rangeBranch,
+          },
+        if (label != null) 'Label': label,
+      }));
+
   /// A fresh key from the OS RNG (`secp256k1` or `ed25519`). It lives only
   /// in this session: [export] it to keep it.
   Future<KeyToolKey> generate(String curve, {String? label}) async {
@@ -397,12 +444,16 @@ class KeyToolSession {
 
   /// Bitcoin: sign a [plan] with the held keys its inputs name. [online]
   /// fetches legacy inputs' previous transactions; [broadcast] sends it.
-  /// Returns `{Signed: {Raw, Txid, …}, Preview, Plan, Txid?, Rpc?}`.
+  /// Returns `{Signed: {Raw, Txid, …}, Preview, Plan, Txid?, Rpc?}` — or,
+  /// when some inputs are a watch-only key's, `{Partial: true, Psbt,
+  /// PsbtHex, SignedInputs, UnsignedInputs, Preview, Plan}`: a PSBT with the
+  /// held keys' inputs signed, for the co-signer ([broadcast] is refused).
   Future<Map<String, dynamic>> btcSign(Map<String, dynamic> plan, {bool online = false, bool broadcast = false, String? rpc}) =>
       _call('btcSign', {'Plan': plan, if (online) 'Online': true, if (broadcast) 'Broadcast': true, if (rpc != null) 'Rpc': rpc});
 
   /// Bitcoin: sign what held keys can of any [psbt] (base64 or hex);
-  /// [keys] defaults to every held secp256k1 key.
+  /// [keys] defaults to every held secp256k1 key (watch-only keys are
+  /// skipped, and refused when named).
   Future<Map<String, dynamic>> btcPsbtSign(String psbt, {List<String>? keys, List<String>? allowSighash, String? chainId}) =>
       _call('btcPsbtSign', {
         'Psbt': psbt,
@@ -507,17 +558,29 @@ class KeyToolKey {
   /// `secp256k1` or `ed25519`.
   final String curve;
 
-  /// `scalar`, or `seed` for an ed25519 seed.
+  /// `scalar`, `seed` for an ed25519 seed, or `watch` for a watch-only key.
   final String keyType;
 
-  /// Hex: compressed secp256k1, or ed25519.
+  /// Hex: compressed secp256k1 (x-only when [xOnly]), or ed25519. Empty for
+  /// a watch-only address, whose public key isn't known.
   final String publicKey;
+
+  /// Watch-only: held without a secret; it can't sign or be exported.
+  final bool watch;
+
+  /// A watch-only BIP-340 x-only key (its taproot addresses only).
+  final bool xOnly;
+
+  /// The key's BIP-32 origin when derived (a mnemonic's master fingerprint,
+  /// or an extended key's origin): 8 hex digits, and the path from that key.
+  final String? bip32Fingerprint;
+  final String? bip32Path;
 
   /// `false` for an uncompressed WIF, `true` when known compressed, null
   /// when the format didn't say.
   final bool? compressed;
 
-  /// `privateKey`, `mnemonic`, `xprv` or `generated`.
+  /// `privateKey`, `mnemonic`, `xprv`, `generated` or `watch`.
   final String sourceType;
   final String sourceFormat;
   final String? path;
@@ -541,22 +604,31 @@ class KeyToolKey {
     required this.path,
     required this.hint,
     required this.addresses,
+    this.watch = false,
+    this.xOnly = false,
+    this.bip32Fingerprint,
+    this.bip32Path,
   });
 
   factory KeyToolKey.fromJson(Map<String, dynamic> json) {
     final source = Map<String, dynamic>.from(json['Source'] as Map);
+    final bip32 = source['Bip32'] is Map ? Map<String, dynamic>.from(source['Bip32'] as Map) : null;
     return KeyToolKey(
       id: json['Id'] as String,
       label: json['Label'] as String,
       curve: json['Curve'] as String,
       keyType: json['KeyType'] as String,
-      publicKey: json['PublicKey'] as String,
+      publicKey: (json['PublicKey'] as String?) ?? '',
       compressed: json['Compressed'] as bool?,
       sourceType: source['Type'] as String,
       sourceFormat: source['Format'] as String,
       path: source['Path'] as String?,
       hint: source['Hint'] as String?,
       addresses: Map<String, String>.from(json['Addresses'] as Map),
+      watch: json['Watch'] == true,
+      xOnly: json['XOnly'] == true,
+      bip32Fingerprint: bip32?['Fingerprint'] as String?,
+      bip32Path: bip32?['Path'] as String?,
     );
   }
 }

@@ -9,6 +9,18 @@
   `solAddSignatures` take an optional `addressLookupTables` to resolve a v0
   message's looked-up accounts in the preview.
 
+- **(new) KeyTool watch-only entries.** `KeyToolSession.importWatch` holds
+  an address, a public key (compressed, uncompressed, x-only, ed25519) or
+  the public children of an xpub / ypub / zpub / tpub (paths or a range,
+  with its key origin) with no secret: listed, looked up and planned for,
+  but never signed with or exported. `KeyToolKey` gains `watch`, `xOnly`,
+  `bip32Fingerprint` and `bip32Path`; `publicKey` is empty for a watch-only
+  address. A Bitcoin plan may spend a watch-only key's coins: the PSBT
+  carries its BIP-32 origin, and `btcSign` of such a plan returns
+  `{Partial: true, Psbt, SignedInputs, UnsignedInputs, …}` (the held
+  inputs signed) instead of a raw transaction; `btcPsbtSign` skips
+  watch-only keys. The preview marks their inputs `watch_only` and warns
+  `watch_only_inputs`.
 - **(new) KeyTool: offline txid, tip height, block number, slot.**
   `KeyToolApi.btcTxid(raw)` computes a Bitcoin-family txid / wtxid from raw
   hex, signed or not, without the network. Online, opt-in:

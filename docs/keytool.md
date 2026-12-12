@@ -92,19 +92,64 @@ not open).
   `m/44'/60'/0'/0/i`, Tron `m/44'/195'/0'/0/i` and Solana `m/44'/501'/i'/0'`.
 - **`xprv`** {Key, Path? | Paths?}: an extended private key (`xprv`, `tprv`,
   `yprv`, `zprv`, `uprv`, `vprv`), one key per path below it (`0/5` or
-  `m/0/5`, relative to the given key; default the key itself). Extended
-  public keys are refused (watch-only entries are not supported).
+  `m/0/5`, relative to the given key; default the key itself). A key origin
+  may precede it (`[fingerprint/path]xprv…`, see `watch`). An extended
+  *public* key is refused here: import it as `watch`.
+- **`watch`** {Key | Address | PublicKey, Chain?, Curve?, Origin?, Path? |
+  Paths? | Range?}: a **watch-only** entry — no secret, someone else's coins,
+  to track and to plan for (their owner signs, through a PSBT). `Key` is
+  told apart by its form; `Address` and `PublicKey` say which it is:
+  - an **address**: Bitcoin-family (P2PKH, P2WPKH, P2SH — taken for
+    P2SH-P2WPKH —, P2TR; on every network KeyTool lists, the first that reads
+    it unless `Chain` says which), EVM (an EIP-55 checksum, if mixed case,
+    must be right), Tron, or Solana (an ed25519 public key, so it is held as
+    one). An address alone has no public key (`PublicKey: null`): its coins
+    can be listed (`btcUtxos`) but not put in a transaction.
+  - a **public key** in hex: 33-byte compressed or 65-byte uncompressed
+    secp256k1 (every address of the key, as for a private key), 32 bytes
+    with `Curve: "secp256k1"` (a BIP-340 x-only key: its taproot addresses
+    only) or `Curve: "ed25519"`; or an ed25519 key in base58. 32 bytes
+    without `Curve` are refused as ambiguous.
+  - an **extended public key** (`xpub`, `tpub`, `ypub`, `zpub`, `upub`,
+    `vpub`), one entry per public child: `Paths` (non-hardened, below the
+    key) or `Range` {Branch? (`"0"`, receive; `"1"`, change), Start? (0),
+    Count (1 to 100)} for `m/Branch/Start` … (default: the key itself).
+    Its **key origin** — the master key's fingerprint and the path to the
+    xpub, as wallets show them, written `[73c5da0a/84'/0'/0']zpub…` or
+    passed as `Origin: "73c5da0a/84'/0'/0'"` (its path must be as long as
+    the key's depth) — becomes each child's `Source.Bip32`, which an
+    exported PSBT carries for each of its inputs (`PSBT_IN_BIP32_DERIVATION`,
+    or `PSBT_IN_TAP_BIP32_DERIVATION` for P2TR) so the owner's wallet
+    recognises them as its own. Without an origin the records name the xpub
+    itself (its own fingerprint, the path below it), which only a wallet that
+    holds that very xpub as its root matches.
+
+  A watch-only key (`Watch: true`, `KeyType: "watch"`) is listed, looked up
+  and its addresses indexed like any key, but it **can't sign or be
+  exported**: `export`, `signMessage`, the transaction signers and the
+  builders' `KeySource` loan refuse it with an error that says it is
+  watch-only. Importing the private key of a watch-only key upgrades it in
+  place (same id, now `Watch: false`); a watch import of a key the session
+  holds changes nothing.
 
 Returns `{Keys: [key], Added: [ids], Existing: [ids]}`. A key the session
-already holds (same curve and public key) keeps its id and is listed under
-`Existing`.
+already holds (same curve and public key, or the same watch-only address)
+keeps its id and is listed under `Existing`.
 
-A **key** is `{Id, Label, Curve, KeyType, PublicKey, Compressed, Source:
-{Type, Format, Encoding, Path, Hint, WifVersion}, Addresses}`:
+A **key** is `{Id, Label, Curve, KeyType, Watch, PublicKey, XOnly,
+Compressed, Source: {Type, Format, Encoding, Path, Hint, WifVersion,
+Bip32?}, Addresses}`:
 
 - `KeyType`: `scalar`, or `seed` for an Ed25519 seed (RFC 8032, what Solana
-  wallets hold). An Ed25519 *scalar* is a raw key as libwallet's threshold
-  wallets use it.
+  wallets hold), or `watch` for a watch-only key. An Ed25519 *scalar* is a
+  raw key as libwallet's threshold wallets use it.
+- `Watch`: no secret (see `watch` above). `PublicKey` is `null` for a
+  watch-only address; `XOnly` marks an x-only key (`PublicKey` is then the
+  32-byte x-only key).
+- `Source.Bip32` `{Fingerprint, Path}`: the key's BIP-32 origin when it was
+  derived over secp256k1 — from a mnemonic, the master key's fingerprint and
+  the full path; from an extended key, its origin (see `watch`). Only a
+  watch-only key's origin is written into PSBTs.
 - `Compressed`: `false` for an uncompressed WIF, `true` when known compressed
   (compressed WIF, HD derivation, generated), `null` when the format doesn't
   say.
@@ -352,6 +397,28 @@ transactions). Every key must be held; to sign only some inputs use a PSBT.
 result (the node must report its txid). Returns `{Signed: {Raw, Txid, Wtxid,
 VSize, Weight, Fee, FeeRate}, Preview, Plan, Txid?, Rpc?}`.
 
+When inputs belong to **watch-only** keys, the transaction can't be finished
+here: the reply is instead `{Partial: true, Psbt, PsbtHex, SignedInputs:
+[{input, key}], UnsignedInputs: [{input, key, signer: "watch-only (someone
+else signs)"}], Preview, Plan, Rpc?}` — the plan as a PSBT (with the watch
+keys' BIP-32 origins) with every input a held key can sign signed, for the
+co-signer to complete; then `btcPsbtCombine` / `btcPsbtFinalize`. `Online`
+then fetches every input's previous transaction; `Broadcast` is refused.
+
+#### Watch-only inputs
+
+A coin of a watch-only key with a public key (an xpub's child, or a public
+key) is planned like any other: its `key` is the watch entry's id or one of
+its addresses (or left out, found from the coin's address). The plan input
+gets the key's BIP-32 origin as `bip32` (unless the coin gives one), which
+`btcPsbt` writes into the PSBT. The preview marks the input `"watch_only":
+true, "signer": "watch-only (someone else signs)"` and warns
+`watch_only_inputs`. `btcPsbtSign` never signs for a watch-only key (skipped
+by default, refused when named in `Keys`), and a watch-only key is never a
+default change destination in the page. A watch-only *address* (no public
+key) is refused in a plan with a message saying so: import its public key or
+xpub instead. An x-only key spends `p2tr` coins only.
+
 #### PSBT (BIP-174)
 
 - `KeyTool:btcPsbt` {Plan, Online?, Rpc?}: the unsigned plan as a PSBT
@@ -359,7 +426,8 @@ VSize, Weight, Fee, FeeRate}, Preview, Plan, Txid?, Rpc?}`.
   PsbtHex}`.
 - `KeyTool:btcPsbtSign` {Session, Psbt, Keys?, AllowSighash?, ChainId?}: sign
   every input a held key can, in any PSBT (`Keys`: ids or addresses; default
-  every held secp256k1 key). Only sighash types committing to the whole
+  every held secp256k1 key; watch-only keys are skipped, and refused when
+  named). Only sighash types committing to the whole
   transaction, unless `AllowSighash` (names: `NONE`, `SINGLE|ANYONECANPAY`,
   …) adds some. `{Psbt, PsbtHex, Signed: [{input, key}], Preview?}`
   (`Preview` with `ChainId`).
@@ -523,12 +591,16 @@ A Solana off-chain message is `KeyTool:signMessage` with `Scheme: "solana"`.
   closure holds the KeyTool lock: no `.await`, no network, no re-entry.
 - `Session` implements `crate::txbuild::KeySource`: a key's handle is its
   KeyTool id, and its secret is lent to the builder's closure for one call.
+  A watch-only key has none: the loan fails with a watch-only error,
+  `KeySource::secp256k1_public` gives its public key and
+  `KeySource::is_watch_only` says so (builders leave its inputs unsigned).
 - `Session::key_by_script(&[u8]) -> Option<(&HeldKey, ScriptKind)>`,
   `key_by_address(&str) -> Option<(&HeldKey, &AddressRef)>`,
   `key_by_pubkey(&[u8], Option<Curve>) -> Option<&HeldKey>`: O(1) lookups to
   find which key signs each input (Bitcoin scripts are network-independent;
   the uncompressed P2PKH script is indexed for every secp256k1 key).
-- `HeldKey`: `id()`, `label()`, `curve()`, `secp_public()`,
+- `HeldKey`: `id()`, `label()`, `curve()`, `is_watch()`, `is_xonly()`,
+  `watch_address()`, `secp_public()`,
   `secp_public_uncompressed()`, `xonly_public()`, `taproot_output_key()`,
   `ed25519_public()`, and signing without copying the secret out:
   `sign_ecdsa(&[u8; 32]) -> EcdsaSig` (RFC 6979, low-S, recovery id),
@@ -600,7 +672,13 @@ transaction) has a copy button and wraps in monospace.
   PSBT (paste base64 / hex, or a `.psbt` file, binary or text), reviews it,
   signs it with held keys (all, or those ticked), combines several,
   finalizes (and extracts) or extracts, and saves the result as a binary
-  `.psbt` file.
+  `.psbt` file. Coins of watch-only keys (Keys → *Watch-only*: an address,
+  a public key, or an xpub with a range of receive / change addresses and
+  its key origin) are listed, fetched and spent like any other, tagged
+  "watch-only (someone else signs)" in the coin list and the review; they
+  are never offered as the change destination. *Sign* of such a plan gives
+  a partly signed PSBT, loaded into the PSBT section, to send to the
+  co-signer; watch-only keys are not among the PSBT signers.
 - **EVM**: sender (held secp256k1 key), chain (a list of known chains, or
   any chain id), type, nonce, gas, fees (gwei; *Fill* asks the node for
   what is empty), recipient, value, and a call: plain transfer, ERC-20
@@ -677,8 +755,11 @@ family chain works; only the online buttons are limited.
 
 ## Not supported
 
-- Watch-only entries (an address, a public key or an xpub without the
-  secret).
+- Spending the coins of a watch-only *address* (its public key is unknown):
+  import the public key or the xpub instead. A P2SH address is taken for
+  P2SH-P2WPKH (the only P2SH script KeyTool knows); multisig is not modelled.
+- Watch-only keys in EVM and Solana transactions (their builders can't
+  sign for them; a watch-only Solana address can't be a signer).
 - BIP-322 *full* and *legacy* signatures (P2PKH, P2SH-P2WPKH, multisig);
   use the `bitcoin` scheme for those address types.
 - Litecoin, Dogecoin and Monacoin test networks (outscript has no address
