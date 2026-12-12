@@ -351,8 +351,8 @@ function pkCandidates(candidates) {
     card.setAttribute('role', 'listitem');
     const head = el('div', 'kt-cand-head');
     head.append(el('span', '', `${keyTypeName(c.Curve, c.KeyType)}, read as ${FORMAT_NAMES[c.Format] || c.Format}`));
-    const narrow = { Curve: c.Curve, Encoding: c.Encoding };
-    if (c.Curve === 'ed25519') narrow.Format = c.KeyType;
+    // A candidate's fields go back as they are (Format: its input format, KeyType: seed / scalar).
+    const narrow = { Curve: c.Curve, Encoding: c.Encoding, Format: c.Format, KeyType: c.KeyType };
     head.append(button('btn primary sm', 'Import this one', () => pkImport(narrow)));
     card.append(head);
     for (const [name, address] of Object.entries(c.Addresses || {})) {
@@ -732,8 +732,7 @@ function closeExport() {
 
 // --- Messages ----------------------------------------------------------------
 
-// Zcash is left out: KeyTool:signMessage doesn't read its transparent addresses.
-const SIGNABLE = new Set(['evm', 'solana', 'bitcoin', 'bitcoin-testnet', 'litecoin', 'dogecoin', 'bitcoin-cash', 'monacoin']);
+const SIGNABLE = new Set(['evm', 'solana', 'bitcoin', 'bitcoin-testnet', 'litecoin', 'dogecoin', 'bitcoin-cash', 'monacoin', 'zcash']);
 
 function defaultScheme(chain, kind) {
   if (chain === 'evm') return 'evm';
@@ -825,7 +824,8 @@ async function verifyMessage() {
   const reply = await busy($('verSubmit'), 'Checking…', $('verError'), () => call('KeyTool:verifyMessage', params));
   if (!reply) return;
   result.className = `kt-verdict ${reply.Valid ? 'good' : 'bad'}`;
-  if (reply.Valid) result.textContent = `Valid: ${reply.Address} signed this message.`;
+  const on = reply.Chains && reply.Chains.length ? ` (${reply.Chains.map(chainName).join(', ')})` : '';
+  if (reply.Valid) result.textContent = `Valid: ${reply.Address} signed this message${on}.`;
   else if (reply.Signer) result.textContent = `Not valid for ${reply.Address}. This signature was made by ${reply.Signer}.`;
   else result.textContent = `Not valid: ${reply.Address} didn't sign this message.`;
   result.hidden = false;
