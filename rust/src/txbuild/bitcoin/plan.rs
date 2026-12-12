@@ -22,13 +22,18 @@
 //!   `key` (KeySource handle) that signs it and how it is locked: `script`,
 //!   and/or `address` / `script_pubkey` (hex) — the type is then found by
 //!   matching the key's scripts, and a given type must match. Optional per
-//!   coin: `height` (0 = unconfirmed), `sequence`, `sighash` (advanced, see
+//!   coin: whether it is confirmed — `height` (0 or less = unconfirmed, as
+//!   nodes report a mempool coin), `confirmations` (0 = unconfirmed, as
+//!   explorers report it) or `confirmed` (a boolean); left out, it is
+//!   unknown, and stays so (never taken for confirmed); given twice, they
+//!   must agree —, `sequence`, `sighash` (advanced, see
 //!   [`Sighash`]), `tap_merkle_root` (hex: a key-path spend of a P2TR output
 //!   that also commits to a script tree), `prev_tx` (raw hex), `bip32`
 //!   (`{fingerprint, path}`, written into an exported PSBT).
 //! - Coin control, as `Account:prepareTransaction`: `Inputs` spends exactly
 //!   these coins (in this order) and no other; `Exclude` never spends these;
-//!   `ConfirmedOnly` skips unconfirmed coins. Otherwise coins are chosen
+//!   `ConfirmedOnly` skips every coin not known to be confirmed (an unknown
+//!   one too). Otherwise coins are chosen
 //!   largest first until the payments and the fee are covered.
 //! - `Outputs`: payments `{address, amount}` (satoshi), at most one of them
 //!   `"amount": "max"` (everything left after the other outputs and the fee,
@@ -38,7 +43,10 @@
 //!   address of that type), `{"address"}` or a bare address string (anything
 //!   of this chain), or `"none"` (no change output: the rest is fee). Absent:
 //!   back to the first input's address. A change of 546 satoshi or less is
-//!   never made an output (left to the fee), as in the wallet's own sends.
+//!   never made an output (left to the fee), as in the wallet's own sends,
+//!   nor one below the chain's dust threshold for its script where that is
+//!   higher ([`Chain::change_floor`]: Litecoin 2940 to 5460 satoshi by
+//!   script, Dogecoin 0.01 DOGE). The same floor bounds a `"max"` output.
 //! - Fee: `FeeRate` in sat/vB (decimals allowed), or `Fee`, an absolute fee
 //!   in satoshi (a change too small to be an output is then added to it).
 //!   Sizes are computed per script type with the largest signature each can
@@ -59,7 +67,7 @@
 //!   "Inputs": [ { "txo": "<txid>:0", "amount_sats": 50000, "key": "<handle>",
 //!                 "pubkey": "02…", "script": "p2wpkh", "script_pubkey": "0014…",
 //!                 "address": "bc1q…", "sequence": 4294967293, "sighash": "ALL",
-//!                 "height": 812345 } ],
+//!                 "height": 812345, "confirmed": true } ],
 //!   "Outputs": [ { "address": "bc1p…", "script_pubkey": "5120…", "amount": 30000, "kind": "payment" },
 //!                { "address": "bc1p…", "script_pubkey": "5120…", "amount": 19800, "kind": "change", "key": "<handle>" },
 //!                { "script_pubkey": "6a0568656c6c6f", "amount": 0, "kind": "data", "text": "hello" } ],
@@ -81,7 +89,7 @@ use super::{
     chain, de_sats, err, hex, parse_txo, pubkey_of, script_type_of, tx_weight, unhex, unhex32, unhex_pubkey, vsize_of, Chain,
     ScriptType, Sighash,
 };
-use crate::bitcoin::{PrevTxs, DUST_SATS, MAX_MEMO_BYTES};
+use crate::bitcoin::{PrevTxs, MAX_MEMO_BYTES};
 use crate::txbuild::KeySource;
 use crate::Result;
 
@@ -138,8 +146,15 @@ pub(crate) struct Coin {
     pub address: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub script_pubkey: Option<String>,
-    #[serde(default)]
-    pub height: i64,
+    /// The block it confirmed in; 0 or less: unconfirmed. None: unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<i64>,
+    /// How many confirmations it has (0: unconfirmed). None: unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmations: Option<u64>,
+    /// Whether it is confirmed, said outright. None: unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmed: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sequence: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -150,6 +165,28 @@ pub(crate) struct Coin {
     pub prev_tx: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bip32: Option<Bip32Origin>,
+}
+
+impl Coin {
+    /// Whether this coin is confirmed, from whichever of `confirmed`,
+    /// `confirmations` and `height` it carries (`None`: none of them, so
+    /// unknown). Ones that disagree are refused.
+    pub(crate) fn confirmation(&self) -> Result<Option<bool>> {
+        let said = [self.confirmed, self.confirmations.map(|n| n > 0), self.height.map(|h| h > 0)];
+        let mut known = said.into_iter().flatten();
+        let first = known.next();
+        if let Some(f) = first {
+            if known.any(|k| k != f) {
+                return Err(err(format!("coin {}: its confirmed / confirmations / height disagree", self.txo)));
+            }
+        }
+        Ok(first)
+    }
+}
+
+/// Whether a plan input is confirmed: `confirmed`, else from `height`.
+pub(crate) fn confirmation_of(confirmed: Option<bool>, height: Option<i64>) -> Option<bool> {
+    confirmed.or(height.map(|h| h > 0))
 }
 
 /// An output amount: satoshi, or `"max"`.
@@ -290,8 +327,12 @@ pub(crate) struct PlanInput {
     pub sequence: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sighash: Option<Sighash>,
-    #[serde(default)]
-    pub height: i64,
+    /// As the coin's: 0 or less unconfirmed; absent unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<i64>,
+    /// Whether the coin is confirmed (absent: unknown; then `height` says).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmed: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tap_merkle_root: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -371,7 +412,9 @@ pub(crate) struct RInput {
     pub sighash: Sighash,
     pub merkle_root: Option<[u8; 32]>,
     pub bip32: Option<([u8; 4], Vec<u32>)>,
-    pub height: i64,
+    pub height: Option<i64>,
+    /// Confirmed, unconfirmed, or unknown (`None`).
+    pub confirmed: Option<bool>,
 }
 
 #[derive(Debug, Clone)]
@@ -498,6 +541,7 @@ impl Plan {
                 merkle_root,
                 bip32: i.bip32.as_ref().map(Bip32Origin::parse).transpose()?,
                 height: i.height,
+                confirmed: confirmation_of(i.confirmed, i.height),
             });
         }
         let mut outputs = Vec::with_capacity(self.outputs.len());
@@ -576,6 +620,7 @@ struct Candidate {
     script_pubkey: Vec<u8>,
     address: Option<String>,
     sighash: Sighash,
+    confirmed: Option<bool>,
 }
 
 impl Candidate {
@@ -654,7 +699,8 @@ fn candidate(chain: &Chain, coin: &Coin, pubkeys: &mut Pubkeys<'_>) -> Result<Ca
         return Err(what(format!("sighash {} cannot sign a {} input", sighash.name(), script.name())));
     }
     let address = chain.address_of(&script_pubkey);
-    Ok(Candidate { coin: coin.clone(), pubkey, script, script_pubkey, address, sighash })
+    let confirmed = coin.confirmation()?;
+    Ok(Candidate { coin: coin.clone(), pubkey, script, script_pubkey, address, sighash, confirmed })
 }
 
 /// A planned output before amounts are final.
@@ -719,13 +765,19 @@ pub(crate) fn plan(req: &PlanRequest, keys: &dyn KeySource) -> Result<Plan> {
         let mut pool: Vec<Candidate> = all
             .iter()
             .filter(|c| !excluded(&c.coin.txo))
-            .filter(|c| !req.confirmed_only || c.coin.height > 0)
+            .filter(|c| !req.confirmed_only || c.confirmed == Some(true))
             .cloned()
             .collect();
         pool.sort_by_key(|c| std::cmp::Reverse(c.coin.amount_sats)); // largest first (stable)
         pool
     };
     if pool.is_empty() {
+        let unknown = all.iter().filter(|c| c.confirmed.is_none() && !excluded(&c.coin.txo)).count();
+        if req.confirmed_only && !pinned && unknown > 0 {
+            return Err(err(format!(
+                "no coin left to spend: ConfirmedOnly skips the {unknown} coin(s) whose confirmation is unknown (give their height, confirmations or confirmed)"
+            )));
+        }
         return Err(err("no coin left to spend"));
     }
 
@@ -825,10 +877,11 @@ pub(crate) fn plan(req: &PlanRequest, keys: &dyn KeySource) -> Result<Plan> {
         let sel = pool.clone();
         let total = total_of(&sel)?;
         let fee = fee_mode.fee(weight_of(&sel, false))?;
+        let floor = chain.change_floor(&outs[mi].script);
         let rest = fixed
             .checked_add(fee)
             .and_then(|need| total.checked_sub(need))
-            .filter(|a| *a > DUST_SATS)
+            .filter(|a| *a > floor)
             .ok_or_else(|| err(format!("{total} satoshi do not cover the other outputs ({fixed}) and the fee ({fee}) with something left for the max output")))?;
         outs[mi].amount = AmountSpec::Sats(rest);
         sel
@@ -858,9 +911,10 @@ pub(crate) fn plan(req: &PlanRequest, keys: &dyn KeySource) -> Result<Plan> {
             sel
         };
         let total = total_of(&sel)?;
-        if change_target.is_some() {
+        if let Some((change_script, _, _)) = &change_target {
             let fee = fee_mode.fee(weight_of(&sel, true))?;
-            change = fixed.checked_add(fee).and_then(|need| total.checked_sub(need)).filter(|c| *c > DUST_SATS);
+            let floor = chain.change_floor(change_script);
+            change = fixed.checked_add(fee).and_then(|need| total.checked_sub(need)).filter(|c| *c > floor);
         }
         if change.is_none() {
             let fee = fee_mode.fee(weight_of(&sel, false))?;
@@ -894,6 +948,7 @@ pub(crate) fn plan(req: &PlanRequest, keys: &dyn KeySource) -> Result<Plan> {
             sequence: c.coin.sequence.unwrap_or(default_sequence),
             sighash: Some(c.sighash),
             height: c.coin.height,
+            confirmed: c.confirmed,
             tap_merkle_root: c.coin.tap_merkle_root.as_ref().map(|r| r.trim().to_ascii_lowercase()),
             bip32: c.coin.bip32.clone(),
         })

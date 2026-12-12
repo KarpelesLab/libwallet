@@ -58,7 +58,8 @@ fn resolved_input(txid: [u8; 32], vout: u32, amount: u64, key: &str, keys: &MapK
         sighash: Sighash(sighash),
         merkle_root: root,
         bip32: None,
-        height: 1,
+        height: Some(1),
+        confirmed: Some(true),
     }
 }
 
@@ -914,7 +915,7 @@ fn online_helpers_list_coins_fetch_previous_transactions_estimate_and_broadcast(
 
     let coins = crate::rt::block_on(online::list_utxos(&url, "bitcoin", &[online::Watch { address: alice.clone(), key: "alice".into(), script: None }])).unwrap();
     assert_eq!(coins.len(), 1, "the spent output is left out");
-    assert_eq!((coins[0].amount_sats, coins[0].key.as_str(), coins[0].height), (70_000, "alice", 812000));
+    assert_eq!((coins[0].amount_sats, coins[0].key.as_str(), coins[0].height), (70_000, "alice", Some(812000)));
 
     let rate = crate::rt::block_on(online::estimate_fee_rate(&url, online::target_blocks(Some("medium")))).unwrap();
     assert_eq!(rate, 12.345);
@@ -947,4 +948,122 @@ fn uncompressed_p2pkh_signs_directly_and_through_a_psbt() {
     assert_eq!(s.signed, [(0, "carol".to_owned())]);
     let (fin, _) = psbt::finalize(&s.psbt).unwrap();
     assert_eq!(psbt::extract(&fin).unwrap().raw, direct.raw);
+}
+
+// ---------------------------------------------------------------------------
+// Dust per chain, and the confirmation state of coins
+// ---------------------------------------------------------------------------
+
+/// Each chain's dust threshold, against its reference node's defaults:
+/// Bitcoin Core `GetDustThreshold` at `DUST_RELAY_TX_FEE` 3000 sat/kvB (its
+/// own comments: P2PKH 546, P2WPKH 294); Litecoin Core v0.21.5.8 at 30 000;
+/// Bitcoin Cash Node 3 × 1000 sat/kB with no witness discount; Dogecoin
+/// Core v1.14.9 a flat `DEFAULT_DUST_LIMIT` of 0.01 DOGE (hard limit 0.001).
+#[test]
+fn dust_thresholds_follow_each_chains_node() {
+    let keys = three_keys();
+    let s = |t| spk(&keys, "alice", t);
+    let th = |c: &str, t| chain(c).unwrap().dust_threshold(&s(t));
+    assert_eq!((th("bitcoin", ScriptType::P2pkh), th("bitcoin", ScriptType::P2wpkh), th("bitcoin", ScriptType::P2shP2wpkh), th("bitcoin", ScriptType::P2tr)), (546, 294, 540, 330));
+    assert_eq!((th("litecoin", ScriptType::P2pkh), th("litecoin", ScriptType::P2wpkh), th("litecoin", ScriptType::P2tr)), (5460, 2940, 3300));
+    assert_eq!((th("monacoin", ScriptType::P2pkh), th("monacoin", ScriptType::P2wpkh)), (546, 294));
+    // no witness discount on Bitcoin Cash, even for a script that looks like one
+    assert_eq!((th("bitcoin-cash", ScriptType::P2pkh), th("bitcoin-cash", ScriptType::P2wpkh)), (546, 3 * (31 + 148)));
+    assert_eq!((th("dogecoin", ScriptType::P2pkh), th("dogecoin", ScriptType::P2shP2wpkh)), (1_000_000, 1_000_000));
+    // OP_RETURN has none
+    assert_eq!(chain("dogecoin").unwrap().dust_threshold(&[0x6a, 0x01, 0x00]), 0);
+    // the change floor: never below the wallet's 546
+    assert_eq!(chain("bitcoin").unwrap().change_floor(&s(ScriptType::P2tr)), 546);
+    assert_eq!(chain("litecoin").unwrap().change_floor(&s(ScriptType::P2wpkh)), 2940);
+}
+
+#[test]
+fn litecoin_and_dogecoin_change_under_the_dust_limit_is_left_to_the_fee() {
+    let keys = three_keys();
+    let pk = pubkey_of(&keys, "carol").unwrap();
+    for (id, t, dropped, kept) in [
+        ("litecoin", ScriptType::P2wpkh, 2_940u64, 2_941u64),
+        ("dogecoin", ScriptType::P2pkh, 1_000_000, 1_000_001),
+        ("bitcoin", ScriptType::P2wpkh, 546, 547),
+    ] {
+        let c = chain(id).unwrap();
+        let to = c.address_of(&t.script_pubkey(&pk, None).unwrap()).unwrap();
+        let coins = json!([coin(1, 50_000_000, "alice", t.name(), 5)]);
+        let change = json!({ "key": "bob", "script": t.name() });
+        let with_change = vsize_of(tx_weight(&[(t, false)], &[&t.script_pubkey(&pk, None).unwrap(), &t.script_pubkey(&pk, None).unwrap()]));
+        for (left, kept_change) in [(dropped, false), (kept, true)] {
+            let amount = 50_000_000 - with_change - left;
+            let p = plan_of(json!({ "ChainId": id, "UTXOs": coins, "Outputs": [{ "address": to, "amount": amount }], "Change": change, "FeeRate": 1 })).unwrap();
+            assert_eq!(p.outputs.len(), if kept_change { 2 } else { 1 }, "{id}, {left} left");
+            if !kept_change {
+                assert_eq!(p.fee, 50_000_000 - amount, "{id}");
+            }
+        }
+    }
+    // a "max" that would be dust on Dogecoin is refused
+    let to = chain("dogecoin").unwrap().address_of(&ScriptType::P2pkh.script_pubkey(&pk, None).unwrap()).unwrap();
+    let e = plan_of(json!({ "ChainId": "dogecoin", "UTXOs": [coin(1, 1_000_100, "alice", "p2pkh", 5)], "Outputs": [{ "address": to, "amount": "max" }], "FeeRate": 1 })).unwrap_err();
+    assert!(e.to_string().contains("max output"), "{e}");
+}
+
+#[test]
+fn dogecoin_preview_flags_outputs_under_its_soft_and_hard_dust_limits() {
+    let keys = three_keys();
+    let pk = pubkey_of(&keys, "carol").unwrap();
+    let to = chain("dogecoin").unwrap().address_of(&ScriptType::P2pkh.script_pubkey(&pk, None).unwrap()).unwrap();
+    let msg = |amount: u64| {
+        let p = plan_of(json!({ "ChainId": "dogecoin", "UTXOs": [coin(1, 50_000_000, "alice", "p2pkh", 5)], "Outputs": [{ "address": to, "amount": amount }], "Change": { "key": "bob", "script": "p2pkh" }, "FeeRate": 1 })).unwrap();
+        let v = preview::preview_plan(&p, &keys).unwrap();
+        v.warnings.iter().filter(|w| w.code == "dust_output").map(|w| w.message.clone()).collect::<Vec<_>>()
+    };
+    assert!(msg(50_000)[0].contains("relay at all"));
+    assert!(msg(500_000)[0].contains("more fee"));
+    assert!(msg(1_000_000).is_empty());
+}
+
+#[test]
+fn a_coins_confirmation_is_given_or_unknown_never_assumed() {
+    let keys = three_keys();
+    let c = |extra: serde_json::Value| {
+        let mut v = json!({ "txo": txo(1), "amount_sats": 50_000, "key": "alice", "script": "p2wpkh" });
+        v.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        v
+    };
+    let state = |coin: serde_json::Value| serde_json::from_value::<super::plan::Coin>(coin).unwrap().confirmation();
+    assert_eq!(state(c(json!({}))).unwrap(), None);
+    assert_eq!(state(c(json!({ "height": 0 }))).unwrap(), Some(false));
+    assert_eq!(state(c(json!({ "height": -1 }))).unwrap(), Some(false));
+    assert_eq!(state(c(json!({ "height": 800_000 }))).unwrap(), Some(true));
+    assert_eq!(state(c(json!({ "confirmations": 0 }))).unwrap(), Some(false));
+    assert_eq!(state(c(json!({ "confirmations": 6, "height": 800_000 }))).unwrap(), Some(true));
+    assert_eq!(state(c(json!({ "confirmed": true }))).unwrap(), Some(true));
+    assert!(state(c(json!({ "confirmed": false, "confirmations": 3 }))).is_err(), "disagreeing");
+
+    let req = |coins: serde_json::Value, confirmed_only: bool| {
+        json!({ "ChainId": "bitcoin", "UTXOs": coins, "Outputs": [{ "address": PAYEE, "amount": 10_000 }], "Change": { "key": "alice", "script": "p2tr" }, "FeeRate": 1, "ConfirmedOnly": confirmed_only })
+    };
+    let unknown = c(json!({}));
+    let mut confirmed = c(json!({ "confirmed": true }));
+    confirmed["txo"] = json!(txo(2));
+    // unknown: planned, carried as unknown, and flagged in the preview
+    let p = plan_of(req(json!([unknown.clone()]), false)).unwrap();
+    assert_eq!((p.inputs[0].height, p.inputs[0].confirmed), (None, None));
+    let pj = serde_json::to_value(&p).unwrap();
+    assert!(pj["Inputs"][0].get("height").is_none() && pj["Inputs"][0].get("confirmed").is_none());
+    let v = preview::preview_plan(&p, &keys).unwrap();
+    assert!(codes(&v).contains(&"confirmation_unknown") && !codes(&v).contains(&"unconfirmed_inputs"), "{:?}", codes(&v));
+    // ConfirmedOnly skips the unknown, and says why when nothing is left
+    let e = plan_of(req(json!([unknown.clone()]), true)).unwrap_err().to_string();
+    assert!(e.contains("unknown"), "{e}");
+    let p = plan_of(req(json!([unknown, confirmed]), true)).unwrap();
+    assert_eq!(p.inputs.len(), 1);
+    assert_eq!((p.inputs[0].txo.as_str(), p.inputs[0].confirmed), (txo(2).as_str(), Some(true)));
+    let v = preview::preview_plan(&p, &keys).unwrap();
+    assert!(!codes(&v).contains(&"confirmation_unknown"));
+    // a plan written before `confirmed` existed: height 0 is still unconfirmed
+    let mut old = serde_json::to_value(&p).unwrap();
+    old["Inputs"][0].as_object_mut().unwrap().remove("confirmed");
+    old["Inputs"][0]["height"] = json!(0);
+    let old: Plan = serde_json::from_value(old).unwrap();
+    assert!(codes(&preview::preview_plan(&old, &keys).unwrap()).contains(&"unconfirmed_inputs"));
 }

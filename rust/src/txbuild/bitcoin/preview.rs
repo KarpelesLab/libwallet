@@ -15,7 +15,7 @@
 //!   "Inputs": [ { "txo": "<txid>:0", "amount_sats": 50000, "address": "bc1q…",
 //!                 "script": "p2wpkh", "key": "<handle>", "sighash": "ALL",
 //!                 "sequence": 4294967293, "signed": false, "amount_verified": true,
-//!                 "height": 812345 } ],
+//!                 "height": 812345, "confirmed": true } ],
 //!   "Outputs": [ { "address": "bc1p…", "amount": 30000, "kind": "payment" },
 //!                { "address": "bc1q…", "amount": 19800, "kind": "change", "key": "<handle>" } ],
 //!   "TotalIn": 50000, "TotalOut": 49800, "Fee": 200, "FeeRate": 1.429,
@@ -27,7 +27,8 @@
 //! Warning codes: `high_fee_rate`, `high_fee`, `low_fee_rate`,
 //! `fee_unknown`, `dust_output`, `change_not_held`, `address_reuse`,
 //! `common_ownership`, `foreign_inputs`, `partial_sighash`,
-//! `unconfirmed_inputs`, `prev_tx_missing`, `unverified_amount`.
+//! `unconfirmed_inputs`, `confirmation_unknown` (a plan's input whose
+//! confirmation was not given), `prev_tx_missing`, `unverified_amount`.
 
 use outscript::btcraw::{RawTx, RawTxIn, RawTxOut};
 use outscript::btctx::BtcTx;
@@ -35,7 +36,7 @@ use outscript::psbt::Psbt;
 use serde::Serialize;
 
 use super::plan::{op_return_data, rate, OutputKind, Plan};
-use super::{chain, dust_threshold, err, hex, pubkey_of, script_type_of, tx_weight, txo_string, vsize_of, Chain, ScriptType, Sighash};
+use super::{chain, err, hex, pubkey_of, script_type_of, tx_weight, txo_string, vsize_of, Chain, ScriptType, Sighash};
 use crate::bitcoin::PrevTxs;
 use crate::txbuild::KeySource;
 use crate::Result;
@@ -85,6 +86,10 @@ pub(crate) struct PreviewInput {
     pub amount_verified: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub height: Option<i64>,
+    /// Confirmed or not; absent when unknown (always, for a raw
+    /// transaction or PSBT: neither says).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub confirmed: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -206,9 +211,24 @@ fn warnings(p: &Preview, chain: &Chain) -> Vec<Warning> {
             continue;
         }
         let spk = super::unhex(&o.script_pubkey).unwrap_or_default();
-        let dust = dust_threshold(&spk);
-        if o.amount < dust {
-            add("dust_output", format!("Output {n} pays {} satoshi, below the {dust} satoshi nodes relay for such an output.", o.amount));
+        match chain.dust {
+            super::Dust::Flat { hard, .. } if o.amount < hard => add(
+                "dust_output",
+                format!("Output {n} pays {} satoshi, below the {hard} satoshi {} nodes relay at all.", o.amount, chain.id),
+            ),
+            super::Dust::Flat { soft, .. } if o.amount < soft => add(
+                "dust_output",
+                format!(
+                    "Output {n} pays {} satoshi, below {soft}: {} nodes then ask {soft} satoshi more fee per such output, which this fee does not include, so it may not relay.",
+                    o.amount, chain.id
+                ),
+            ),
+            _ => {
+                let dust = chain.dust_threshold(&spk);
+                if o.amount < dust {
+                    add("dust_output", format!("Output {n} pays {} satoshi, below the {dust} satoshi {} nodes relay for such an output.", o.amount, chain.id));
+                }
+            }
         }
         if o.kind == OutputKind::Change && o.key.is_none() {
             add("change_not_held", format!("The change (output {n}) goes to an address none of the keys here controls: make sure it is yours."));
@@ -237,11 +257,10 @@ fn warnings(p: &Preview, chain: &Chain) -> Vec<Warning> {
             format!("Input(s) {partial:?} are signed with a hash type that does not cover the whole transaction: whoever holds the signature can change the parts it leaves out."),
         );
     }
-    let unconfirmed = p.inputs.iter().filter(|i| i.height == Some(0)).count();
+    let unconfirmed = p.inputs.iter().filter(|i| i.confirmed == Some(false)).count();
     if unconfirmed > 0 {
         add("unconfirmed_inputs", format!("{unconfirmed} input(s) are unconfirmed: this transaction cannot confirm before they do."));
     }
-    let _ = chain;
     w
 }
 
@@ -272,7 +291,8 @@ pub(crate) fn preview_plan(plan: &Plan, keys: &dyn KeySource) -> Result<Preview>
             sequence: i.sequence,
             signed: false,
             amount_verified: !r.chain.needs_prev_tx(i.script) || r.prev_txs.contains_key(&hex(&i.txid)),
-            height: Some(i.height),
+            height: i.height,
+            confirmed: i.confirmed,
         })
         .collect();
     let outputs: Vec<PreviewOutput> = r
@@ -312,6 +332,13 @@ pub(crate) fn preview_plan(plan: &Plan, keys: &dyn KeySource) -> Result<Preview>
         warnings: Vec::new(),
     };
     p.finish(&r.chain);
+    let unknown = p.inputs.iter().filter(|i| i.confirmed.is_none()).count();
+    if unknown > 0 {
+        p.warnings.push(Warning {
+            code: "confirmation_unknown",
+            message: format!("Whether {unknown} input(s) are confirmed is not known (no height, confirmations or confirmed given): if one is not, this transaction cannot confirm before it does."),
+        });
+    }
     let missing: Vec<String> =
         r.inputs.iter().filter(|i| r.chain.needs_prev_tx(i.script) && !r.prev_txs.contains_key(&hex(&i.txid))).map(|i| txo_string(&i.txid, i.vout)).collect();
     if !missing.is_empty() {
@@ -357,6 +384,7 @@ pub(crate) fn preview_tx(chain_id: &str, raw: &[u8], prev: &PrevTxs, held: &[Hel
             signed,
             amount_verified: prevout.is_some(),
             height: None,
+            confirmed: None,
         });
     }
     let outputs: Vec<PreviewOutput> = tx
@@ -478,6 +506,7 @@ pub(crate) fn preview_psbt(chain_id: &str, psbt: &[u8], held: &[HeldKey]) -> Res
             signed,
             amount_verified: verified,
             height: None,
+            confirmed: None,
         });
     }
     let outputs: Vec<PreviewOutput> = ut

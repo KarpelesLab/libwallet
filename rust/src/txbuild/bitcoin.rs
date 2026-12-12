@@ -78,15 +78,66 @@ pub(crate) struct Chain {
     pub forkid: bool,
     /// Replace-by-fee is the default for a new transaction.
     pub rbf_default: bool,
+    /// How the chain's nodes tell a dust output (see [`Dust`]).
+    pub dust: Dust,
 }
 
+/// How a chain's reference node defines dust: an output too small to be
+/// worth relaying. The values are each node's own defaults (cited below);
+/// a node run with `-dustrelayfee` / `-dustlimit` may differ.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Dust {
+    /// Bitcoin Core's `GetDustThreshold`: an output is dust when it is worth
+    /// less than spending it costs at `rate` sat/kvB (the output plus a
+    /// 148-byte input, or a 67-vbyte one for a witness program on a segwit
+    /// chain). `rate` is Bitcoin Core's `DUST_RELAY_TX_FEE` (3000), Litecoin
+    /// Core's (30 000), Monacoin's (3000); Bitcoin Cash Node multiplies its
+    /// 1000 sat/kB by 3 in `GetDustThreshold`, which is the same 3000.
+    Relay { rate: u64 },
+    /// Dogecoin Core 1.14: flat limits whatever the script. An output below
+    /// `soft` (`DEFAULT_DUST_LIMIT`, 0.01 DOGE) makes the transaction owe
+    /// `soft` more fee per such output (`GetDogecoinDustFee`), which nothing
+    /// here pays; one below `hard` (`DEFAULT_HARD_DUST_LIMIT`, 0.001 DOGE) is
+    /// non-standard and not relayed at all. The wallet's change discard
+    /// threshold is `soft` too (`DEFAULT_DISCARD_THRESHOLD`).
+    Flat { soft: u64, hard: u64 },
+}
+
+/// Bitcoin Core `src/policy/policy.h` `DUST_RELAY_TX_FEE` (sat/kvB).
+pub(crate) const BITCOIN_DUST_RELAY_FEE: u64 = 3_000;
+/// Litecoin Core v0.21.5.8 `src/policy/policy.h` `DUST_RELAY_TX_FEE`.
+pub(crate) const LITECOIN_DUST_RELAY_FEE: u64 = 30_000;
+/// Dogecoin Core v1.14.9 `src/policy/policy.h`: `DEFAULT_DUST_LIMIT =
+/// RECOMMENDED_MIN_TX_FEE = COIN / 100`.
+pub(crate) const DOGECOIN_SOFT_DUST: u64 = 1_000_000;
+/// Dogecoin Core v1.14.9: `DEFAULT_HARD_DUST_LIMIT = DEFAULT_DUST_LIMIT / 10`.
+pub(crate) const DOGECOIN_HARD_DUST: u64 = 100_000;
+
+const RELAY_3000: Dust = Dust::Relay { rate: BITCOIN_DUST_RELAY_FEE };
+
 const CHAINS: &[Chain] = &[
-    Chain { id: "bitcoin", network: "bitcoin", segwit: true, taproot: true, forkid: false, rbf_default: true },
-    Chain { id: "bitcoin-testnet", network: "bitcoin-testnet", segwit: true, taproot: true, forkid: false, rbf_default: true },
-    Chain { id: "litecoin", network: "litecoin", segwit: true, taproot: true, forkid: false, rbf_default: true },
-    Chain { id: "monacoin", network: "monacoin", segwit: true, taproot: false, forkid: false, rbf_default: false },
-    Chain { id: "dogecoin", network: "dogecoin", segwit: false, taproot: false, forkid: false, rbf_default: false },
-    Chain { id: "bitcoin-cash", network: "bitcoin-cash", segwit: false, taproot: false, forkid: true, rbf_default: false },
+    Chain { id: "bitcoin", network: "bitcoin", segwit: true, taproot: true, forkid: false, rbf_default: true, dust: RELAY_3000 },
+    Chain { id: "bitcoin-testnet", network: "bitcoin-testnet", segwit: true, taproot: true, forkid: false, rbf_default: true, dust: RELAY_3000 },
+    Chain {
+        id: "litecoin",
+        network: "litecoin",
+        segwit: true,
+        taproot: true,
+        forkid: false,
+        rbf_default: true,
+        dust: Dust::Relay { rate: LITECOIN_DUST_RELAY_FEE },
+    },
+    Chain { id: "monacoin", network: "monacoin", segwit: true, taproot: false, forkid: false, rbf_default: false, dust: RELAY_3000 },
+    Chain {
+        id: "dogecoin",
+        network: "dogecoin",
+        segwit: false,
+        taproot: false,
+        forkid: false,
+        rbf_default: false,
+        dust: Dust::Flat { soft: DOGECOIN_SOFT_DUST, hard: DOGECOIN_HARD_DUST },
+    },
+    Chain { id: "bitcoin-cash", network: "bitcoin-cash", segwit: false, taproot: false, forkid: true, rbf_default: false, dust: RELAY_3000 },
 ];
 
 /// The chain `id` (or one of its aliases: `testnet`, `bitcoincash`).
@@ -137,6 +188,50 @@ impl Chain {
     pub(crate) fn needs_prev_tx(&self, script: ScriptType) -> bool {
         !script.is_segwit() && !self.forkid
     }
+
+    /// The dust threshold of an output paying `script` on this chain: an
+    /// output worth less is not relayed by default (Dogecoin: costs an
+    /// extra fee; see [`Dust`]). An `OP_RETURN` output has none.
+    pub(crate) fn dust_threshold(&self, script: &[u8]) -> u64 {
+        if script.first() == Some(&0x6a) {
+            return 0;
+        }
+        match self.dust {
+            Dust::Flat { soft, .. } => soft,
+            Dust::Relay { rate } => {
+                let len = script.len() as u64;
+                let varint = match len {
+                    0..=0xfc => 1,
+                    0xfd..=0xffff => 3,
+                    _ => 5,
+                };
+                let out_size = 8 + varint + len;
+                // the input that would spend it: outpoint, script length,
+                // a 107-byte scriptSig (or witness, discounted), sequence
+                let spend = if self.segwit && is_witness_program(script) { 32 + 4 + 1 + 107 / 4 + 4 } else { 32 + 4 + 1 + 107 + 4 };
+                ((out_size + spend) * rate).div_ceil(1000)
+            }
+        }
+    }
+
+    /// The smallest change (and "max" output) this engine makes an output:
+    /// more than this, or it is left to the fee. The wallet's 546 satoshi
+    /// ([`crate::bitcoin::DUST_SATS`]), raised to the chain's dust threshold
+    /// for `script` where that is higher (Litecoin's, Dogecoin's), so a
+    /// transaction never carries an output its nodes would refuse. On
+    /// Bitcoin every standard script's threshold is at most 546 (P2PKH's),
+    /// so nothing changes there.
+    pub(crate) fn change_floor(&self, script: &[u8]) -> u64 {
+        crate::bitcoin::DUST_SATS.max(self.dust_threshold(script))
+    }
+}
+
+/// Bitcoin Core's `IsWitnessProgram`: a version opcode (OP_0, OP_1..OP_16)
+/// then one push of 2 to 40 bytes, and nothing else.
+fn is_witness_program(script: &[u8]) -> bool {
+    (4..=42).contains(&script.len())
+        && matches!(script[0], 0x00 | 0x51..=0x60)
+        && script[1] as usize + 2 == script.len()
 }
 
 // ---------------------------------------------------------------------------
@@ -471,16 +566,4 @@ pub(crate) fn de_sats<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<u6
         }
         _ => Err(serde::de::Error::custom("satoshi amount: an integer or a string of digits")),
     }
-}
-
-/// The relay dust threshold of an output paying `script` (Bitcoin Core's
-/// `GetDustThreshold` at 3 sat/vB): what spending it would cost.
-pub(crate) fn dust_threshold(script: &[u8]) -> u64 {
-    if script.first() == Some(&0x6a) {
-        return 0;
-    }
-    let out_size = 8 + 1 + script.len() as u64;
-    let witness = matches!(script.first(), Some(0x00 | 0x51..=0x60)) && script.len() >= 4 && script.len() <= 42;
-    let spend = if witness { 32 + 4 + 1 + 107 / 4 + 4 } else { 32 + 4 + 1 + 107 + 4 };
-    3 * (out_size + spend)
 }
