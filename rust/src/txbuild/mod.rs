@@ -11,6 +11,8 @@
 //!
 //! The KeyTool session implements [`KeySource`]; tests use [`MapKeys`].
 
+pub(crate) mod solana;
+
 use std::collections::HashMap;
 
 use purecrypto::zeroize::Zeroizing;
