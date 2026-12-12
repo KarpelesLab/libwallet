@@ -854,6 +854,9 @@ fn eth_send_transaction(env: &Env, host: &str, q_params: &[Value]) -> ApiResult 
     if let Some(p) = raw_tx.get("maxPriorityFeePerGas").and_then(Value::as_str).and_then(hex_qty_dec) {
         tx["maxPriorityFeePerGas"] = json!(p);
     }
+    if let Some(al) = dapp_access_list(env, raw_tx, &from)? {
+        tx["accessList"] = al;
+    }
 
     let req = crate::models::request::Request {
         kind: "transaction_sign".into(),
@@ -865,6 +868,42 @@ fn eth_send_transaction(env: &Env, host: &str, q_params: &[Value]) -> ApiResult 
     };
     let out = run_enriched(env, req)?;
     out.result.ok_or_else(|| ApiError::new(500, "transaction approval produced no result"))
+}
+
+/// The dApp's EIP-2930 `accessList`, checked and in canonical form, for the
+/// transaction to carry: it is signed as given (a legacy-priced transaction
+/// becomes EIP-2930, see crate::evm::build_unsigned_with_access_list), never
+/// dropped. `None` when absent or empty. Refused before any prompt: a
+/// malformed or oversized list (-32602), one on an explicit legacy `type`
+/// 0x0 (-32602: that type has no access list), and one for a hardware
+/// wallet's account (4200: its signing routes take none).
+fn dapp_access_list(env: &Env, raw_tx: &serde_json::Map<String, Value>, from: &str) -> Result<Option<Value>, ApiError> {
+    let list = crate::evm::parse_access_list(raw_tx.get("accessList"))
+        .map_err(|e| ApiError::new(-32602, format!("eth_sendTransaction: {e}")))?;
+    if list.is_empty() {
+        return Ok(None);
+    }
+    if raw_tx.get("type").and_then(dapp_tx_type) == Some(0) {
+        return Err(ApiError::new(-32602, "eth_sendTransaction: a legacy (type 0x0) transaction has no access list; use type 0x1 or 0x2"));
+    }
+    let account = crate::models::account::find(env, from).map_err(ApiError::internal)?;
+    if account.is_some_and(|a| super::signer::hardware_protocol(env, &a).is_some()) {
+        return Err(ApiError::new(4200, format!("eth_sendTransaction: {}", super::transaction::HARDWARE_ACCESS_LIST_REFUSED)));
+    }
+    Ok(Some(crate::evm::access_list_json(&list)))
+}
+
+/// A dApp transaction `type` (number or 0x-hex string), or None when it is
+/// not a quantity.
+fn dapp_tx_type(t: &Value) -> Option<u64> {
+    match t {
+        Value::Number(n) => n.as_u64(),
+        Value::String(s) => match s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+            Some(h) if !h.is_empty() && h.len() <= 16 => u64::from_str_radix(h, 16).ok(),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 /// Refuse (EIP-1193 4200) a dApp transaction of a type this wallet does not
@@ -894,15 +933,7 @@ fn refuse_unsupported_tx_shape(raw_tx: &serde_json::Map<String, Value>) -> Resul
         }
     }
     let Some(t) = raw_tx.get("type").filter(|t| !t.is_null()) else { return Ok(()) };
-    let kind = match t {
-        Value::Number(n) => n.as_u64(),
-        Value::String(s) => match s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
-            Some(h) if !h.is_empty() && h.len() <= 16 => u64::from_str_radix(h, 16).ok(),
-            _ => None,
-        },
-        _ => None,
-    };
-    match kind {
+    match dapp_tx_type(t) {
         Some(0..=2) => Ok(()),
         Some(3) => unsupported("eth_sendTransaction: EIP-4844 blob transactions (type 0x3) are not supported".into()),
         Some(4) => unsupported(
@@ -1411,6 +1442,86 @@ mod tests {
         with_pending_request(env, body, |r| {
             assert_eq!(r.transaction.as_ref().unwrap()["data"], "0xAB");
         });
+    }
+
+    /// A dApp's EIP-2930 access list is carried into the transaction (in
+    /// canonical form) and sized on the prompt, never dropped; a malformed,
+    /// oversized or legacy-typed one is refused before any prompt, and so is
+    /// one for a hardware wallet's account.
+    #[test]
+    fn eth_send_transaction_carries_the_access_list() {
+        let (env, host, addr) = connected_env();
+        let send = |extra: Value| {
+            let mut tx = json!({ "from": addr, "to": "0x2222222222222222222222222222222222222222", "value": "0x1" });
+            for (k, v) in extra.as_object().unwrap() {
+                tx[k] = v.clone();
+            }
+            request(&env, &json!({ "origin": host, "query": { "method": "eth_sendTransaction", "params": [tx] } }))
+        };
+        let key = format!("0x{}", "AB".repeat(32));
+        for (al, code, why) in [
+            (json!({ "address": "0x3333333333333333333333333333333333333333" }), -32602, "array"),
+            (json!([{ "address": "0x33" }]), -32602, "20-byte"),
+            (json!([{ "address": "0x5AAeb6053F3E94C9b9A09f33669435E7Ef1BeAed" }]), -32602, "checksum"),
+            (json!([{ "address": "0x3333333333333333333333333333333333333333", "storageKeys": ["0x01"] }]), -32602, "32 bytes"),
+            (json!(vec![json!({ "address": "0x3333333333333333333333333333333333333333" }); 257]), -32602, "at most 256"),
+        ] {
+            let err = send(json!({ "accessList": al })).unwrap_err();
+            assert_eq!(err.code, code, "{al}: {}", err.message);
+            assert!(err.message.contains(why), "{al}: {}", err.message);
+        }
+        let one = json!([{ "address": "0x3333333333333333333333333333333333333333", "storageKeys": [key] }]);
+        for t in [json!("0x0"), json!(0)] {
+            let err = send(json!({ "type": t, "accessList": one })).unwrap_err();
+            assert_eq!(err.code, -32602, "{}", err.message);
+            assert!(err.message.contains("legacy"), "{}", err.message);
+        }
+        assert!(crate::models::request::list(&env).unwrap().is_empty(), "no approval may be raised");
+
+        let body = json!({ "origin": host, "query": { "method": "eth_sendTransaction", "params": [{
+            "from": addr, "to": "0x2222222222222222222222222222222222222222", "type": "0x1", "gasPrice": "0x3b9aca00",
+            "accessList": [{ "address": "0x3333333333333333333333333333333333333333", "storageKeys": [key, key] },
+                           { "address": "0x4444444444444444444444444444444444444444", "storageKeys": [] }],
+        }] } });
+        with_pending_request(env, body, |r| {
+            let tx = r.transaction.as_ref().expect("Transaction");
+            assert_eq!(
+                tx["accessList"],
+                json!([{ "address": "0x3333333333333333333333333333333333333333", "storageKeys": [key.to_lowercase(), key.to_lowercase()] },
+                       { "address": "0x4444444444444444444444444444444444444444", "storageKeys": [] }]),
+                "{tx}"
+            );
+            let v = r.value.as_ref().unwrap();
+            assert_eq!(v["accessListAddresses"], 2, "{v}");
+            assert_eq!(v["accessListStorageKeys"], 2, "{v}");
+            assert_eq!(v["evmTransaction"]["accessList"], tx["accessList"]);
+        });
+
+        // An empty list is no list.
+        let (env, host, addr) = connected_env();
+        let body = json!({ "origin": host, "query": { "method": "eth_sendTransaction", "params": [{
+            "from": addr, "to": "0x2222222222222222222222222222222222222222", "accessList": [],
+        }] } });
+        with_pending_request(env, body, |r| {
+            assert!(r.transaction.as_ref().unwrap().get("accessList").is_none());
+            assert!(r.value.as_ref().unwrap().get("accessListAddresses").is_none());
+        });
+
+        // A hardware wallet's account: refused (4200), not signed without it.
+        let (env, host, addr) = connected_env();
+        crate::models::wallet::init(&env).unwrap();
+        env.exec(
+            r#"INSERT INTO "Wallet" ("Id","Name","Curve","Protocol","Threshold","Gen","Pubkey","Chaincode","Created","Modified") VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)"#,
+            vec![SqlValue::Text("wlt-1".into()), SqlValue::Text("L".into()), SqlValue::Text("secp256k1".into()), SqlValue::Text("ledger".into()),
+                 SqlValue::Int(0), SqlValue::Int(1), SqlValue::Text(String::new()), SqlValue::Text(String::new()),
+                 SqlValue::Text(crate::now_rfc3339()), SqlValue::Text(crate::now_rfc3339())],
+        ).unwrap();
+        let err = request(&env, &json!({ "origin": host, "query": { "method": "eth_sendTransaction", "params": [{
+            "from": addr, "to": "0x2222222222222222222222222222222222222222", "accessList": one,
+        }] } })).unwrap_err();
+        assert_eq!(err.code, 4200, "{}", err.message);
+        assert!(err.message.contains("hardware"), "{}", err.message);
+        assert!(crate::models::request::list(&env).unwrap().is_empty());
     }
 
     /// A dApp's EIP-7702 (set code) or EIP-4844 (blob) transaction, or one

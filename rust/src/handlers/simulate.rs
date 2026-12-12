@@ -738,6 +738,13 @@ async fn simulate_evm(rpc: &str, tx: &Value, decimals: i64) -> Value {
     if let Some(g) = tx.get("gas").and_then(Value::as_u64).filter(|g| *g > 0) {
         call["gas"] = json!(format!("0x{g:x}"));
     }
+    // An access list is part of what is signed and changes the gas used:
+    // every trace / call / estimate below carries it.
+    match crate::evm::parse_access_list(tx.get("accessList")) {
+        Ok(al) if al.is_empty() => {}
+        Ok(al) => call["accessList"] = crate::evm::access_list_json(&al),
+        Err(e) => return json!({ "chain": "evm", "willRevert": true, "revertReason": e }),
+    }
 
     let mut will_revert = false;
     let mut revert_reason = String::new();
@@ -811,7 +818,7 @@ async fn simulate_evm(rpc: &str, tx: &Value, decimals: i64) -> Value {
         None if will_revert => None,
         None => {
             let mut est = json!({ "to": to, "data": format!("0x{data_hex}") });
-            for k in ["from", "value"] {
+            for k in ["from", "value", "accessList"] {
                 if let Some(v) = call.get(k) {
                     est[k] = v.clone();
                 }

@@ -47,6 +47,19 @@ pub fn sign_tx(
     unlock: &[(String, String)],
     req: &EvmTxRequest,
 ) -> Result<Vec<u8>> {
+    sign_tx_with_access_list(env, account_id, unlock, req, &[])
+}
+
+/// [`sign_tx`] with an EIP-2930 access list: a non-empty `access_list` makes
+/// an EIP-1559 request a type-2 transaction carrying it, and a legacy one an
+/// EIP-2930 (type-1) transaction at the same gas price; it is never dropped.
+pub(crate) fn sign_tx_with_access_list(
+    env: &Env,
+    account_id: &str,
+    unlock: &[(String, String)],
+    req: &EvmTxRequest,
+    access_list: &[AccessListItem],
+) -> Result<Vec<u8>> {
     let acct = account::fetch(env, account_id)?
         .ok_or_else(|| Error::Env("account not found".into()))?;
     if acct.kind != "ethereum" {
@@ -57,7 +70,7 @@ pub fn sign_tx(
     validate_to(&req.to, &req.data)?;
     let tweak = il_to_tweak(&acct.il)?;
 
-    let tx = build_unsigned(req)?;
+    let tx = build_unsigned_with_access_list(req, access_list)?;
     let sign_bytes = tx.sign_bytes().map_err(oserr)?;
     let digest = keccak256(&sign_bytes);
     let (r, s, v) = wallet::dkls_sign_digest_at(env, &acct.wallet, unlock, &acct.path, &tweak, &digest)?;
@@ -174,6 +187,14 @@ pub fn validate_to(to: &str, data: &[u8]) -> Result<()> {
 /// here, so the recipient is checked here too ([`validate_to`]: a bad EIP-55
 /// checksum is refused). An empty `to` counts as contract creation (`0x`).
 pub fn build_unsigned(req: &EvmTxRequest) -> Result<EvmTx> {
+    build_unsigned_with_access_list(req, &[])
+}
+
+/// [`build_unsigned`] carrying an EIP-2930 access list. With a non-empty
+/// list, an EIP-1559 request stays type 2 and a legacy one becomes EIP-2930
+/// (type 1, `max_fee` as its gas price): a legacy transaction cannot carry
+/// the list, and dropping it would sign a different transaction.
+pub(crate) fn build_unsigned_with_access_list(req: &EvmTxRequest, access_list: &[AccessListItem]) -> Result<EvmTx> {
     check_chain_id(req.chain_id)?;
     validate_to(if req.to.is_empty() { "0x" } else { &req.to }, &req.data)?;
     // EvmTx is #[non_exhaustive]: start from the default and set the fields.
@@ -186,8 +207,118 @@ pub fn build_unsigned(req: &EvmTxRequest) -> Result<EvmTx> {
     tx.value = parse_dec(&req.value)?;
     tx.data = req.data.clone();
     tx.chain_id = req.chain_id;
-    tx.tx_type = if req.eip1559 { EvmTxType::Eip1559 } else { EvmTxType::Legacy };
+    tx.tx_type = match (req.eip1559, access_list.is_empty()) {
+        (true, _) => EvmTxType::Eip1559,
+        (false, true) => EvmTxType::Legacy,
+        (false, false) => EvmTxType::Eip2930,
+    };
+    tx.access_list = access_list_rlp(access_list);
     Ok(tx)
+}
+
+/// The most addresses an access list may name ([`parse_access_list`]).
+/// Each costs 2400 gas, so 256 is already ~600k gas of warming alone.
+pub(crate) const MAX_ACCESS_LIST_ADDRESSES: usize = 256;
+/// The most storage keys an access list may carry, all entries together
+/// (1900 gas each: 2048 is ~3.9M gas).
+pub(crate) const MAX_ACCESS_LIST_STORAGE_KEYS: usize = 2048;
+
+/// One EIP-2930 access-list entry: a contract address and the storage slots
+/// of it the transaction pre-declares.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct AccessListItem {
+    pub address: [u8; 20],
+    pub storage_keys: Vec<[u8; 32]>,
+}
+
+/// Parse and check a JSON-RPC `accessList`: `null` / absent is empty;
+/// otherwise an array of `{address, storageKeys}` objects (no other field),
+/// each address a 0x-hex 20-byte address (a mixed-case one must carry a
+/// valid EIP-55 checksum), each storage key `0x` + 64 hex digits; at most
+/// [`MAX_ACCESS_LIST_ADDRESSES`] entries and
+/// [`MAX_ACCESS_LIST_STORAGE_KEYS`] keys in all. A missing `storageKeys`
+/// is an empty list.
+pub(crate) fn parse_access_list(v: Option<&serde_json::Value>) -> std::result::Result<Vec<AccessListItem>, String> {
+    use serde_json::Value;
+    let list = match v {
+        None | Some(Value::Null) => return Ok(Vec::new()),
+        Some(Value::Array(a)) => a,
+        Some(_) => return Err("accessList must be an array of {address, storageKeys}".into()),
+    };
+    if list.len() > MAX_ACCESS_LIST_ADDRESSES {
+        return Err(format!("accessList names {} addresses (at most {MAX_ACCESS_LIST_ADDRESSES})", list.len()));
+    }
+    let mut total_keys = 0usize;
+    let mut out = Vec::with_capacity(list.len());
+    for (i, e) in list.iter().enumerate() {
+        let obj = e.as_object().ok_or_else(|| format!("accessList[{i}] must be an object {{address, storageKeys}}"))?;
+        if let Some(k) = obj.keys().find(|k| !matches!(k.as_str(), "address" | "storageKeys")) {
+            return Err(format!("accessList[{i}]: unknown field {k:?}"));
+        }
+        let addr = obj.get("address").and_then(Value::as_str).ok_or_else(|| format!("accessList[{i}].address is required"))?;
+        let address = check_address_str(addr).map_err(|e| format!("accessList[{i}].address: {e}"))?.bytes;
+        let keys = match obj.get("storageKeys") {
+            None | Some(Value::Null) => &[][..],
+            Some(Value::Array(k)) => k.as_slice(),
+            Some(_) => return Err(format!("accessList[{i}].storageKeys must be an array")),
+        };
+        total_keys += keys.len();
+        if total_keys > MAX_ACCESS_LIST_STORAGE_KEYS {
+            return Err(format!("accessList carries more than {MAX_ACCESS_LIST_STORAGE_KEYS} storage keys"));
+        }
+        let storage_keys = keys
+            .iter()
+            .enumerate()
+            .map(|(j, k)| {
+                let bad = || format!("accessList[{i}].storageKeys[{j}] must be 0x + 32 bytes (64 hex digits)");
+                let h = k
+                    .as_str()
+                    .and_then(|s| s.strip_prefix("0x"))
+                    .filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+                    .ok_or_else(bad)?;
+                let mut key = [0u8; 32];
+                for (n, pair) in h.as_bytes().chunks(2).enumerate() {
+                    // ASCII hex digits (checked above).
+                    let digit = |c: u8| (c as char).to_digit(16).unwrap_or(0) as u8;
+                    key[n] = (digit(pair[0]) << 4) | digit(pair[1]);
+                }
+                Ok(key)
+            })
+            .collect::<std::result::Result<Vec<_>, String>>()?;
+        out.push(AccessListItem { address, storage_keys });
+    }
+    Ok(out)
+}
+
+/// An access list in its canonical JSON-RPC form: `[{address, storageKeys}]`,
+/// addresses EIP-55 checksummed, keys lower-case 0x-hex.
+pub(crate) fn access_list_json(list: &[AccessListItem]) -> serde_json::Value {
+    let hex = |b: &[u8]| format!("0x{}", b.iter().map(|x| format!("{x:02x}")).collect::<String>());
+    serde_json::Value::Array(
+        list.iter()
+            .map(|e| {
+                serde_json::json!({
+                    "address": outscript::address::eip55(&e.address),
+                    "storageKeys": e.storage_keys.iter().map(|k| hex(k)).collect::<Vec<_>>(),
+                })
+            })
+            .collect(),
+    )
+}
+
+/// Total storage keys of an access list.
+pub(crate) fn access_list_key_count(list: &[AccessListItem]) -> usize {
+    list.iter().map(|e| e.storage_keys.len()).sum()
+}
+
+fn access_list_rlp(list: &[AccessListItem]) -> Vec<outscript::rlp::RlpItem> {
+    use outscript::rlp::RlpItem;
+    list.iter()
+        .map(|e| {
+            let keys = e.storage_keys.iter().map(|k| RlpItem::Bytes(k.to_vec())).collect();
+            RlpItem::List(vec![RlpItem::Bytes(e.address.to_vec()), RlpItem::List(keys)])
+        })
+        .collect()
 }
 
 /// The largest chain id whose legacy `v` (`chain_id*2 + 35 + parity`) fits a u64.
@@ -578,5 +709,74 @@ mod eip55_tests {
         assert!(build_unsigned(&req("", vec![0x60])).is_ok());
         assert!(build_unsigned(&req("", vec![])).is_err());
         assert!(build_unsigned(&req("0x", vec![])).is_err());
+    }
+
+    /// The access-list shape is checked, and canonicalised on the way out.
+    #[test]
+    fn parse_access_list_checks_the_shape() {
+        use serde_json::json;
+        let key = format!("0x{}", "Ab".repeat(32));
+        let ok = json!([{ "address": "0x5aaeb6053f3e94c9b9a09f33669435e7ef1beaed", "storageKeys": [key] },
+                        { "address": "0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed" }]);
+        let list = parse_access_list(Some(&ok)).unwrap();
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].storage_keys, vec![[0xab; 32]]);
+        assert!(list[1].storage_keys.is_empty());
+        assert_eq!(access_list_key_count(&list), 1);
+        assert_eq!(
+            access_list_json(&list),
+            json!([{ "address": "0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed", "storageKeys": [key.to_lowercase()] },
+                   { "address": "0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed", "storageKeys": [] }])
+        );
+        assert!(parse_access_list(None).unwrap().is_empty());
+        assert!(parse_access_list(Some(&json!(null))).unwrap().is_empty());
+        assert!(parse_access_list(Some(&json!([]))).unwrap().is_empty());
+
+        let a = "0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed";
+        for (bad, why) in [
+            (json!({ "address": a }), "must be an array"),
+            (json!([a]), "must be an object"),
+            (json!([{ "storageKeys": [] }]), "address is required"),
+            (json!([{ "address": "0x5AAeb6053F3E94C9b9A09f33669435E7Ef1BeAed" }]), "checksum"),
+            (json!([{ "address": "0x1234" }]), "20-byte"),
+            (json!([{ "address": a, "storageKeys": ["0x01"] }]), "32 bytes"),
+            (json!([{ "address": a, "storageKeys": [format!("0x{}", "zz".repeat(32))] }]), "32 bytes"),
+            (json!([{ "address": a, "storageKeys": ["ab".repeat(32)] }]), "32 bytes"),
+            (json!([{ "address": a, "storageKeys": [1] }]), "32 bytes"),
+            (json!([{ "address": a, "storageKeys": "0x" }]), "must be an array"),
+            (json!([{ "address": a, "slots": [] }]), "unknown field"),
+        ] {
+            let err = parse_access_list(Some(&bad)).unwrap_err();
+            assert!(err.contains(why), "{bad}: {err}");
+        }
+        // The caps.
+        let many: Vec<_> = (0..=MAX_ACCESS_LIST_ADDRESSES).map(|_| json!({ "address": a })).collect();
+        assert!(parse_access_list(Some(&json!(many))).unwrap_err().contains("addresses"));
+        let keys: Vec<_> = (0..MAX_ACCESS_LIST_STORAGE_KEYS / 2 + 1).map(|_| key.clone()).collect();
+        let two = json!([{ "address": a, "storageKeys": keys }, { "address": a, "storageKeys": keys }]);
+        assert!(parse_access_list(Some(&two)).unwrap_err().contains("storage keys"));
+    }
+
+    /// A non-empty access list upgrades a legacy request to EIP-2930 and
+    /// rides along on an EIP-1559 one; it is in the signed preimage either way.
+    #[test]
+    fn build_unsigned_carries_the_access_list() {
+        let to = "0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed";
+        let al = vec![AccessListItem { address: [0x11; 20], storage_keys: vec![[0x22; 32]] }];
+        let legacy = build_unsigned_with_access_list(&req(to, vec![]), &al).unwrap();
+        assert_eq!(legacy.tx_type, EvmTxType::Eip2930);
+        assert_eq!(legacy.gas_fee_cap, U256::from(1u64));
+        let pre = legacy.sign_bytes().unwrap();
+        assert_eq!(pre[0], 0x01);
+        assert!(pre.windows(32).any(|w| w == [0x22; 32]));
+        let mut r = req(to, vec![]);
+        r.eip1559 = true;
+        let dynamic = build_unsigned_with_access_list(&r, &al).unwrap();
+        assert_eq!(dynamic.tx_type, EvmTxType::Eip1559);
+        let pre = dynamic.sign_bytes().unwrap();
+        assert_eq!(pre[0], 0x02);
+        assert!(pre.windows(20).any(|w| w == [0x11; 20]));
+        // Without a list nothing changes.
+        assert_eq!(build_unsigned_with_access_list(&req(to, vec![]), &[]).unwrap().tx_type, EvmTxType::Legacy);
     }
 }

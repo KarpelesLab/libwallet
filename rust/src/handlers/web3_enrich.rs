@@ -7,7 +7,8 @@
 //!   `structuredPrimaryType` / `structuredDomain`, `verifyingContractLabel`,
 //!   and a `message_not_text` warning for a message that is not readable text;
 //! - `transaction_sign`: `from`, `network` / `networkId` / `networkName`,
-//!   `sizeBytes`, `evmTransaction`, the recipient checks of `Recipient:check`
+//!   `sizeBytes`, `evmTransaction` (and, when it carries an access list,
+//!   `accessListAddresses` / `accessListStorageKeys`), the recipient checks of `Recipient:check`
 //!   as warnings, and a best-effort simulation (decoded call, `effects`,
 //!   `balanceChanges`, `willRevert`, fee, warnings) bounded in time; when it
 //!   fails or runs out of time, `effectsUnavailable` says why;
@@ -246,6 +247,14 @@ fn transaction_sign(env: &Env, req: &Request) -> (Map<String, Value>, Vec<Value>
     }
     if evm && tx.is_object() {
         out.insert("evmTransaction".into(), tx.clone());
+        // The access list (EIP-2930) is signed as given: its size is on the
+        // summary, the entries themselves in `evmTransaction.accessList`.
+        if let Ok(al) = crate::evm::parse_access_list(tx.get("accessList")) {
+            if !al.is_empty() {
+                out.insert("accessListAddresses".into(), json!(al.len()));
+                out.insert("accessListStorageKeys".into(), json!(crate::evm::access_list_key_count(&al)));
+            }
+        }
     }
 
     // The simulation: best-effort and bounded in time.

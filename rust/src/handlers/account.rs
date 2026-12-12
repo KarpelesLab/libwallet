@@ -171,10 +171,13 @@ fn sign_tx_evm(env: &Env, account: &crate::models::account::Account, params: &Va
     let tx = params
         .get("Transaction")
         .ok_or_else(|| ApiError::new(400, "Transaction required"))?;
-    let req = evm_request_from_tx(tx)?;
+    // This path signs an access list (EIP-2930) as given: a legacy-priced
+    // transaction carrying one becomes type 1.
+    let access_list = super::transaction::evm_access_list(tx)?;
+    let req = evm_request_fields(tx)?;
 
     let unlock = unlock_keys(params);
-    let raw = crate::evm::sign_tx(env, &account.id, &unlock, &req).map_err(ApiError::internal)?;
+    let raw = crate::evm::sign_tx_with_access_list(env, &account.id, &unlock, &req, &access_list).map_err(ApiError::internal)?;
     let hex: String = raw.iter().map(|b| format!("{b:02x}")).collect();
     Ok(serde_json::json!({ "raw": format!("0x{hex}") }))
 }
@@ -186,7 +189,21 @@ fn sign_tx_evm(env: &Env, account: &crate::models::account::Account, params: &Va
 /// `chainId` is required — a JSON number, or a decimal / `0x`-hex string. It
 /// picks the replay domain of the signature, so nothing is assumed for it: a
 /// missing or unreadable value is an error, never mainnet.
+///
+/// An `EvmTxRequest` has no access list, so a non-empty `accessList` is
+/// refused (400) rather than dropped: the device, air-gap and sweep paths
+/// that build from this do not sign one. (The MPC path, `sign_tx_evm`,
+/// carries it.)
 pub(crate) fn evm_request_from_tx(tx: &Value) -> Result<crate::evm::EvmTxRequest, ApiError> {
+    if !super::transaction::evm_access_list(tx)?.is_empty() {
+        return Err(ApiError::new(400, "accessList is not supported when signing on this path; send the transaction without one"));
+    }
+    evm_request_fields(tx)
+}
+
+/// [`evm_request_from_tx`] without the access-list check, for a caller that
+/// signs the list itself.
+fn evm_request_fields(tx: &Value) -> Result<crate::evm::EvmTxRequest, ApiError> {
     let chain_id = match tx.get("chainId") {
         Some(v) => evm_chain_id(v)?,
         None => return Err(ApiError::new(400, "Transaction.chainId required")),
@@ -2306,6 +2323,17 @@ mod balance_tests {
             tx["chainId"] = cid.clone();
             assert!(evm_request_from_tx(&tx).is_err(), "chainId {cid} accepted");
         }
+        // The paths that build from this sign no access list: refused, not
+        // dropped (an empty one is no list).
+        let mut tx = base.clone();
+        tx["chainId"] = serde_json::json!(1);
+        tx["accessList"] = serde_json::json!([]);
+        assert!(evm_request_from_tx(&tx).is_ok());
+        tx["accessList"] = serde_json::json!([{ "address": "0x000000000000000000000000000000000000dEaD", "storageKeys": [] }]);
+        let err = evm_request_from_tx(&tx).err().expect("refused");
+        assert_eq!(err.code, 400);
+        assert!(err.message.contains("accessList"), "{}", err.message);
+        assert!(evm_request_fields(&tx).is_ok());
     }
 
     // Audit L2: UTXO amounts are the node's claims; totalling them must not

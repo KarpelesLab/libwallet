@@ -269,8 +269,18 @@ pub fn sign_and_send(env: &Env, params: &Value) -> ApiResult {
         _ => net.resolved_rpc().map_err(|e| ApiError::new(400, e.to_string()))?,
     };
 
+    // An EVM access list (EIP-2930) is carried into what is signed, never
+    // dropped: checked here, before any node or key is touched.
+    let access_list = evm_access_list(tx)?;
+    if !access_list.is_empty() && net.kind != "evm" {
+        return Err(ApiError::new(400, format!("accessList is an EVM field; a {} transaction has none", net.kind)));
+    }
+
     // A hardware wallet's account: the device signs (see handlers/signer.rs).
     if let Some(protocol) = super::signer::hardware_protocol(env, &account) {
+        if !access_list.is_empty() {
+            return Err(ApiError::new(4200, HARDWARE_ACCESS_LIST_REFUSED));
+        }
         return sign_and_send_hardware(env, tx, params, &account, &protocol, &net, &rpc);
     }
 
@@ -308,15 +318,25 @@ pub fn sign_and_send(env: &Env, params: &Value) -> ApiResult {
     // The same fee resolution Transaction:simulate prices its preview with.
     let super::simulate::EvmFees { max_fee, max_priority, eip1559 } =
         crate::rt::block_on(super::simulate::evm_fees(&rpc, tx))?;
-    let format = if eip1559 { "eip1559" } else { "legacy" };
+    // A legacy transaction cannot carry an access list: it becomes EIP-2930
+    // (same gas price) instead (see crate::evm::build_unsigned_with_access_list).
+    let format = match (eip1559, access_list.is_empty()) {
+        (true, _) => "eip1559",
+        (false, true) => "legacy",
+        (false, false) => "eip2930",
+    };
 
     let value_hex = format!("0x{:x}", value);
     let data_hex = format!("0x{}", data.iter().map(|b| format!("{b:02x}")).collect::<String>());
     let gas = match tx.get("gas").and_then(Value::as_u64) {
         Some(g) if g > 0 => g,
         _ => {
-            let call = json!([{ "from": account.address, "to": to, "value": value_hex, "data": data_hex }]);
-            rpc_hex_u64(&rpc, "eth_estimateGas", call)?
+            let mut call = json!({ "from": account.address, "to": to, "value": value_hex, "data": data_hex });
+            if !access_list.is_empty() {
+                // The list changes the gas the transaction uses.
+                call["accessList"] = crate::evm::access_list_json(&access_list);
+            }
+            rpc_hex_u64(&rpc, "eth_estimateGas", json!([call]))?
         }
     };
 
@@ -345,7 +365,7 @@ pub fn sign_and_send(env: &Env, params: &Value) -> ApiResult {
         chain_id,
         eip1559,
     };
-    let raw = crate::evm::sign_tx(env, &account.id, &unlock, &req).map_err(|e| ApiError::new(400, e.to_string()))?;
+    let raw = crate::evm::sign_tx_with_access_list(env, &account.id, &unlock, &req, &access_list).map_err(|e| ApiError::new(400, e.to_string()))?;
     let raw_hex: String = raw.iter().map(|b| format!("{b:02x}")).collect();
     let hash = crate::rpc::eth_send_raw_transaction(&rpc, &format!("0x{raw_hex}")).map_err(ApiError::internal)?;
 
@@ -383,6 +403,17 @@ pub fn sign_and_send(env: &Env, params: &Value) -> ApiResult {
     crate::models::transaction::persist(env, &record).map_err(ApiError::internal)?;
     record.raw = format!("0x{raw_hex}"); // return 0x-hex raw to the host
     Ok(serde_json::to_value(&record).unwrap())
+}
+
+/// Why an access list is refused for a hardware wallet's account: its
+/// signing routes build transactions without one.
+pub(crate) const HARDWARE_ACCESS_LIST_REFUSED: &str =
+    "an EVM access list (accessList) cannot be signed by a hardware wallet account here; send the transaction without one";
+
+/// The transaction's EVM `accessList`, checked (crate::evm::parse_access_list):
+/// empty when absent. A malformed one is refused (400), not ignored.
+pub(crate) fn evm_access_list(tx: &Value) -> Result<Vec<crate::evm::AccessListItem>, ApiError> {
+    crate::evm::parse_access_list(tx.get("accessList")).map_err(|e| ApiError::new(400, e))
 }
 
 /// `Transaction:signAndSend` for a hardware wallet's account: the same

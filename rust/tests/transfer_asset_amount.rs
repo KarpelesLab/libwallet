@@ -333,3 +333,59 @@ fn spl_transfer_to_a_token_account_is_refused() {
     assert!(r.to_string().contains("is a token account"), "{r}");
     LibwalletDestroy(h);
 }
+
+// An EVM access list (EIP-2930) is signed as given, never dropped: a
+// legacy-priced transaction becomes type 1, a dynamic-fee one stays type 2
+// with the list, and the gas estimate (signAndSend and simulate) carries it.
+#[test]
+fn evm_access_list_is_signed_and_estimated() {
+    let h = new_env();
+    let (from, keys) = account(h, "secp256k1", "ethereum");
+    let (rpc, log) = mock_node();
+    let slot = format!("0x{}", "ab".repeat(32));
+    let al = json!([{"address":"0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed","storageKeys":[slot]}]);
+    let tx = json!({"type":"transfer","from":from,"to":TO,"asset":"evm.1.NATIVE",
+        "amount":{"v":"1000","e":18},"accessList":al,"RPC":rpc});
+
+    let sim = request(h, &json!({"path":"Transaction:simulate","params":tx}));
+    assert_eq!(sim["result"], "success", "{sim}");
+    assert!(calls(&log, "eth_estimateGas").iter().all(|c| c["params"][0]["accessList"] == al), "{:?}", calls(&log, "eth_estimateGas"));
+
+    // Legacy pricing (gasPrice only): EIP-2930.
+    let mut p = tx.clone();
+    p["Keys"] = keys.clone();
+    let sent = request(h, &json!({"path":"Transaction:signAndSend","params":p}));
+    assert_eq!(sent["result"], "success", "{sent}");
+    assert_eq!(sent["data"]["format"], "eip2930", "{sent}");
+    let raw = sent["data"]["raw"].as_str().unwrap().to_lowercase();
+    assert!(raw.starts_with("0x01"), "{raw}");
+    assert!(raw.contains(&slot[2..]) && raw.contains("5aaeb6053f3e94c9b9a09f33669435e7ef1beaed"), "{raw}");
+    assert_eq!(calls(&log, "eth_estimateGas").last().unwrap()["params"][0]["accessList"], al);
+    assert_eq!(libwallet::evm::recover_sender(&hex_decode(&raw)).unwrap().to_lowercase(), from.to_lowercase());
+
+    // Dynamic fees: type 2, list included.
+    let mut p = tx.clone();
+    p["Keys"] = keys.clone();
+    p["maxFeePerGas"] = json!("30000000000");
+    let sent = request(h, &json!({"path":"Transaction:signAndSend","params":p}));
+    assert_eq!(sent["result"], "success", "{sent}");
+    assert_eq!(sent["data"]["format"], "eip1559");
+    let raw = sent["data"]["raw"].as_str().unwrap().to_lowercase();
+    assert!(raw.starts_with("0x02") && raw.contains(&slot[2..]), "{raw}");
+
+    // A malformed list is refused before anything is signed.
+    let sends = calls(&log, "eth_sendRawTransaction").len();
+    let mut p = tx.clone();
+    p["Keys"] = keys;
+    p["accessList"] = json!([{"address":"0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed","storageKeys":["0x01"]}]);
+    let sent = request(h, &json!({"path":"Transaction:signAndSend","params":p}));
+    assert_ne!(sent["result"], "success", "{sent}");
+    assert!(sent.to_string().contains("32 bytes"), "{sent}");
+    assert_eq!(calls(&log, "eth_sendRawTransaction").len(), sends);
+    LibwalletDestroy(h);
+}
+
+fn hex_decode(s: &str) -> Vec<u8> {
+    let s = s.strip_prefix("0x").unwrap_or(s);
+    (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
+}
