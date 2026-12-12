@@ -62,6 +62,10 @@ pub mod sign;
 pub mod evm;
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub mod eip712;
+// Human-readable summaries of well-known EIP-712 messages (Permit, Permit2,
+// Seaport) for the eth_signTypedData prompt.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub mod eip712_summary;
 // Sign-In With Ethereum / Solana parsing and origin checks for personal_sign.
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub mod siwe;

@@ -342,7 +342,7 @@ fn hex_decode(s: &str) -> Result<Vec<u8>, String> {
 }
 
 /// Parse an EIP-712 numeric value (decimal/hex string or JSON number).
-fn bigint_from_val(val: &Value) -> Option<BigInt> {
+pub(crate) fn bigint_from_val(val: &Value) -> Option<BigInt> {
     match val {
         Value::String(s) => {
             let s = s.trim();

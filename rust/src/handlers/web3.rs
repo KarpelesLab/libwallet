@@ -743,7 +743,8 @@ fn sign_typed_data(env: &Env, host: &str, method: &str, q_params: &[Value]) -> A
     // document reduced to its declared fields: keys the types do not declare
     // are not signed, so they are not shown either.
     typed.hash().map_err(|e| ApiError::new(400, e))?;
-    let typed_data_str = typed.declared_only().to_string();
+    let declared = typed.declared_only();
+    let typed_data_str = declared.to_string();
 
     let conn = crate::models::connected_site::for_host(env, host).map_err(ApiError::internal)?;
     if conn.is_empty() {
@@ -758,13 +759,27 @@ fn sign_typed_data(env: &Env, host: &str, method: &str, q_params: &[Value]) -> A
             .ok_or_else(|| ApiError::new(400, "requested address not connected"))?
     };
 
-    let value = json!({
+    let mut value = json!({
         "method": method,
         "chain": "evm",
         "account": account.address,
         "origin": host,
         "typedData": typed_data_str,
     });
+    // Well-known messages (Permit, Permit2, Seaport) get a readable summary and
+    // warnings, computed from the declared-only document, i.e. what is signed.
+    if let Ok(signed) = serde_json::from_value::<crate::eip712::TypedData>(declared) {
+        let net = super::network_for_kind(env, &json!({}), "evm").ok();
+        let ctx = crate::eip712_summary::Context {
+            chain_key: net.as_ref().and_then(|n| parse_chain_id_any(&n.chain_id)).map(|c| format!("evm.{c}")),
+            native_symbol: net.map(|n| n.currency_symbol).filter(|s| !s.is_empty()),
+            now: chrono::Utc::now().timestamp(),
+        };
+        if let Some(s) = crate::eip712_summary::summarize(&signed, &ctx) {
+            value["typedDataSummary"] = s.summary;
+            push_warnings(&mut value, s.warnings);
+        }
+    }
     let req = crate::models::request::Request {
         kind: "message_sign".into(),
         host: host.to_owned(),
@@ -1541,6 +1556,37 @@ mod tests {
         with_pending_request(env, personal_sign_text(&host, "Hello, dapp.example!"), |r| {
             let v = r.value.as_ref().unwrap();
             assert!(v.get("isSiwe").is_none() && v.get("siweFields").is_none() && v.get("warnings").is_none(), "{v}");
+        });
+    }
+
+    /// G3: a Permit2 allowance gets its summary and unlimited-amount warning.
+    #[test]
+    fn sign_typed_data_summarises_permit2() {
+        let (env, host, addr) = connected_env();
+        let td = json!({
+            "types": {
+                "EIP712Domain": [{"name":"name","type":"string"},{"name":"chainId","type":"uint256"},{"name":"verifyingContract","type":"address"}],
+                "PermitSingle": [{"name":"details","type":"PermitDetails"},{"name":"spender","type":"address"},{"name":"sigDeadline","type":"uint256"}],
+                "PermitDetails": [{"name":"token","type":"address"},{"name":"amount","type":"uint160"},{"name":"expiration","type":"uint48"},{"name":"nonce","type":"uint48"}]
+            },
+            "primaryType": "PermitSingle",
+            "domain": {"name":"Permit2","chainId":1,"verifyingContract":crate::eip712_summary::PERMIT2},
+            "message": {
+                "details": {"token":"0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48","amount":"1461501637330902918203684832716283019655932542975","expiration":"4102444800","nonce":0},
+                "spender": "0x3fC91A3afd70395Cd496C647d5a6CC9D4B2b7FAD",
+                "sigDeadline": "4102444800"
+            }
+        });
+        let body = json!({ "origin": host, "query": { "method": "eth_signTypedData_v4", "params": [addr, td] } });
+        with_pending_request(env, body, |r| {
+            let v = r.value.as_ref().unwrap();
+            let s = &v["typedDataSummary"];
+            assert_eq!(s["protocol"], "permit2_permit_single", "{v}");
+            assert_eq!(s["tokens"][0]["symbol"], "USDC");
+            assert_eq!(s["tokens"][0]["unlimited"], true);
+            assert_eq!(s["spenderLabel"], "Uniswap: Universal Router");
+            let codes: Vec<&str> = v["warnings"].as_array().unwrap().iter().map(|w| w["code"].as_str().unwrap()).collect();
+            assert!(codes.contains(&"eip712_unlimited_amount"), "{codes:?}");
         });
     }
 
