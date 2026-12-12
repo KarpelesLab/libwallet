@@ -13,6 +13,7 @@
 
 pub(crate) mod solana;
 pub(crate) mod evm;
+pub(crate) mod bitcoin;
 
 use std::collections::HashMap;
 
