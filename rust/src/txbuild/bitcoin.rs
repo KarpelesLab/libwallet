@@ -499,9 +499,13 @@ impl<'de> Deserialize<'de> for Sighash {
 // Keys
 // ---------------------------------------------------------------------------
 
-/// The compressed public key of held key `handle`, computed inside the
-/// [`KeySource`] loan (only the public key leaves it).
+/// The compressed public key of held key `handle`: the one the
+/// [`KeySource`] knows (a watch-only key's), else computed inside its loan
+/// (only the public key leaves it).
 pub(crate) fn pubkey_of(keys: &dyn KeySource, handle: &str) -> Result<[u8; 33]> {
+    if let Some(p) = keys.secp256k1_public(handle) {
+        return Ok(p);
+    }
     let mut out = None;
     keys.with_secp256k1(handle, &mut |secret| {
         let sk = Secp256k1EcdsaPrivateKey::from_bytes(secret).map_err(|_| "not a valid secp256k1 secret".to_owned())?;

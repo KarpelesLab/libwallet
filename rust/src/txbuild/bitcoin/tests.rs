@@ -1067,3 +1067,43 @@ fn a_coins_confirmation_is_given_or_unknown_never_assumed() {
     let old: Plan = serde_json::from_value(old).unwrap();
     assert!(codes(&preview::preview_plan(&old, &keys).unwrap()).contains(&"unconfirmed_inputs"));
 }
+
+/// A watch-only key: planned with its public key alone, refused by
+/// `sign_plan`, skipped by the PSBT signer, labelled by the preview.
+#[test]
+fn watch_only_inputs_are_left_to_their_owner() {
+    let mut keys = keys_with(&[("mine", scalar(3))]);
+    let theirs = pubkey_of(&keys_with(&[("x", scalar(5))]), "x").unwrap();
+    keys.add_watch_secp256k1("theirs", theirs);
+    let req: PlanRequest = serde_json::from_value(json!({
+        "ChainId": "bitcoin",
+        "UTXOs": [
+            { "txo": format!("{}:0", "11".repeat(32)), "amount_sats": 50_000, "key": "mine", "script": "p2wpkh", "height": 1 },
+            { "txo": format!("{}:1", "22".repeat(32)), "amount_sats": 50_000, "key": "theirs", "script": "p2tr", "height": 1,
+              "bip32": { "fingerprint": "01020304", "path": "m/86'/0'/0'/0/3" } },
+        ],
+        "Outputs": [{ "address": "bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq", "amount": 90_000 }],
+        "Change": "none",
+        "FeeRate": 1,
+    }))
+    .unwrap();
+    let p = plan(&req, &keys).unwrap();
+    assert_eq!(p.inputs.len(), 2);
+    let e = sign_plan(&p, &keys).unwrap_err().to_string();
+    assert!(e.contains("watch-only") && e.contains("PSBT"), "{e}");
+    let pv = preview::preview_plan(&p, &keys).unwrap();
+    let w = pv.inputs.iter().position(|i| i.key.as_deref() == Some("theirs")).unwrap();
+    assert!(pv.inputs[w].watch_only && pv.inputs[w].signer == Some(preview::WATCH_SIGNER));
+    assert!(pv.warnings.iter().any(|x| x.code == "watch_only_inputs"));
+    let unsigned = psbt::from_plan(&p).unwrap();
+    let signed = psbt::sign(&unsigned, &keys, &["mine".into(), "theirs".into()], &[], AuxRand::Zero).unwrap();
+    let mine = p.inputs.iter().position(|i| i.key == "mine").unwrap();
+    assert_eq!(signed.signed, vec![(mine, "mine".to_string())]);
+    // the owner completes it
+    let owner = keys_with(&[("theirs", scalar(5))]);
+    let done = psbt::sign(&signed.psbt, &owner, &["theirs".into()], &[], AuxRand::Zero).unwrap();
+    assert_eq!(done.signed, vec![(1 - mine, "theirs".to_string())]);
+    let (fin, n) = psbt::finalize(&done.psbt).unwrap();
+    assert_eq!(n, 2);
+    assert_eq!(psbt::extract(&fin).unwrap().fee, p.fee);
+}

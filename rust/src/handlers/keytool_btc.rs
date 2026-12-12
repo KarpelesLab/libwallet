@@ -16,6 +16,14 @@
 //! The KeyTool lock is never held across a network call: names are resolved
 //! under it, the network work runs without it, and it is taken again for
 //! planning (public keys) and signing.
+//!
+//! Watch-only keys (a public key or an xpub's child, no secret) take part
+//! like held keys — their coins are listed, planned and exported — but their
+//! inputs are left for their owner to sign: `btcSign` then returns a PSBT
+//! with the held keys' inputs signed, `btcPsbtSign` skips them, and an
+//! input of an xpub's child carries its BIP-32 origin into the PSBT so the
+//! owner's wallet recognises it. A watch-only bare address can be listed
+//! (`btcUtxos`) but not spent: a plan needs the public key.
 
 use serde_json::{json, Value};
 
@@ -67,6 +75,12 @@ fn held_key<'a>(s: &'a Session, name: &str) -> Result<&'a HeldKey, ApiError> {
         .key(name)
         .or_else(|| s.key_by_address(name).map(|(k, _)| k))
         .ok_or_else(|| ApiError::new(404, format!("no key {name:?} in this session (a key id or one of its addresses)")))?;
+    if key.watch_address().is_some() {
+        return Err(bad(format!(
+            "key {} is a watch-only address: its public key isn't known, and a Bitcoin transaction needs it (import its public key or xpub instead)",
+            key.id()
+        )));
+    }
     if key.secp_public().is_none() {
         return Err(bad(format!("key {} is an ed25519 key: Bitcoin needs secp256k1", key.id())));
     }
@@ -89,6 +103,14 @@ fn resolve_names(s: &Session, tx: &mut Value) -> Result<(), ApiError> {
             } else {
                 return Err(bad(format!("UTXOs[{n}]: name its key (id or address), or give its address / script_pubkey")));
             };
+            let k = s.key(&id).expect("resolved");
+            if k.is_xonly() && c.get("script").and_then(Value::as_str).is_some_and(|t| t != "p2tr") {
+                return Err(bad(format!("UTXOs[{n}]: key {id} is an x-only key: it spends p2tr coins only")));
+            }
+            // a watch-only key's origin, for its owner's wallet (PSBT)
+            if let (true, Some(o), true) = (k.is_watch(), &k.source().origin, c.get("bip32").is_none_or(Value::is_null)) {
+                c["bip32"] = json!({ "fingerprint": crate::keytool::hex(&o.fingerprint), "path": o.path });
+            }
             c["key"] = json!(id);
         }
     }
@@ -110,7 +132,9 @@ fn watch_list(s: &Session, chain: &engine::Chain, from: &[String]) -> Result<Vec
     };
     for name in from {
         if let Some(k) = s.key(name) {
-            held_key(s, name)?;
+            if k.secp_public().is_none() && k.watch_address().is_none() {
+                held_key(s, name)?;
+            }
             for e in addr::addresses(k).into_iter().filter(|e| e.chain == chain.id) {
                 if let Ok(script) = ScriptType::parse(e.kind.name()) {
                     if chain.allows(script) {
@@ -209,7 +233,7 @@ fn anti_fee_sniping_locktime(height: u32) -> Result<u32, ApiError> {
 
 /// The held secp256k1 keys, to recognise their scripts in a raw tx / PSBT.
 fn held_all(s: &Session) -> Vec<preview::HeldKey> {
-    s.keys().filter_map(|k| k.secp_public().map(|pubkey| preview::HeldKey { handle: k.id().to_owned(), pubkey })).collect()
+    s.keys().filter_map(|k| k.secp_public().map(|pubkey| preview::HeldKey { handle: k.id().to_owned(), pubkey, watch: k.is_watch() })).collect()
 }
 
 /// `KeyTool:btcPlan` {Session, Tx: PlanRequest, Order?, AntiFeeSniping?,
@@ -306,18 +330,31 @@ fn plan_param(params: &Value) -> Result<Plan, ApiError> {
 }
 
 /// `KeyTool:btcSign` {Session, Plan, Online?, Broadcast?, Rpc?} — sign the
-/// plan as it stands, every input by the held key it names (all must be
-/// held; to sign some, use a PSBT). `Online` first fetches legacy inputs'
-/// previous transactions; `Broadcast` sends the result. Returns `{Signed:
-/// {Raw, Txid, Wtxid, VSize, Weight, Fee, FeeRate}, Preview, Plan, Txid?,
-/// Rpc?}`.
+/// plan as it stands, every input by the held key it names. `Online` first
+/// fetches legacy inputs' previous transactions; `Broadcast` sends the
+/// result. Returns `{Signed: {Raw, Txid, Wtxid, VSize, Weight, Fee,
+/// FeeRate}, Preview, Plan, Txid?, Rpc?}`.
+///
+/// When some inputs are a watch-only key's (someone else signs them), the
+/// transaction can't be finished here: the reply is instead `{Partial: true,
+/// Psbt, PsbtHex, SignedInputs: [{input, key}], UnsignedInputs: [{input,
+/// key, signer}], Preview, Plan}` — the plan as a PSBT with every input a
+/// held key can sign signed, for the co-signer (`Online` then fetches every
+/// input's previous transaction; `Broadcast` is refused).
 pub(super) async fn sign(params: &Value) -> ApiResult {
     let mut p = plan_param(params)?;
     let chain = engine::chain(&p.chain_id).map_err(eng)?;
     let mut out = json!({});
+    let partial = session(params, |s| Ok(p.inputs.iter().any(|i| s.key(&i.key).is_some_and(HeldKey::is_watch))))?;
+    if partial && flag(params, "Broadcast") {
+        return Err(bad("some inputs are a watch-only key's: someone else signs them, so there is nothing to broadcast yet (sign without Broadcast for the PSBT)"));
+    }
     let url = if flag(params, "Online") || flag(params, "Broadcast") { Some(rpc(params, &chain)?) } else { None };
     if let (Some(url), true) = (&url, flag(params, "Online")) {
-        online::complete_prev_txs(url, &mut p, false).await.map_err(net)?;
+        online::complete_prev_txs(url, &mut p, partial).await.map_err(net)?;
+    }
+    if partial {
+        return sign_partial(params, p, url);
     }
     let (signed, pv) = session(params, |s| {
         let signed = signing::sign_plan(&p, s).map_err(eng)?;
@@ -335,6 +372,35 @@ pub(super) async fn sign(params: &Value) -> ApiResult {
     out["Signed"] = signed.to_json();
     out["Preview"] = to_json(&pv)?;
     out["Plan"] = to_json(&p)?;
+    Ok(out)
+}
+
+/// [`sign`] of a plan with watch-only inputs: a PSBT signed by the held keys.
+fn sign_partial(params: &Value, p: Plan, url: Option<String>) -> ApiResult {
+    let unsigned = psbt::from_plan(&p).map_err(eng)?;
+    let (signed, pv, watch) = session(params, |s| {
+        let r = p.resolve().map_err(eng)?;
+        let watch = signing::watch_only_inputs(&r, s);
+        let mut handles: Vec<String> = Vec::new();
+        for i in &r.inputs {
+            if !s.key(&i.key).is_some_and(HeldKey::is_watch) && !handles.contains(&i.key) {
+                handles.push(i.key.clone());
+            }
+        }
+        let signed = psbt::sign(&unsigned, s, &handles, &[], signing::AuxRand::Random).map_err(eng)?;
+        let pv = preview::preview_psbt(r.chain.id, &signed.psbt, &held_all(s)).map_err(eng)?;
+        let watch: Vec<Value> = watch.iter().map(|n| json!({ "input": n, "key": r.inputs[*n].key, "signer": preview::WATCH_SIGNER })).collect();
+        Ok((signed, pv, watch))
+    })?;
+    let mut out = psbt::encode(&signed.psbt);
+    out["Partial"] = json!(true);
+    out["SignedInputs"] = signed.signed.iter().map(|(n, k)| json!({ "input": n, "key": k })).collect();
+    out["UnsignedInputs"] = json!(watch);
+    out["Preview"] = to_json(&pv)?;
+    out["Plan"] = to_json(&p)?;
+    if let Some(url) = url {
+        out["Rpc"] = json!(url);
+    }
     Ok(out)
 }
 
@@ -367,7 +433,8 @@ fn psbt_param(params: &Value, name: &str) -> Result<Vec<u8>, ApiError> {
 
 /// `KeyTool:btcPsbtSign` {Session, Psbt, Keys?, AllowSighash?, ChainId?} —
 /// sign every input of any PSBT that a held key can (`Keys`: ids or
-/// addresses; default every held secp256k1 key). Only sighash types that
+/// addresses; default every held secp256k1 key; a watch-only key is
+/// skipped by default and refused when named: it can't sign). Only sighash types that
 /// commit to the whole transaction unless `AllowSighash` (names) adds some.
 /// Returns `{Psbt, PsbtHex, Signed: [{input, key}], Preview?}` (`Preview`
 /// with `ChainId`).
@@ -380,7 +447,15 @@ pub(super) fn psbt_sign(params: &Value) -> ApiResult {
         let handles: Vec<String> = if listed.is_empty() {
             held_all(s).into_iter().map(|k| k.handle).collect()
         } else {
-            listed.iter().map(|n| held_key(s, n).map(|k| k.id().to_owned())).collect::<Result<_, _>>()?
+            let mut out = Vec::new();
+            for n in &listed {
+                let k = held_key(s, n)?;
+                if k.is_watch() {
+                    return Err(bad(k.watch_error()));
+                }
+                out.push(k.id().to_owned());
+            }
+            out
         };
         let signed = psbt::sign(&raw, s, &handles, &allow, signing::AuxRand::Random).map_err(eng)?;
         let mut out = signed.to_json();
@@ -532,7 +607,7 @@ pub(super) async fn broadcast(params: &Value) -> ApiResult {
 mod tests {
     use serde_json::{json, Value};
 
-    use crate::txbuild::bitcoin::{self as engine, plan, sign as signing, ScriptType};
+    use crate::txbuild::bitcoin::{self as engine, plan, psbt, sign as signing, ScriptType};
     use crate::txbuild::MapKeys;
 
     const PAYEE: &str = "bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq";
@@ -719,6 +794,120 @@ mod tests {
         assert_eq!(seen4.lock().unwrap().len(), 1);
         assert!(call("btcTipHeight", json!({ "ChainId": "zcash", "Rpc": url4 })).unwrap_err().contains("unsupported chain"));
         ok("close", json!({ "Session": s }));
+    }
+
+    /// One held key (Alice's) and two watch-only children of Bob's xpubs
+    /// (BIP-84 and BIP-86, with their key origin): the plan and PSBT carry
+    /// Bob's BIP-32 records, Alice's session signs only her input, and a
+    /// session holding Bob's keys completes the transaction.
+    #[test]
+    fn two_party_plan_with_a_watch_only_xpub() {
+        use outscript::bip32::{DerivationPath, ExtendedPrivKey, XPUB, ZPUB};
+        use outscript::psbt::{input, Psbt};
+        const ALICE: &str = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+        const BOB: &str = "legal winner thank year wave sausage worth useful legal winner thank yellow";
+        let bob_seed = crate::recovery::mnemonic_seed(BOB, "").unwrap();
+        let bob = ExtendedPrivKey::from_seed(&bob_seed[..]).unwrap();
+        let fp = bob.fingerprint();
+        let at = |path: &str| bob.derive_path(DerivationPath::parse(path).unwrap()).unwrap();
+        let first = |v: &Value| v["Keys"][0]["Id"].as_str().unwrap().to_owned();
+
+        let s = ok("open", json!({}))["Session"].as_str().unwrap().to_owned();
+        let alice = first(&ok("import", json!({ "Session": s, "Type": "mnemonic", "Mnemonic": ALICE, "Path": "m/84'/0'/0'/0/0" })));
+        let zpub = format!("[{}/84'/0'/0']{}", crate::keytool::hex(&fp), at("m/84'/0'/0'").neuter().encode(ZPUB));
+        let w84 = first(&ok("import", json!({ "Session": s, "Type": "watch", "Key": zpub, "Range": { "Count": 1 }, "Label": "Bob" })));
+        let xpub = at("m/86'/0'/0'").neuter().encode(XPUB);
+        let w86 = first(&ok("import", json!({ "Session": s, "Type": "watch", "Key": xpub, "Origin": format!("{}/86h/0h/0h", crate::keytool::hex(&fp)), "Path": "0/0" })));
+
+        let tx = json!({
+            "ChainId": "bitcoin",
+            "UTXOs": [
+                { "txo": txo(1), "amount_sats": 40_000, "key": alice, "script": "p2wpkh", "height": 100 },
+                { "txo": txo(2), "amount_sats": 50_000, "key": w84, "script": "p2wpkh", "height": 100 },
+                { "txo": txo(3), "amount_sats": 60_000, "address": address(&s, &w86, "p2tr"), "height": 100 },
+            ],
+            "Outputs": [{ "address": PAYEE, "amount": 140_000 }],
+            "Change": { "key": alice, "script": "p2wpkh" },
+            "FeeRate": 2,
+        });
+        let out = ok("btcPlan", json!({ "Session": s, "Tx": tx }));
+        let p = &out["Plan"];
+        let inputs = p["Inputs"].as_array().unwrap();
+        assert_eq!(inputs.len(), 3);
+        let idx = |k: &str| inputs.iter().position(|i| i["key"] == k).unwrap();
+        let (ia, i84, i86) = (idx(&alice), idx(&w84), idx(&w86));
+        assert_eq!(inputs[i84]["bip32"], json!({ "fingerprint": crate::keytool::hex(&fp), "path": "m/84'/0'/0'/0/0" }));
+        assert_eq!(inputs[i86]["bip32"], json!({ "fingerprint": crate::keytool::hex(&fp), "path": "m/86'/0'/0'/0/0" }));
+        assert!(inputs[ia].get("bip32").is_none(), "only a watch-only key's origin is written");
+        let pv = &out["Preview"];
+        for (n, watch) in [(ia, false), (i84, true), (i86, true)] {
+            assert_eq!(pv["Inputs"][n]["watch_only"].as_bool().unwrap_or(false), watch);
+            if watch {
+                assert_eq!(pv["Inputs"][n]["signer"], "watch-only (someone else signs)");
+            }
+        }
+        assert!(pv["Warnings"].as_array().unwrap().iter().any(|w| w["code"] == "watch_only_inputs"));
+
+        // the PSBT names Bob's keys with their origin
+        let unsigned = ok("btcPsbt", json!({ "Plan": p }));
+        let raw = psbt::decode(unsigned["Psbt"].as_str().unwrap()).unwrap();
+        let parsed = Psbt::parse(&raw).unwrap();
+        let ins: Vec<_> = parsed.inputs().collect();
+        let path_le = |steps: &[u32]| steps.iter().flat_map(|s| s.to_le_bytes()).collect::<Vec<u8>>();
+        let h = 0x8000_0000u32;
+        let r84: Vec<_> = ins[i84].map().records_of(input::BIP32_DERIVATION).collect();
+        assert_eq!(r84.len(), 1);
+        assert_eq!(r84[0].key_data(), at("m/84'/0'/0'/0/0").public_key().serialize_compressed());
+        assert_eq!(r84[0].value, [fp.to_vec(), path_le(&[84 | h, h, h, 0, 0])].concat());
+        let r86: Vec<_> = ins[i86].map().records_of(input::TAP_BIP32_DERIVATION).collect();
+        assert_eq!(r86.len(), 1);
+        assert_eq!(r86[0].key_data(), at("m/86'/0'/0'/0/0").public_key().x_only());
+        assert_eq!(r86[0].value, [vec![0u8], fp.to_vec(), path_le(&[86 | h, h, h, 0, 0])].concat());
+        assert_eq!(ins[ia].map().records_of(input::BIP32_DERIVATION).count(), 0);
+
+        // Alice's session: btcSign signs her input and hands back a PSBT
+        let e = call("btcSign", json!({ "Session": s, "Plan": p, "Broadcast": true })).unwrap_err();
+        assert!(e.contains("watch-only"), "{e}");
+        let part = ok("btcSign", json!({ "Session": s, "Plan": p }));
+        assert_eq!(part["Partial"], true);
+        assert!(part.get("Signed").is_none());
+        assert_eq!(part["SignedInputs"], json!([{ "input": ia, "key": alice }]));
+        let unsigned_inputs: Vec<u64> = part["UnsignedInputs"].as_array().unwrap().iter().map(|u| u["input"].as_u64().unwrap()).collect();
+        assert_eq!(unsigned_inputs, { let mut v = vec![i84 as u64, i86 as u64]; v.sort(); v });
+        assert_eq!(part["UnsignedInputs"][0]["signer"], "watch-only (someone else signs)");
+        assert_eq!(part["Preview"]["Inputs"][i84]["watch_only"], true);
+        assert!(call("btcPsbtFinalize", json!({ "Psbt": part["Psbt"], "Extract": true })).is_err(), "Bob hasn't signed");
+        // btcPsbtSign skips watch keys, and refuses one named
+        let e = call("btcPsbtSign", json!({ "Session": s, "Psbt": unsigned["Psbt"], "Keys": [w84] })).unwrap_err();
+        assert!(e.contains("watch-only"), "{e}");
+        let a_signed = ok("btcPsbtSign", json!({ "Session": s, "Psbt": unsigned["Psbt"], "ChainId": "bitcoin" }));
+        assert_eq!(a_signed["Signed"], json!([{ "input": ia, "key": alice }]));
+        assert_eq!(a_signed["Preview"]["Inputs"][i86]["signer"], "watch-only (someone else signs)");
+
+        // Bob's session holds his keys: it completes Alice's PSBT
+        let b = ok("open", json!({}))["Session"].as_str().unwrap().to_owned();
+        ok("import", json!({ "Session": b, "Type": "mnemonic", "Mnemonic": BOB, "Paths": ["m/84'/0'/0'/0/0", "m/86'/0'/0'/0/0"] }));
+        let done = ok("btcPsbtSign", json!({ "Session": b, "Psbt": part["Psbt"] }));
+        assert_eq!(done["Signed"].as_array().unwrap().len(), 2);
+        let fin = ok("btcPsbtFinalize", json!({ "Psbt": done["Psbt"], "Extract": true }));
+        assert_eq!(fin["Finalized"], 3);
+        assert_eq!(fin["Signed"]["Fee"], p["Fee"]);
+        // or each signs the unsigned PSBT on its own: combine, finalize
+        let b_signed = ok("btcPsbtSign", json!({ "Session": b, "Psbt": unsigned["Psbt"] }));
+        let both = ok("btcPsbtCombine", json!({ "Psbts": [a_signed["Psbt"], b_signed["Psbt"]] }));
+        let fin2 = ok("btcPsbtFinalize", json!({ "Psbt": both["Psbt"], "Extract": true }));
+        assert_eq!(fin2["Signed"]["Txid"], fin["Signed"]["Txid"]);
+        assert_eq!(fin["Signed"]["Txid"], out["Preview"]["Txid"], "segwit inputs: the txid was known from the plan");
+
+        // a watch-only bare address is listed but can't be spent
+        let addr_only = first(&ok("import", json!({ "Session": s, "Type": "watch", "Address": "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4" })));
+        let mut bad = tx.clone();
+        bad["UTXOs"][0]["key"] = json!(addr_only);
+        let e = call("btcPlan", json!({ "Session": s, "Tx": bad })).unwrap_err();
+        assert!(e.contains("watch-only address"), "{e}");
+        for x in [s, b] {
+            ok("close", json!({ "Session": x }));
+        }
     }
 
     /// btcTxid: offline, signed or not; the txid of an unsigned transaction

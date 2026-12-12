@@ -24,10 +24,14 @@
 //!   "Warnings": [ { "code": "common_ownership", "message": "…" } ] }
 //! ```
 //!
+//! An input of a watch-only key (one whose public key is held here, but
+//! not its secret) carries `"watch_only": true` and `"signer": "watch-only
+//! (someone else signs)"`.
+//!
 //! Warning codes: `high_fee_rate`, `high_fee`, `low_fee_rate`,
 //! `fee_unknown`, `dust_output`, `change_not_held`, `address_reuse`,
 //! `common_ownership`, `foreign_inputs`, `partial_sighash`,
-//! `unconfirmed_inputs`, `confirmation_unknown` (a plan's input whose
+//! `unconfirmed_inputs`, `watch_only_inputs`, `confirmation_unknown` (a plan's input whose
 //! confirmation was not given), `prev_tx_missing`, `unverified_amount`.
 
 use outscript::btcraw::{RawTx, RawTxIn, RawTxOut};
@@ -47,15 +51,20 @@ pub(crate) const HIGH_FEE_RATE: f64 = 250.0;
 pub(crate) const HIGH_FEE_FLOOR: u64 = 10_000;
 
 /// A held key, by handle and public key, to recognise its scripts.
+/// `watch`: watch-only, someone else signs for it.
 #[derive(Debug, Clone)]
 pub(crate) struct HeldKey {
     pub handle: String,
     pub pubkey: [u8; 33],
+    pub watch: bool,
 }
+
+/// What a watch-only key's input says of its signer.
+pub(crate) const WATCH_SIGNER: &str = "watch-only (someone else signs)";
 
 /// The public keys of the held keys `handles`.
 pub(crate) fn held_keys(keys: &dyn KeySource, handles: &[String]) -> Result<Vec<HeldKey>> {
-    handles.iter().map(|h| Ok(HeldKey { handle: h.clone(), pubkey: pubkey_of(keys, h)? })).collect()
+    handles.iter().map(|h| Ok(HeldKey { handle: h.clone(), pubkey: pubkey_of(keys, h)?, watch: keys.is_watch_only(h) })).collect()
 }
 
 /// The held key (and how) `script` is locked to, if any.
@@ -77,6 +86,12 @@ pub(crate) struct PreviewInput {
     /// The held key that signs this input (none: someone else's).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub key: Option<String>,
+    /// `key` is watch-only: its owner signs this input, not this tool.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub watch_only: bool,
+    /// [`WATCH_SIGNER`] for a watch-only key's input.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub signer: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sighash: Option<Sighash>,
     pub sequence: u32,
@@ -257,6 +272,13 @@ fn warnings(p: &Preview, chain: &Chain) -> Vec<Warning> {
             format!("Input(s) {partial:?} are signed with a hash type that does not cover the whole transaction: whoever holds the signature can change the parts it leaves out."),
         );
     }
+    let watch: Vec<usize> = p.inputs.iter().enumerate().filter(|(_, i)| i.watch_only && !i.signed).map(|(n, _)| n).collect();
+    if !watch.is_empty() {
+        add(
+            "watch_only_inputs",
+            format!("Input(s) {watch:?} belong to watch-only keys: someone else signs them. Export a PSBT and have their owner sign it."),
+        );
+    }
     let unconfirmed = p.inputs.iter().filter(|i| i.confirmed == Some(false)).count();
     if unconfirmed > 0 {
         add("unconfirmed_inputs", format!("{unconfirmed} input(s) are unconfirmed: this transaction cannot confirm before they do."));
@@ -273,7 +295,7 @@ pub(crate) fn preview_plan(plan: &Plan, keys: &dyn KeySource) -> Result<Preview>
     for handle in r.inputs.iter().map(|i| &i.key).chain(r.outputs.iter().filter_map(|o| o.key.as_ref())) {
         if !held.iter().any(|k| k.handle == *handle) {
             if let Ok(pubkey) = pubkey_of(keys, handle) {
-                held.push(HeldKey { handle: handle.clone(), pubkey });
+                held.push(HeldKey { handle: handle.clone(), pubkey, watch: keys.is_watch_only(handle) });
             }
         }
     }
@@ -287,6 +309,8 @@ pub(crate) fn preview_plan(plan: &Plan, keys: &dyn KeySource) -> Result<Preview>
             script: Some(i.script),
             script_pubkey: Some(hex(&i.script_pubkey)),
             key: Some(i.key.clone()),
+            watch_only: keys.is_watch_only(&i.key),
+            signer: keys.is_watch_only(&i.key).then_some(WATCH_SIGNER),
             sighash: Some(i.sighash),
             sequence: i.sequence,
             signed: false,
@@ -379,6 +403,8 @@ pub(crate) fn preview_tx(chain_id: &str, raw: &[u8], prev: &PrevTxs, held: &[Hel
             script,
             script_pubkey: prevout.as_ref().map(|(_, s)| hex(s)),
             key: own.map(|(k, _)| k.handle.clone()),
+            watch_only: own.is_some_and(|(k, _)| k.watch),
+            signer: own.filter(|(k, _)| k.watch).map(|_| WATCH_SIGNER),
             sighash: if signed { script.and_then(|t| sighash_of_signed(t, &i.script, &i.witnesses)) } else { None },
             sequence: i.sequence,
             signed,
@@ -479,7 +505,9 @@ pub(crate) fn preview_psbt(chain_id: &str, psbt: &[u8], held: &[HeldKey]) -> Res
                     || inp.tap_internal_key().is_some_and(|x| x[..] == k.pubkey[1..])
             })
         };
-        let key = own.map(|(k, _)| k.handle.clone()).or_else(|| named().map(|k| k.handle.clone()));
+        let owner_key = own.map(|(k, _)| k).or_else(named);
+        let key = owner_key.map(|k| k.handle.clone());
+        let watch_only = owner_key.is_some_and(|k| k.watch);
         let script = own.map(|(_, t)| t).or_else(|| {
             let s = spk.as_deref()?;
             match inp.redeem_script() {
@@ -501,6 +529,8 @@ pub(crate) fn preview_psbt(chain_id: &str, psbt: &[u8], held: &[HeldKey]) -> Res
             script,
             script_pubkey: spk.as_deref().map(hex),
             key,
+            watch_only,
+            signer: watch_only.then_some(WATCH_SIGNER),
             sighash,
             sequence: raw_in.sequence,
             signed,

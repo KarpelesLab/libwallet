@@ -206,7 +206,8 @@ fn signed_by(p: &Psbt<'_>, index: usize, pubkey: &[u8; 33]) -> bool {
     inp.tap_script_sigs().any(|(k, _, _)| k == xonly)
 }
 
-/// Sign every input of `psbt` that one of the held keys `handles` can sign.
+/// Sign every input of `psbt` that one of the held keys `handles` can sign
+/// (a watch-only key among them is skipped: it has no secret).
 /// `allow_sighash` adds hash types beyond those committing to the whole
 /// transaction (see outscript's `sign_to_vec_with_sighash_types`: only for a
 /// protocol that needs them).
@@ -216,6 +217,10 @@ pub(crate) fn sign(psbt: &[u8], keys: &dyn KeySource, handles: &[String], allow_
     let mut current = psbt.to_vec();
     let mut signed = Vec::new();
     for handle in handles {
+        if keys.is_watch_only(handle) {
+            // someone else signs this key's inputs
+            continue;
+        }
         let pubkey = pubkey_of(keys, handle)?;
         let public = SecpPublicKey::from_sec1(&pubkey).map_err(|_| err("invalid public key"))?;
         let signer = HeldSigner { keys, handle, pubkey, public, aux, error: RefCell::new(None) };

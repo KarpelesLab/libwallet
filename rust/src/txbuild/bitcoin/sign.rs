@@ -80,7 +80,8 @@ impl Signed {
 }
 
 /// Sign `plan` with the held keys its inputs name; every key must be held
-/// (to sign only some inputs, export a PSBT instead).
+/// with its secret (to sign only some inputs — those of a watch-only key are
+/// someone else's to sign — export a PSBT instead).
 pub(crate) fn sign_plan(plan: &Plan, keys: &dyn KeySource) -> Result<Signed> {
     sign_plan_with(plan, keys, SignOptions::default())
 }
@@ -88,6 +89,14 @@ pub(crate) fn sign_plan(plan: &Plan, keys: &dyn KeySource) -> Result<Signed> {
 /// [`sign_plan`] with options.
 pub(crate) fn sign_plan_with(plan: &Plan, keys: &dyn KeySource, opts: SignOptions) -> Result<Signed> {
     let r = plan.resolve()?;
+    let watch = watch_only_inputs(&r, keys);
+    if !watch.is_empty() {
+        let list: Vec<String> = watch.iter().map(|n| format!("{n} ({})", r.inputs[*n].key)).collect();
+        return Err(err(format!(
+            "input(s) {} belong to watch-only keys: someone else signs them. Export the plan as a PSBT, sign the inputs held here, and hand it to the co-signer",
+            list.join(", ")
+        )));
+    }
     check_keys(&r, keys)?;
     check_prev_txs(&r)?;
     let tx = sign_resolved(&r, keys, opts)?;
@@ -158,6 +167,11 @@ pub(crate) fn finish(tx: &BtcTx, fee: u64) -> Signed {
     let mut wtxid = sha256(&sha256(&raw));
     wtxid.reverse();
     Signed { txid: tx.hash(), wtxid, weight, vsize: vsize_of(weight), fee, raw }
+}
+
+/// The indexes of the inputs whose key is watch-only (someone else signs).
+pub(crate) fn watch_only_inputs(r: &Resolved, keys: &dyn KeySource) -> Vec<usize> {
+    r.inputs.iter().enumerate().filter(|(_, i)| keys.is_watch_only(&i.key)).map(|(n, _)| n).collect()
 }
 
 /// Every input's key must be held and be the key the plan was made with.
