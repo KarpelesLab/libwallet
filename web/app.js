@@ -3238,6 +3238,10 @@ function confirmRemove() {
 const LEDGER_APPS = { ethereum: 'Ethereum', bitcoin: 'Bitcoin', solana: 'Solana', tron: 'Tron' };
 const LEDGER_DECIMALS = { ethereum: 18, bitcoin: 8, solana: 9 };
 const LEDGER_SYMBOL = { ethereum: 'ETH', bitcoin: 'BTC', solana: 'SOL' };
+// Symbol of a hardware account: a chain-pinned Bitcoin-family account
+// (Account.Chain) is shown under its own coin.
+const CHAIN_SYMBOL = { litecoin: 'LTC', dogecoin: 'DOGE', 'bitcoin-cash': 'BCH', bitcoin: 'BTC' };
+function accountSymbol(a) { return CHAIN_SYMBOL[a.Chain] || LEDGER_SYMBOL[a.Type] || a.Type; }
 const ledger = { wired: false, connected: false, busy: false, wallet: null, accounts: [], update: null, installed: null };
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
@@ -3434,7 +3438,7 @@ async function ledgerLoadCatalog() {
 function ledgerRenderAccounts() {
   $('#lgAccounts').innerHTML = ledger.accounts.map(a => `
     <div class="kv">
-      <span class="k">${esc(LEDGER_SYMBOL[a.Type] || a.Type)} · <span data-lg-bal="${esc(a.Id)}">…</span></span>
+      <span class="k">${esc(accountSymbol(a))} · <span data-lg-bal="${esc(a.Id)}">…</span></span>
       <span class="v">${esc(a.Address)} <button class="btn ghost sm" type="button" data-lg-verify="${esc(a.Id)}">Verify on device</button></span>
     </div>`).join('');
   $$('[data-lg-verify]').forEach(b => {
@@ -3707,7 +3711,7 @@ function qrRenderAccounts() {
   const list = qrAccountsOf(hardware.device);
   $('#qrAccounts').innerHTML = list.map(a => `
     <div class="kv">
-      <span class="k">${esc(LEDGER_SYMBOL[a.Type] || a.Type)} · <span data-qr-bal="${esc(a.Id)}">…</span></span>
+      <span class="k">${esc(accountSymbol(a))} · <span data-qr-bal="${esc(a.Id)}">…</span></span>
       <span class="v">${esc(a.Address)}</span>
     </div>`).join('');
   list.forEach(async a => {
@@ -3897,6 +3901,8 @@ async function hwSyncSession() {
   const accounts = {};
   for (const a of list) {
     const chain = HW_CHAIN[a.Type];
+    // A Litecoin/Dogecoin/BCH-pinned account is not the Bitcoin slot.
+    if (a.Type === 'bitcoin' && a.Chain && a.Chain !== 'bitcoin') continue;
     if (chain && !accounts[chain]) accounts[chain] = { id: a.Id, address: a.Address, type: a.Type, usb: !!a.usb };
   }
   session.hw = { device };
