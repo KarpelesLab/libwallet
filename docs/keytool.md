@@ -61,16 +61,28 @@ not open).
 
 `Type` is:
 
-- **`privateKey`** (default) {Key, Curve?, Encoding?, Format?, Password?}:
-  any format `Wallet:inspectPrivateKey` reads — hex (`0x` optional), WIF
-  (compressed or not, any network's version byte, Electrum `p2pkh:` /
-  `p2wpkh:` / `p2wpkh-p2sh:` prefixes), base58, base64 / base64url, a JSON byte
-  array, a Solana keypair (base58 or `id.json`), an Ethereum v3 keystore with
-  its `Password`. `Curve` (`secp256k1` / `ed25519`), `Encoding` and `Format`
-  (`seed` / `scalar`, ed25519) narrow the readings. When more than one is
-  left the reply is `{Keys: [], Ambiguous: true, Candidates: [{Curve, Format,
-  Encoding, KeyType, Addresses}]}` and nothing is imported; a keystore without
-  its password gives `{Keys: [], NeedsPassword: true, ClaimedAddress}`.
+- **`privateKey`** (default) {Key, Curve?, Encoding?, KeyType? | Format?,
+  Password?}: any format `Wallet:inspectPrivateKey` reads — hex (`0x`
+  optional), WIF (compressed or not, any network's version byte, Electrum
+  `p2pkh:` / `p2wpkh:` / `p2wpkh-p2sh:` prefixes), base58, base64 /
+  base64url, a JSON byte array, a Solana keypair (base58 or `id.json`), an
+  Ethereum v3 keystore with its `Password`. `Curve` (`secp256k1` /
+  `ed25519`), `Encoding` and `KeyType` (`seed` / `scalar`, ed25519) narrow
+  the readings. `Format: "seed"` / `"scalar"` is the older name for
+  `KeyType` and still works (`Format` and `KeyType` that disagree are
+  refused). When more than one reading is left the reply is `{Keys: [],
+  Ambiguous: true, Candidates: [{Curve, Format, Encoding, KeyType,
+  Addresses}]}` and nothing is imported; a keystore without its password
+  gives `{Keys: [], NeedsPassword: true, ClaimedAddress}`.
+
+  Mind the two meanings of `Format`: in a **candidate** it is the *input*
+  format (`hex`, `wif`, `base58`, `base64`, `json-array`, `solana-keypair`,
+  `keystore`) and the candidate's `KeyType` is its `seed` / `scalar`; in the
+  **request**, `Format` alone means `seed` / `scalar`. A request with a
+  `KeyType` may carry an input-format `Format` (`hex`, …), which then narrows
+  to readings of that input format, so a candidate's `Curve`, `Format`,
+  `Encoding` and `KeyType` can be sent back as they are to import that
+  reading. An input-format `Format` without `KeyType` is refused.
 - **`mnemonic`** {Mnemonic, Passphrase?, Path? | Paths?, Curve?, Index?}: a
   BIP-39 phrase (checksum checked). `Paths` entries are path strings or
   `{Path, Curve?, Label?}`; a path's curve defaults to `ed25519` under
@@ -177,8 +189,24 @@ sets `Chain` and `Kind`). `Message` is text, or hex / base64 per
   `Digest`, `DomainHash` and `MessageHash`.
 - `bitcoin`: the legacy signed message (`signmessage`) with a BIP-137 header
   for the address type: `p2pkh` (default), `p2pukh`, `p2wpkh`, `p2sh:p2wpkh`,
-  under the chain's magic (`Bitcoin Signed Message:\n`, Litecoin's, …).
-  Base64. Taproot addresses need `bip322`.
+  under the chain's magic, a compact recoverable signature, base64.
+  Taproot addresses need `bip322`. The magic per `Chain`:
+
+  | Chain | Magic | Source |
+  |---|---|---|
+  | `bitcoin`, `bitcoin-testnet`, `bitcoin-cash` | `Bitcoin Signed Message:\n` | Bitcoin Core `src/util/message.cpp`; Bitcoin Core's `signmessagewithprivkey` test vector |
+  | `litecoin` | `Litecoin Signed Message:\n` | Litecoin Core `src/util/message.cpp`; Litecoin Core's `signmessagewithprivkey` test vector |
+  | `dogecoin` | `Dogecoin Signed Message:\n` | Dogecoin Core `src/validation.cpp` (`strMessageMagic`) |
+  | `monacoin` | `Monacoin Signed Message:\n` | Monacoin Core `src/util/message.cpp` |
+  | `zcash` | `Zcash Signed Message:\n` | zcashd `src/main.cpp` (`strMessageMagic`); Zallet's `verifymessage` test vector |
+
+  Zcash: transparent P2PKH (`t1…`) addresses, as zcashd's `signmessage` /
+  `verifymessage`; the signature is the compact recoverable form with the
+  compressed-key header. Monacoin: Monacoin Core v0.20.2 shipped with
+  Bitcoin's magic by mistake (fixed in v0.20.3, commit 26badb2); a
+  signature from that release verifies as Bitcoin's, not Monacoin's.
+  Dogecoin and Monacoin signatures have no third-party known-answer test
+  here: only the digest's magic is checked against the sources above.
 - `bip322`: a BIP-322 *simple* signature (the serialized witness, base64) for
   a `p2wpkh` (default) or `p2tr` address.
 - `solana`: Ed25519 over the message bytes, base58 (Phantom's
@@ -188,12 +216,31 @@ Returns `{Scheme, Signature, Address, Key, Chain?, Kind?}`.
 
 ### `KeyTool:verifyMessage` {Scheme, Message, MessageEncoding?, Signature, Address, Chain?}
 
-No session needed. Returns `{Scheme, Valid, Address, Signer?}` (`Signer`: the
-EVM address the signature recovers to, for `evm` and `eip712`). BIP-322 verification runs Bitcoin
-Core's script rules, so any witness-only address (P2WPKH, P2TR, P2WSH)
-verifies. The Bitcoin-family chain is inferred from the address when `Chain`
-is omitted. A malformed signature or address is an error; a valid-looking
-signature by another key is `Valid: false`.
+No session needed. Returns `{Scheme, Valid, Address, Signer?, Chain?,
+Chains?}` (`Signer`: the EVM address the signature recovers to, for `evm`
+and `eip712`). BIP-322 verification runs Bitcoin Core's script rules, so
+any witness-only address (P2WPKH, P2TR, P2WSH) verifies. A malformed
+signature or address is an error; a valid-looking signature by another key
+is `Valid: false`.
+
+`bitcoin` scheme and the chain: with `Chain` given, the address must be an
+address of that chain (else an error) and only that chain's magic is
+tried. With no `Chain`, the address is read on every Bitcoin-family chain
+it is valid on, and each reading is checked with its own script and magic:
+`Valid` is true if any matches, `Chains` lists the chains that matched and
+`Chain` is the first of them (or, when none did, the first chain tried).
+Addresses valid on more than one chain:
+
+- `M…` (base58 version `0x32`): Monacoin P2PKH and Litecoin P2SH — a
+  different script and magic on each, so only the right one verifies;
+- `1…` / `3…` (`0x00` / `0x05`): Bitcoin and Bitcoin Cash legacy — the same
+  script and magic, so both are listed.
+
+Every other version KeyTool's chains use is unique to one of them
+(Litecoin `L…` 0x30, Dogecoin `D…` 0x1e and `9…`/`A…` 0x16, Monacoin `P…`
+0x37, testnet `m…`/`n…` 0x6f and `2…` 0xc4, Zcash's two-byte `t1…` /
+`t3…`). An address of a chain KeyTool doesn't list (regtest `bcrt1…`,
+Namecoin, Dash) is checked under Bitcoin's magic.
 
 ## Transactions
 

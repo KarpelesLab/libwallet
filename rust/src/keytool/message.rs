@@ -4,8 +4,12 @@
 //!   len ‖ message`, keccak), a 65-byte `r ‖ s ‖ v` signature (`v` 27/28) as
 //!   0x-hex.
 //! - `bitcoin`: the legacy `signmessage` scheme with BIP-137 headers, base64,
-//!   under the chain's magic (`Bitcoin Signed Message:\n`, Litecoin's, …).
-//!   P2PKH (compressed or not), P2WPKH and P2SH-P2WPKH addresses.
+//!   under the chain's magic (`Bitcoin Signed Message:\n`, Litecoin's,
+//!   Dogecoin's, Monacoin's, `Zcash Signed Message:\n`: see
+//!   [`crate::bitcoin::message_prefix`]). P2PKH (compressed or not), P2WPKH
+//!   and P2SH-P2WPKH addresses; Zcash transparent `t1…`. Verifying with no
+//!   chain tries every chain the address is valid on (an `M…` address is
+//!   Monacoin P2PKH or Litecoin P2SH).
 //! - `bip322`: BIP-322 "simple" signatures (the virtual `to_spend` /
 //!   `to_sign` transactions, the witness as base64) for P2WPKH and Taproot
 //!   P2TR addresses. Verification runs the full script interpreter, so any

@@ -458,7 +458,9 @@ fn sign_message(params: &Value) -> ApiResult {
 
 /// `KeyTool:verifyMessage` {Scheme, Message, MessageEncoding?, Signature,
 /// Address, Chain?} — no session needed. Returns `{Scheme, Valid, Address,
-/// Signer? (evm)}`.
+/// Signer? (evm), Chain?, Chains? (bitcoin: the chains whose reading of the
+/// address verified; with no Chain every chain the address is valid on is
+/// tried)}`.
 fn verify_message(params: &Value) -> ApiResult {
     let scheme = scheme(params)?;
     let msg = message_bytes(params)?;
