@@ -108,19 +108,9 @@ function isFramed() {
   try { return window.top !== window.self; } catch { return true; }
 }
 
-if (isFramed()) {
-  const msg = document.createElement('p');
-  msg.textContent = 'For your security, this wallet cannot run inside a frame. ';
-  const open = document.createElement('a');
-  open.href = location.href;
-  open.target = '_blank';
-  open.rel = 'noopener noreferrer';
-  open.textContent = 'Open it in its own tab.';
-  msg.append(open);
-  document.body.replaceChildren(msg);
-} else {
-  boot();
-}
+// The frame check and boot() run at the very end of this file: boot() wires
+// everything synchronously, and the module-level state it touches (autoLock,
+// unlockThrottle, …) must be initialised first.
 
 async function boot() {
   wireStaticEvents();
@@ -4010,4 +4000,22 @@ async function openReceive(chain) {
     const { codes } = await backendRequest('Airgap:qr', 'POST', { Text: addr, Ecc: 'M' });
     if ($('#rcCanvas')) qrDraw($('#rcCanvas'), codes[0]);
   } catch { $('#rcCanvas')?.remove(); }
+}
+
+// ============================================================================
+// Start (last, once every module-level binding above is initialised)
+// ============================================================================
+
+if (isFramed()) {
+  const msg = document.createElement('p');
+  msg.textContent = 'For your security, this wallet cannot run inside a frame. ';
+  const open = document.createElement('a');
+  open.href = location.href;
+  open.target = '_blank';
+  open.rel = 'noopener noreferrer';
+  open.textContent = 'Open it in its own tab.';
+  msg.append(open);
+  document.body.replaceChildren(msg);
+} else {
+  boot();
 }
