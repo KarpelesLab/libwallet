@@ -1,6 +1,7 @@
 import '../client/transport.dart';
 import '../models/curated_token.dart';
 import '../models/token.dart';
+import '../models/token_allowance.dart';
 
 /// Token CRUD and discovery.
 class TokenApi {
@@ -12,8 +13,8 @@ class TokenApi {
   Future<List<Token>> list({String? search}) async {
     final params = <String, dynamic>{};
     if (search != null) params['search'] = search;
-    final data = await _conn.request(
-        'Token', 'GET', params.isNotEmpty ? params : null);
+    final data =
+        await _conn.request('Token', 'GET', params.isNotEmpty ? params : null);
     if (data == null) return [];
     return (data as List)
         .map((e) => Token.fromJson(e as Map<String, dynamic>))
@@ -115,4 +116,82 @@ class TokenApi {
         .map((e) => CuratedToken.fromJson(e as Map<String, dynamic>))
         .toList();
   }
+
+  /// Lists the approvals [account] (an EVM account id; or [address] for any
+  /// owner) has granted on [network] (a network id or `"evm.<chainId>"`; or
+  /// [chainId]) that are still in force: ERC-20 allowances, ERC-721 / ERC-1155
+  /// approvalForAll and Uniswap Permit2 sub-allowances.
+  ///
+  /// Candidates come from the owner's `Approval` / `ApprovalForAll` logs
+  /// (chunked `eth_getLogs`), then each is read live. libwallet keeps a
+  /// per-account cursor: the first call scans the latest [maxBlocks] blocks
+  /// (default 2,000,000), later calls only the new ones. To reach older
+  /// history pass [fromBlock] (e.g. 0) and continue from
+  /// `scan.nextFromBlock` while `scan.complete` is false. [spenders] adds
+  /// spenders to check on every token seen; [chunkSize] is the first log
+  /// range (default 50,000, halved when the node refuses it).
+  ///
+  /// Privacy: the log query names the owner's address to the RPC node.
+  Future<TokenAllowances> allowances({
+    String? account,
+    String? address,
+    String? network,
+    int? chainId,
+    int? fromBlock,
+    int? maxBlocks,
+    int? chunkSize,
+    List<String>? spenders,
+    String? rpc,
+  }) async {
+    final data = await _conn.request('Token:allowances', 'POST', {
+      if (account != null) 'Account': account,
+      if (address != null) 'Address': address,
+      if (network != null) 'Network': network,
+      if (chainId != null) 'ChainId': chainId,
+      if (fromBlock != null) 'FromBlock': fromBlock,
+      if (maxBlocks != null) 'MaxBlocks': maxBlocks,
+      if (chunkSize != null) 'ChunkSize': chunkSize,
+      if (spenders != null) 'Spenders': spenders,
+      if (rpc != null) 'RPC': rpc,
+    });
+    return TokenAllowances.fromJson(data as Map<String, dynamic>);
+  }
+
+  /// Builds (does not sign) the transaction revoking one approval:
+  /// `approve(spender, 0)`, `setApprovalForAll(spender, false)` or Permit2
+  /// `approve(token, spender, 0, 0)`. Sign and send
+  /// [RevokeTransaction.transaction] with `Transaction:signAndSend` or
+  /// `Account:signAndSendTransaction`.
+  Future<RevokeTransaction> buildRevoke({
+    required String account,
+    required String token,
+    required String spender,
+    required TokenAllowanceKind kind,
+    String? network,
+    int? chainId,
+  }) async {
+    final data = await _conn.request('Token:buildRevoke', 'POST', {
+      'Account': account,
+      'Token': token,
+      'Spender': spender,
+      'Kind': kind.wire,
+      if (network != null) 'Network': network,
+      if (chainId != null) 'ChainId': chainId,
+    });
+    return RevokeTransaction.fromJson(data as Map<String, dynamic>);
+  }
+
+  /// Convenience: [buildRevoke] for an entry of [allowances].
+  Future<RevokeTransaction> buildRevokeFor(
+    String account,
+    TokenAllowance allowance, {
+    String? network,
+  }) =>
+      buildRevoke(
+        account: account,
+        token: allowance.token,
+        spender: allowance.spender,
+        kind: allowance.kind,
+        network: network,
+      );
 }

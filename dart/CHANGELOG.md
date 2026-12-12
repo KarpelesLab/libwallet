@@ -59,6 +59,20 @@
   primary domain of a Solana address, only when it resolves back to the
   same address; a reverse record that does not is reported as
   `unverified` without its name.
+- **Token approvals (`tokens.allowances`, `tokens.buildRevoke`).** Lists the
+  approvals an EVM account (or any address) still has in force: ERC-20
+  allowances, ERC-721 / ERC-1155 approvalForAll and Uniswap Permit2
+  sub-allowances, each read live from the chain, with the spender's
+  registry label and an `unlimited` flag (`TokenAllowances`,
+  `TokenAllowance`, `TokenAllowanceKind`). Candidates come from the owner's
+  approval logs, scanned in chunks that shrink when the node refuses a
+  range; a per-account cursor makes later calls scan only new blocks (the
+  first covers the latest 2,000,000; pass `fromBlock` for older history).
+  `buildRevoke` returns the unsigned revoke (`approve(spender, 0)`,
+  `setApprovalForAll(operator, false)` or Permit2 `approve(token, spender,
+  0, 0)`) as a `RevokeTransaction` whose `transaction` goes to the usual
+  sign-and-send call. Also in the browser build. The log scan tells the RPC
+  node which address you are asking about. Covers WSR-PERM-005.
 - **Docs: Wallet Security Framework.** New
   `docs/wallet-security-framework.md` maps every Coinspect Wallet Security
   Framework control (WSC) and Wallet Security Ranking / Benchmark check
