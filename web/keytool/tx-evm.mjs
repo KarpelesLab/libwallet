@@ -379,8 +379,7 @@ function buildSetCode() {
   // a confirmation stands for what was shown: any change clears it
   for (const c of [ui.authKey, ui.authMode, ui.delegate, ui.anyChain.box, ui.chain, ui.chainId]) {
     c.addEventListener(c.tagName === 'SELECT' || c.type === 'checkbox' ? 'change' : 'input', () => {
-      ui.confirmDelegation.box.checked = false;
-      ui.confirmAnyChain.box.checked = false;
+      clearConfirmations();
       authChanged();
     });
   }
@@ -400,6 +399,13 @@ function refreshAuthKeys() {
   setOptions(ui.authKey, keys.length ? keys.map(k => [k.Id, `${keyName(k)} · ${k.Addresses?.evm || ''}`]) : [['', 'No secp256k1 key with its secret']]);
   if (keys.some(k => k.Id === prev)) ui.authKey.value = prev;
   else if (keys.some(k => k.Id === ui.key.value)) ui.authKey.value = ui.key.value;
+  // The account shown changed under a ticked confirmation (its key removed): untick.
+  if (ui.authKey.value !== prev) clearConfirmations();
+}
+
+function clearConfirmations() {
+  ui.confirmDelegation.box.checked = false;
+  ui.confirmAnyChain.box.checked = false;
 }
 
 function authChanged() {
