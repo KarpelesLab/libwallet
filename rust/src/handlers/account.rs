@@ -173,7 +173,7 @@ fn sign_tx_evm(env: &Env, account: &crate::models::account::Account, params: &Va
         .ok_or_else(|| ApiError::new(400, "Transaction required"))?;
     // This path signs an access list (EIP-2930) as given: a legacy-priced
     // transaction carrying one becomes type 1.
-    let access_list = super::transaction::evm_access_list(tx)?;
+    let access_list = evm_access_list(tx)?;
     let req = evm_request_fields(tx)?;
 
     let unlock = unlock_keys(params);
@@ -195,10 +195,16 @@ fn sign_tx_evm(env: &Env, account: &crate::models::account::Account, params: &Va
 /// that build from this do not sign one. (The MPC path, `sign_tx_evm`,
 /// carries it.)
 pub(crate) fn evm_request_from_tx(tx: &Value) -> Result<crate::evm::EvmTxRequest, ApiError> {
-    if !super::transaction::evm_access_list(tx)?.is_empty() {
+    if !evm_access_list(tx)?.is_empty() {
         return Err(ApiError::new(400, "accessList is not supported when signing on this path; send the transaction without one"));
     }
     evm_request_fields(tx)
+}
+
+/// The transaction's EVM `accessList`, checked (crate::evm::parse_access_list):
+/// empty when absent. A malformed one is refused (400), not ignored.
+pub(crate) fn evm_access_list(tx: &Value) -> Result<Vec<crate::evm::AccessListItem>, ApiError> {
+    crate::evm::parse_access_list(tx.get("accessList")).map_err(|e| ApiError::new(400, e))
 }
 
 /// [`evm_request_from_tx`] without the access-list check, for a caller that

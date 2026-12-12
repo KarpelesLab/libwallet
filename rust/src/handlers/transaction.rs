@@ -271,7 +271,7 @@ pub fn sign_and_send(env: &Env, params: &Value) -> ApiResult {
 
     // An EVM access list (EIP-2930) is carried into what is signed, never
     // dropped: checked here, before any node or key is touched.
-    let access_list = evm_access_list(tx)?;
+    let access_list = super::account::evm_access_list(tx)?;
     if !access_list.is_empty() && net.kind != "evm" {
         return Err(ApiError::new(400, format!("accessList is an EVM field; a {} transaction has none", net.kind)));
     }
@@ -409,12 +409,6 @@ pub fn sign_and_send(env: &Env, params: &Value) -> ApiResult {
 /// signing routes build transactions without one.
 pub(crate) const HARDWARE_ACCESS_LIST_REFUSED: &str =
     "an EVM access list (accessList) cannot be signed by a hardware wallet account here; send the transaction without one";
-
-/// The transaction's EVM `accessList`, checked (crate::evm::parse_access_list):
-/// empty when absent. A malformed one is refused (400), not ignored.
-pub(crate) fn evm_access_list(tx: &Value) -> Result<Vec<crate::evm::AccessListItem>, ApiError> {
-    crate::evm::parse_access_list(tx.get("accessList")).map_err(|e| ApiError::new(400, e))
-}
 
 /// `Transaction:signAndSend` for a hardware wallet's account: the same
 /// high-level tx, turned into what the device signs — the EVM call
