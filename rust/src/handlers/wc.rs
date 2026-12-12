@@ -397,6 +397,11 @@ fn peer_error(e: &ApiError) -> (i64, String) {
     }
 }
 
+#[cfg(test)]
+pub(super) fn peer_error_for_test(e: &ApiError) -> (i64, String) {
+    peer_error(e)
+}
+
 /// Approval-queue hook: a request raised for a `wc:<topic>` origin gets the
 /// dApp's self-reported metadata as `Value.claimedPeer`
 /// (`{name, url, icons, verified: false, note}`), for the prompt to show as

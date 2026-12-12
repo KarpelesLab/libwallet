@@ -784,6 +784,10 @@ fn sign_typed_data(env: &Env, host: &str, method: &str, q_params: &[Value]) -> A
 /// broadcast tx hash (the approval arm builds/signs/broadcasts + persists).
 fn eth_send_transaction(env: &Env, host: &str, q_params: &[Value]) -> ApiResult {
     let raw_tx = q_params.first().and_then(Value::as_object).ok_or_else(|| ApiError::new(400, "eth_sendTransaction requires a transaction object"))?;
+    // Refused before anything else: a transaction this wallet would sign
+    // as another one (the fields below are not carried over) must not
+    // reach a prompt.
+    refuse_unsupported_tx_shape(raw_tx)?;
     let from = raw_tx.get("from").and_then(Value::as_str).unwrap_or("").to_string();
 
     // Authorization: `from` must be a connected EVM address for this origin.
@@ -861,6 +865,53 @@ fn eth_send_transaction(env: &Env, host: &str, q_params: &[Value]) -> ApiResult 
     };
     let out = run_enriched(env, req)?;
     out.result.ok_or_else(|| ApiError::new(500, "transaction approval produced no result"))
+}
+
+/// Refuse (EIP-1193 4200) a dApp transaction of a type this wallet does not
+/// sign: the request is normalised field by field below, so an EIP-7702
+/// `authorizationList` or the EIP-4844 blob fields would otherwise be
+/// dropped silently and a different transaction signed. EIP-7702 is also
+/// a known drain vector: one signature delegates the whole account to the
+/// dApp's chosen contract code, so a dApp never gets to ask for it. Types
+/// 0 to 2 (and none) pass; anything else is refused too, rather than
+/// signed as type 2.
+fn refuse_unsupported_tx_shape(raw_tx: &serde_json::Map<String, Value>) -> Result<(), ApiError> {
+    let present = |k: &str| match raw_tx.get(k) {
+        None | Some(Value::Null) => false,
+        Some(Value::Array(a)) => !a.is_empty(),
+        Some(_) => true,
+    };
+    let unsupported = |m: String| Err(ApiError::new(4200, m));
+    if present("authorizationList") {
+        return unsupported(
+            "eth_sendTransaction: EIP-7702 authorizations (authorizationList) are not supported: this wallet does not let a dApp delegate an account to contract code"
+                .into(),
+        );
+    }
+    for k in ["blobVersionedHashes", "maxFeePerBlobGas", "blobs", "sidecar", "commitments", "proofs"] {
+        if present(k) {
+            return unsupported(format!("eth_sendTransaction: EIP-4844 blob transactions ({k}) are not supported"));
+        }
+    }
+    let Some(t) = raw_tx.get("type").filter(|t| !t.is_null()) else { return Ok(()) };
+    let kind = match t {
+        Value::Number(n) => n.as_u64(),
+        Value::String(s) => match s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+            Some(h) if !h.is_empty() && h.len() <= 16 => u64::from_str_radix(h, 16).ok(),
+            _ => None,
+        },
+        _ => None,
+    };
+    match kind {
+        Some(0..=2) => Ok(()),
+        Some(3) => unsupported("eth_sendTransaction: EIP-4844 blob transactions (type 0x3) are not supported".into()),
+        Some(4) => unsupported(
+            "eth_sendTransaction: EIP-7702 set-code transactions (type 0x4) are not supported: this wallet does not let a dApp delegate an account to contract code"
+                .into(),
+        ),
+        Some(k) => unsupported(format!("eth_sendTransaction: transaction type {k:#x} is not supported")),
+        None => Err(ApiError::new(-32602, format!("eth_sendTransaction: type {t} is not a hex quantity"))),
+    }
 }
 
 /// Convert a 0x-hex quantity to a decimal string.
@@ -1360,6 +1411,66 @@ mod tests {
         with_pending_request(env, body, |r| {
             assert_eq!(r.transaction.as_ref().unwrap()["data"], "0xAB");
         });
+    }
+
+    /// A dApp's EIP-7702 (set code) or EIP-4844 (blob) transaction, or one
+    /// of an unknown type, is refused with 4200 before any prompt: its
+    /// fields would otherwise be dropped and another transaction signed,
+    /// and a dApp-requested delegation hands the account to its code.
+    #[test]
+    fn eth_send_transaction_refuses_set_code_blob_and_unknown_types() {
+        let (env, host, addr) = connected_env();
+        let send = |extra: Value| {
+            let mut tx = json!({ "from": addr, "to": "0x2222222222222222222222222222222222222222", "value": "0x1" });
+            for (k, v) in extra.as_object().unwrap() {
+                tx[k] = v.clone();
+            }
+            request(&env, &json!({ "origin": host, "query": { "method": "eth_sendTransaction", "params": [tx] } }))
+        };
+        let auth = json!([{ "chainId": "0x1", "address": "0x69e6bd1c4082403fc7917a61f6216552fc1a541d", "nonce": "0x0",
+                            "yParity": "0x1", "r": "0x1", "s": "0x1" }]);
+        for (extra, what) in [
+            (json!({ "type": "0x4", "authorizationList": auth }), "EIP-7702"),
+            (json!({ "authorizationList": auth }), "EIP-7702"),
+            (json!({ "type": "0x4" }), "EIP-7702"),
+            (json!({ "type": 4 }), "EIP-7702"),
+            (json!({ "type": "0x2", "authorizationList": auth }), "EIP-7702"),
+            (json!({ "authorizationList": { "chainId": 1 } }), "EIP-7702"),
+            (json!({ "type": "0x3", "blobVersionedHashes": ["0x01aa"], "maxFeePerBlobGas": "0x1" }), "EIP-4844"),
+            (json!({ "blobVersionedHashes": ["0x01aa"] }), "EIP-4844"),
+            (json!({ "maxFeePerBlobGas": "0x1" }), "EIP-4844"),
+            (json!({ "blobs": ["0x00"] }), "EIP-4844"),
+            (json!({ "type": "0x03" }), "EIP-4844"),
+            (json!({ "type": "0x71" }), "type 0x71"),
+            (json!({ "type": "0x7e" }), "type 0x7e"),
+        ] {
+            let err = send(extra.clone()).unwrap_err();
+            assert_eq!(err.code, 4200, "{extra}: {}", err.message);
+            assert!(err.message.contains(what), "{extra}: {}", err.message);
+        }
+        let err = send(json!({ "type": "eip7702" })).unwrap_err();
+        assert_eq!(err.code, -32602, "{}", err.message);
+        assert!(crate::models::request::list(&env).unwrap().is_empty(), "no approval may be raised");
+        // Over WalletConnect, 4200 reaches the peer as is.
+        assert_eq!(super::super::wc::peer_error_for_test(&ApiError::new(4200, "x")).0, 4200);
+
+        // Types 0 to 2, an empty list and nulls are left alone.
+        for extra in [json!({ "type": "0x2" }), json!({ "type": "0x0" }), json!({ "type": 1 }), json!({ "authorizationList": [] }),
+                      json!({ "blobVersionedHashes": null, "maxFeePerBlobGas": null, "type": null })] {
+            assert_eq!(refuse_unsupported_tx_shape(extra.as_object().unwrap()).map_err(|e| e.message), Ok(()), "{extra}");
+        }
+    }
+
+    /// The methods that would sign an EIP-7702 authorization or bundle calls
+    /// for a smart account are refused (4200) and never relayed.
+    #[test]
+    fn authorization_signing_methods_are_refused() {
+        for m in ["eth_signAuthorization", "wallet_signAuthorization", "wallet_sendCalls", "wallet_prepareCalls", "wallet_grantPermissions", "eth_signTransaction"] {
+            assert!(passthrough_denied(m), "{m}");
+        }
+        let (env, host, _) = connected_env();
+        let err = request(&env, &json!({ "origin": host, "query": { "method": "wallet_signAuthorization", "params": [{}] } })).unwrap_err();
+        assert_eq!(err.code, 4200, "{}", err.message);
     }
 
     fn typed_data(chain_id: Option<Value>) -> Value {
