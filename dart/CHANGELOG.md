@@ -19,6 +19,15 @@
   wallet's sends and the KeyTool alike. A Dogecoin or Litecoin send that
   used to make a small change output now pays it as fee.
 
+- **(new) WalletConnect reconnects to the relay by itself.** When the
+  relay drops the connection, libwallet dials again with jittered
+  exponential backoff (0.5–1 s, doubling, capped at 30–60 s), signs a
+  fresh auth token each time and resubscribes every active session and
+  pending pairing; the host no longer calls `stop()` / `start()`.
+  `stop()` cancels a reconnection in progress. The new
+  `client.walletConnectConnection` stream (`WcConnectionStatus`:
+  `state` connected / reconnecting / stopped, `attempt`, `delay`) carries
+  the `wc:connection` events for a status banner.
 - **(change) `mpurse_sendAsset` is refused with EIP-1193 4200.** It used
   to compose the send through a Counterparty server and raise a
   `TransactionSignRequest` that could never be approved ("unknown

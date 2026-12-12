@@ -276,6 +276,16 @@ class LibwalletClient {
       .where((e) => e.event == 'wc_session_request')
       .map((e) => WcSessionRequest.fromJson(e.data));
 
+  /// Stream of WalletConnect relay connection changes (`wc:connection`
+  /// events): `connected` after `walletConnect.start()` and after each
+  /// reconnect, `reconnecting` (with the attempt number and the backoff
+  /// delay) when the relay dropped the connection and libwallet is about to
+  /// dial again, `stopped` after `walletConnect.stop()`. libwallet
+  /// reconnects by itself; this is for showing the state to the user.
+  Stream<WcConnectionStatus> get walletConnectConnection => events
+      .where((e) => e.event == 'wc:connection')
+      .map((e) => WcConnectionStatus.fromJson(e.data));
+
   /// Stream of online/offline status events.
   Stream<OnlineStatusEvent> get onlineStatusEvents =>
       events.where((e) => e is OnlineStatusEvent).cast<OnlineStatusEvent>();

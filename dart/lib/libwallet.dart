@@ -133,7 +133,13 @@ export 'src/models/swap_quote.dart'
 export 'src/models/unsigned_transaction.dart' show UnsignedTransaction;
 export 'src/models/address_validation.dart' show AddressValidation;
 export 'src/models/wc_session.dart'
-    show WcClaimedPeer, WcSession, WcSessionProposal, WcSessionRequest;
+    show
+        WcClaimedPeer,
+        WcConnectionState,
+        WcConnectionStatus,
+        WcSession,
+        WcSessionProposal,
+        WcSessionRequest;
 export 'src/api/ledger_api.dart'
     show
         LedgerApi,

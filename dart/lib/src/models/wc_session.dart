@@ -165,6 +165,59 @@ class WcSessionRequest {
       );
 }
 
+/// The state of the WalletConnect relay connection, from a
+/// `wc:connection` event (`client.walletConnectConnection`).
+enum WcConnectionState {
+  /// Connected: after `start()` and after each successful reconnect.
+  connected,
+
+  /// The relay dropped the connection; libwallet waits
+  /// [WcConnectionStatus.delay] and dials again (with a fresh auth token,
+  /// resubscribing every session).
+  reconnecting,
+
+  /// `stop()` was called (any reconnection in progress was cancelled).
+  stopped,
+
+  /// A state this version does not know.
+  unknown,
+}
+
+/// A `wc:connection` event: where the relay connection stands.
+class WcConnectionStatus {
+  final WcConnectionState state;
+
+  /// Connection attempts since the connection was last stable (up 30 s or
+  /// more): 0 on `start()` and `stop()`, 1 for the first reconnect after a
+  /// drop, rising while the relay stays unreachable. On `connected`, the
+  /// attempt that succeeded.
+  final int attempt;
+
+  /// How long libwallet waits before this attempt (`reconnecting` only):
+  /// jittered exponential backoff from 0.5–1 s, doubling, capped at 30–60 s.
+  final Duration? delay;
+
+  const WcConnectionStatus({
+    required this.state,
+    required this.attempt,
+    this.delay,
+  });
+
+  factory WcConnectionStatus.fromJson(Map<String, dynamic> json) {
+    final ms = (json['delayMs'] as num?)?.toInt();
+    return WcConnectionStatus(
+      state: switch (json['state']) {
+        'connected' => WcConnectionState.connected,
+        'reconnecting' => WcConnectionState.reconnecting,
+        'stopped' => WcConnectionState.stopped,
+        _ => WcConnectionState.unknown,
+      },
+      attempt: (json['attempt'] as num?)?.toInt() ?? 0,
+      delay: ms == null ? null : Duration(milliseconds: ms),
+    );
+  }
+}
+
 /// The self-reported identity of a WalletConnect dApp, attached to the
 /// approval prompts its requests raise (`PendingRequest.claimedPeer`).
 ///

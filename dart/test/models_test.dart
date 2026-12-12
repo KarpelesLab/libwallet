@@ -849,4 +849,22 @@ void main() {
       expect(c.warnings.single.isBlocking, isTrue);
     });
   });
+
+  group('WcConnectionStatus', () {
+    test('parses the wc:connection states', () {
+      final r = WcConnectionStatus.fromJson(
+          {'state': 'reconnecting', 'attempt': 2, 'delayMs': 1500});
+      expect(r.state, WcConnectionState.reconnecting);
+      expect(r.attempt, 2);
+      expect(r.delay, const Duration(milliseconds: 1500));
+
+      final c = WcConnectionStatus.fromJson({'state': 'connected', 'attempt': 0});
+      expect(c.state, WcConnectionState.connected);
+      expect(c.delay, isNull);
+      expect(WcConnectionStatus.fromJson({'state': 'stopped'}).state,
+          WcConnectionState.stopped);
+      expect(WcConnectionStatus.fromJson({'state': 'later'}).state,
+          WcConnectionState.unknown);
+    });
+  });
 }

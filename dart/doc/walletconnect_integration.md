@@ -59,6 +59,54 @@ await client.walletConnect.start(projectId: '', relayUrl: 'ws://127.0.0.1:5555')
 Only the native builds have a relay connection. The web wallet (wasm)
 has no WalletConnect support.
 
+### Connection drops
+
+When the relay drops the connection (relay restart, network change,
+the phone going to sleep), libwallet reconnects by itself; the host
+does not call `stop()` / `start()`. On each new connection it signs a
+fresh auth token (same client id, new `sub`, within the token's
+lifetime) and resubscribes every active session and every pairing
+still waiting for its proposal. Proposals and requests already received
+stay answerable.
+
+Attempts are spaced by jittered exponential backoff: 0.5–1 s before the
+first, doubling each time, capped at 30–60 s. They go on until one
+succeeds or `stop()` is called; `stop()` cancels a pending or in-flight
+attempt at once. A connection that stays up 30 s resets the count.
+
+libwallet notices a drop when the relay closes the socket or a read or
+write fails. A connection that silently stops carrying traffic (no
+close, no error) is not detected yet; a host that sees no relay traffic
+for a long time can still `stop()` / `start()`.
+
+The state arrives as `wc:connection` events, as
+`client.walletConnectConnection`:
+
+```dart
+client.walletConnectConnection.listen((s) {
+  switch (s.state) {
+    case WcConnectionState.connected:
+      hideBanner();
+    case WcConnectionState.reconnecting:
+      // s.attempt: 1, 2, …; s.delay: wait before this attempt.
+      showBanner('WalletConnect offline, retrying (attempt ${s.attempt})');
+    case WcConnectionState.stopped:
+    case WcConnectionState.unknown:
+      hideBanner();
+  }
+});
+```
+
+| `state` | `attempt` | `delayMs` | When |
+|---|---|---|---|
+| `connected` | 0 | — | `start()` succeeded |
+| `reconnecting` | 1, 2, … | backoff before this attempt | the relay dropped the connection, or the previous attempt failed |
+| `connected` | the attempt that succeeded | — | reconnected and resubscribed |
+| `stopped` | 0 | — | `stop()` (or the client was destroyed) |
+
+Messages a dApp publishes while the wallet is offline are kept by the
+relay for their TTL and delivered once the topic is resubscribed.
+
 ## Step 2 — pair
 
 When the user scans a QR code or pastes a `wc:TOPIC@2?...` URI:
@@ -203,7 +251,7 @@ that lists both WebView sites and `wc:` sessions.
 | `ProjectId required for the public relay` | No projectId passed; register at cloud.walletconnect.com |
 | `ws handshake: HTTP error: 401 Unauthorized` | The relay refused the projectId or token: check the projectId (and any allow-list on it in WalletConnect Cloud) |
 | `relay TLS …: UnknownIssuer` / `BadCertificate` | The relay's certificate does not chain to a trusted root or does not name the relay's host (a TLS-intercepting proxy does this). libwallet will not connect |
-| dApp QR shows "trying to connect" forever | Wallet and dApp are on different relays, or the wallet's relay connection dropped; restart with `stop()` / `start()` |
+| dApp QR shows "trying to connect" forever | Wallet and dApp are on different relays, or the wallet is offline: `walletConnectConnection` reports `reconnecting` until the relay is reachable again |
 | Proposals arrive but session never settles | dApp rejected your accounts — inspect the `requiredNamespaces` field and make sure your CAIP-10 accounts match every `eip155:*` / `solana:*` chain the dApp asked for |
 | `unknown topic` on `respond` | Session expired (7-day default) or was disconnected — fetch with `sessions()` to confirm |
 | `handle` fails with 4100 | The session is no longer active, or its `wc:` connection was revoked |

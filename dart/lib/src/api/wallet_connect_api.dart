@@ -54,6 +54,11 @@ class WalletConnectApi {
   /// [rotateClientId] to replace the key first; messages the relay held
   /// for the old id are then lost.
   ///
+  /// If the relay drops the connection, libwallet reconnects by itself
+  /// with jittered exponential backoff (about 1 s, doubling, capped near a
+  /// minute), signing a fresh auth token and resubscribing every session
+  /// on each new connection. `client.walletConnectConnection` reports it.
+  ///
   /// Returns the relay client id (a `did:key`), or null when the connection
   /// is unauthenticated. A second call after a successful start returns an
   /// error. Native only: the web build has no WalletConnect relay.
@@ -70,7 +75,8 @@ class WalletConnectApi {
     return data is Map ? data['clientId'] as String? : null;
   }
 
-  /// Close the relay connection. In-flight proposals/requests are dropped.
+  /// Close the relay connection. In-flight proposals/requests are dropped,
+  /// and a reconnection in progress is cancelled.
   Future<void> stop() async {
     await _conn.request('WalletConnect:stop', 'POST');
   }
