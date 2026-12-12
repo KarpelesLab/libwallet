@@ -1,6 +1,9 @@
 //! Name resolution endpoints (ENS / SNS).
 //!
-//! - `Name:resolve` {Name, RPC} -> {name, address}.
+//! - `Names:resolve` (alias `Name:resolve`) {Name, RPC?} -> {name, address}:
+//!   ENS for `.eth` and other names, SNS for `.sol`. Without `RPC` the stored
+//!   `evm.1` (ENS) / `solana.mainnet` (SNS) network is used, as for
+//!   `Names:reverse`.
 //! - `Names:reverse` {Address, Chain?, RPC?} -> {address, chain, name, status}:
 //!   the primary name of an address, VERIFIED by resolving it forward to the
 //!   same address. `status` is `verified` (then `name` is set), `none` (no
@@ -15,29 +18,35 @@ use crate::Env;
 
 use super::{ApiError, ApiResult};
 
-pub fn resolve(_env: &Env, params: &Value) -> ApiResult {
+pub fn resolve(env: &Env, params: &Value) -> ApiResult {
     let name = params
         .get("Name")
         .and_then(Value::as_str)
         .ok_or_else(|| ApiError::new(400, "Name required"))?;
-    let rpc = params
-        .get("RPC")
-        .and_then(Value::as_str)
-        .ok_or_else(|| ApiError::new(400, "RPC endpoint required"))?;
-    // The endpoint is a request parameter: hold it to the same rules as a
-    // stored network RPC (https, or http for localhost only; no internal hosts).
-    crate::models::network::validate_rpc_url(rpc).map_err(|e| ApiError::new(400, e.to_string()))?;
+    let sns = name.trim().to_lowercase().ends_with(".sol");
     // `name` in the reply is the name as it was actually resolved (trimmed,
-    // lowercased and normalized), so the UI shows what was looked up.
-    let (name, address) = if name.trim().to_lowercase().ends_with(".sol") {
-        let name = crate::names::normalize_sns_name(name).map_err(|e| ApiError::new(400, e.to_string()))?;
-        let address = crate::names::resolve_sns(rpc, &name).map_err(ApiError::internal)?;
-        (name, address)
-    } else {
-        let name = crate::names::normalize_ens_name(name).map_err(|e| ApiError::new(400, e.to_string()))?;
-        let address = crate::names::resolve_ens(rpc, &name).map_err(ApiError::internal)?;
-        (name, address)
+    // lowercased and normalized), so the UI shows what was looked up. It is
+    // normalized before any endpoint is resolved or contacted.
+    let name = if sns { crate::names::normalize_sns_name(name) } else { crate::names::normalize_ens_name(name) }
+        .map_err(|e| ApiError::new(400, e.to_string()))?;
+    let rpc = match params.get("RPC") {
+        // The endpoint is a request parameter: hold it to the same rules as a
+        // stored network RPC (https, or http for localhost only; no internal
+        // hosts). An explicit but empty or non-string `RPC` is refused too.
+        Some(v) => {
+            let url = v.as_str().ok_or_else(|| ApiError::new(400, "RPC must be a URL"))?;
+            crate::models::network::validate_rpc_url(url).map_err(|e| ApiError::new(400, e.to_string()))?;
+            url.to_owned()
+        }
+        // ENS lives on Ethereum mainnet and SNS on Solana mainnet, whatever
+        // network is current: the stored network's RPC, as `Names:reverse`.
+        None => {
+            let (kind, network) = if sns { ("solana", "solana.mainnet") } else { ("evm", "evm.1") };
+            super::resolve_rpc_for_kind(env, &serde_json::json!({ "Network": super::network_ref(env, network) }), kind)?
+        }
     };
+    let address = if sns { crate::names::resolve_sns(&rpc, &name) } else { crate::names::resolve_ens(&rpc, &name) }
+        .map_err(ApiError::internal)?;
     Ok(serde_json::json!({ "name": name, "address": address }))
 }
 
@@ -128,6 +137,28 @@ mod tests {
             let err = resolve(&env, &json!({ "Name": "foo.eth", "RPC": rpc })).unwrap_err();
             assert_eq!(err.code, 400, "{rpc}: {}", err.message);
         }
+    }
+
+    #[test]
+    fn resolve_without_rpc_uses_the_stored_mainnet_network() {
+        let env = Env::init_memory().unwrap();
+        crate::models::network::init(&env).unwrap();
+        let word = |tail: &str| format!(r#"{{"jsonrpc":"2.0","id":1,"result":"0x{}{tail}"}}"#, "0".repeat(24));
+        let url = mock_multi(vec![word(&"1".repeat(40)), word("000000000000000000000000000000000000dead")]);
+        // Ethereum mainnet's RPC is the mock; the current network (Polygon
+        // here) does not matter, ENS lives on mainnet.
+        crate::models::network::update(&env, &crate::models::network::network_id_for("evm", "1"), &json!({ "RPC": url })).unwrap();
+        env.set_current("network", &crate::models::network::network_id_for("evm", "137")).unwrap();
+        let out = resolve(&env, &json!({ "Name": "foo.eth" })).unwrap();
+        assert_eq!(out["name"], "foo.eth");
+        assert_eq!(out["address"], "0x000000000000000000000000000000000000dead");
+
+        // An explicit RPC still wins over the stored one.
+        let other = mock_multi(vec![word(&"1".repeat(40)), word("000000000000000000000000000000000000beef")]);
+        let out = resolve(&env, &json!({ "Name": "foo.eth", "RPC": other })).unwrap();
+        assert_eq!(out["address"], "0x000000000000000000000000000000000000beef");
+        // An explicit RPC that is not a string is refused, not ignored.
+        assert_eq!(resolve(&env, &json!({ "Name": "foo.eth", "RPC": 5 })).unwrap_err().code, 400);
     }
 
     /// ABI `string` return value.
