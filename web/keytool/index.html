@@ -58,6 +58,7 @@
         <button type="button" data-mode="mnemonic" aria-pressed="false">Recovery phrase</button>
         <button type="button" data-mode="xprv" aria-pressed="false">Extended key</button>
         <button type="button" data-mode="generate" aria-pressed="false">Generate</button>
+        <button type="button" data-mode="watch" aria-pressed="false">Watch-only</button>
       </div>
 
       <!-- Private key: paste, file pick or drop -->
@@ -146,7 +147,7 @@
             <input class="input mono kt-secret" id="xpKey" type="password" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" data-1p-ignore data-lpignore="true" aria-describedby="xpKeyHint" />
             <button class="ghost-btn" type="button" data-reveal="xpKey" aria-controls="xpKey">Show</button>
           </div>
-          <p class="kt-hint" id="xpKeyHint">xprv, tprv, yprv, zprv, uprv or vprv. Extended public keys can't be held here.</p>
+          <p class="kt-hint" id="xpKeyHint">xprv, tprv, yprv, zprv, uprv or vprv. To watch an extended public key (xpub…), use Watch-only.</p>
         </div>
         <div class="stack gap-6">
           <label class="field-label" for="xpPaths">Paths below it <span class="kt-opt">optional</span></label>
@@ -177,6 +178,48 @@
         <p class="panel warn">A generated key exists only in this page. Export it and keep the copy safe before sending funds to it, or they're lost when the tab closes.</p>
         <p class="err-inline" id="genError" role="alert"></p>
         <button class="btn primary block" id="genSubmit" type="submit">Generate key</button>
+      </form>
+      <!-- Watch-only: an address, a public key or an xpub; no secret -->
+      <form class="stack gap-14" id="formWatch" data-mode-pane="watch" autocomplete="off" hidden>
+        <p class="kt-note">A watch-only entry holds <strong>no secret</strong>: someone else’s coins, to track and to put in a transaction for them to co-sign (as a PSBT). It can’t sign or be exported.</p>
+        <div class="stack gap-6">
+          <label class="field-label" for="wKey">Address, public key or extended public key</label>
+          <input class="input mono" id="wKey" type="text" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" aria-describedby="wKeyHint" />
+          <p class="kt-hint" id="wKeyHint">A Bitcoin-family, EVM, Tron or Solana address; a public key in hex (compressed, uncompressed or 32-byte); or an xpub, ypub, zpub, tpub, upub or vpub, optionally with its key origin: <span class="mono">[fingerprint/84'/0'/0']xpub…</span></p>
+        </div>
+        <div class="stack gap-6" id="wCurveRow" hidden>
+          <label class="field-label" for="wCurve">A 32-byte key is</label>
+          <select class="input" id="wCurve">
+            <option value="secp256k1">an x-only secp256k1 key (Taproot)</option>
+            <option value="ed25519">an Ed25519 key (Solana)</option>
+          </select>
+        </div>
+        <fieldset class="kt-fieldset stack gap-8" id="wXpubRow" hidden>
+          <legend class="field-label">Addresses below the extended key</legend>
+          <div class="kt-inline">
+            <label for="wBranch">Branch</label>
+            <select class="input" id="wBranch">
+              <option value="0">Receive (0)</option>
+              <option value="1">Change (1)</option>
+            </select>
+            <label for="wStart">from index</label>
+            <input class="input mono kt-num" id="wStart" type="number" min="0" max="2147483647" step="1" value="0" inputmode="numeric" />
+            <label for="wCount">count</label>
+            <input class="input mono kt-num" id="wCount" type="number" min="1" max="100" step="1" value="5" inputmode="numeric" />
+          </div>
+          <label class="kt-sr" for="wPaths">Or exact paths</label>
+          <textarea class="input textarea mono" id="wPaths" rows="2" spellcheck="false" autocomplete="off" placeholder="Or exact paths, one per line: 0/0, 1/3…" aria-describedby="wPathsHint"></textarea>
+          <p class="kt-hint" id="wPathsHint">Paths below the extended key, non-hardened. When given, they replace the range.</p>
+          <label class="field-label" for="wOrigin">Key origin <span class="kt-opt">optional</span></label>
+          <input class="input mono" id="wOrigin" type="text" autocomplete="off" spellcheck="false" placeholder="73c5da0a/84'/0'/0'" aria-describedby="wOriginHint" />
+          <p class="kt-hint" id="wOriginHint">The master key fingerprint and path of the extended key, as its wallet shows them. With it, the PSBTs made here tell the owner’s wallet which inputs are its own.</p>
+        </fieldset>
+        <div class="stack gap-6">
+          <label class="field-label" for="wLabel">Label <span class="kt-opt">optional</span></label>
+          <input class="input" id="wLabel" type="text" maxlength="80" autocomplete="off" spellcheck="false" />
+        </div>
+        <p class="err-inline" id="wError" role="alert"></p>
+        <button class="btn primary block" id="wSubmit" type="submit">Add watch-only</button>
       </form>
       <p class="kt-hint good" id="addStatus" role="status" aria-live="polite"></p>
     </section>

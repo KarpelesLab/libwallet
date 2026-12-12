@@ -322,11 +322,22 @@ export function reset() {
   build();
 }
 
-/** Every held address on the chain: [{key, label, kind, address}]. */
-function heldAddresses(chain) {
+/** A watch-only key: held without its secret (someone else signs). */
+const isWatch = k => !!(k && k.Watch);
+const watchOf = id => isWatch(api.keys().find(k => k.Id === id));
+const WATCH_LABEL = 'watch-only (someone else signs)';
+const keyText = k => `${keyName(k)}${isWatch(k) ? ' · watch-only' : ''}`;
+
+/**
+ * Every held address on the chain that a transaction can spend from:
+ * [{key, keyObj, kind, address}]. A watch-only address (no public key) can't
+ * be spent; with `own`, watch-only keys are left out too (change).
+ */
+function heldAddresses(chain, { own = false } = {}) {
   const out = [];
   for (const k of api.keys()) {
-    if (k.Curve !== 'secp256k1') continue;
+    if (k.Curve !== 'secp256k1' || !k.PublicKey) continue;
+    if (own && isWatch(k)) continue;
     for (const a of api.addresses(k.Id)) if (a.Chain === chain) out.push({ key: k.Id, keyObj: k, kind: a.Kind, address: a.Address });
   }
   return out;
@@ -442,16 +453,16 @@ function refreshCoinOwners() {
   const held = heldAddresses(chainOf());
   const prev = ui.coinOwner.value;
   setOptions(ui.coinOwner, [['', 'Each line names its address'],
-    ...held.map(h => ({ value: h.address, text: `${KIND_NAMES[h.kind] || h.kind} · ${h.address}`, group: keyName(h.keyObj) }))]);
+    ...held.map(h => ({ value: h.address, text: `${KIND_NAMES[h.kind] || h.kind} · ${h.address}`, group: keyText(h.keyObj) }))]);
   if ([...ui.coinOwner.options].some(o => o.value === prev)) ui.coinOwner.value = prev;
 }
 
 function refreshFetchKeys() {
   const ticked = new Set([...ui.fetchKeys.querySelectorAll('input:checked')].map(b => b.value));
   const keys = api.keys().filter(k => k.Curve === 'secp256k1');
-  if (!keys.length) { ui.fetchKeys.replaceChildren(hint('Add a secp256k1 key on the Keys tab first.')); return; }
+  if (!keys.length) { ui.fetchKeys.replaceChildren(hint('Add a secp256k1 key (or a watch-only entry) on the Keys tab first.')); return; }
   ui.fetchKeys.replaceChildren(...keys.map(k => {
-    const c = checkbox(keyName(k), ticked.has(k.Id));
+    const c = checkbox(keyText(k) + (isWatch(k) && !k.PublicKey ? ' (address only: listed, not spendable)' : ''), ticked.has(k.Id));
     c.box.value = k.Id;
     return c.label;
   }));
@@ -510,8 +521,9 @@ function renderCoins() {
     const sum = list.reduce((s, e) => s + BigInt(e.coin.amount_sats), 0n);
     total += sum;
     const head = el('div', 'kt-coin-head');
-    head.append(el('strong', '', id ? keyLabel(api, id) : 'No key named'),
-      el('span', 'kt-hint', `${list.length} coin${list.length === 1 ? '' : 's'} · ${amountText(sum)}`));
+    head.append(el('strong', '', id ? keyLabel(api, id) : 'No key named'));
+    if (watchOf(id)) head.append(el('span', 'kt-tag warn', WATCH_LABEL));
+    head.append(el('span', 'kt-hint', `${list.length} coin${list.length === 1 ? '' : 's'} · ${amountText(sum)}`));
     const all = button('btn subtle sm', 'Spend all of this key', () => { for (const e of list) e.mode = 'spend'; renderCoins(); });
     head.append(all);
     box.append(head);
@@ -699,7 +711,7 @@ function refreshChangeOptions() {
   if (!ui.change) return;
   const prev = ui.change.value;
   const spentFrom = new Set(state.coins.map(c => c.coin.address).filter(Boolean));
-  const held = heldAddresses(chainOf());
+  const held = heldAddresses(chainOf(), { own: true });
   setOptions(ui.change, [
     ['', 'Choose where the change goes'],
     ...held.map(h => ({
@@ -859,7 +871,8 @@ function renderReview(reply, params) {
 /** A preview (btcPlan, btcPreview, btcPsbtSign): summary, inputs, outputs, warnings. */
 function previewNode(pv, { lockNote } = {}) {
   const wrap = el('div', 'stack gap-12');
-  const keys = (pv.Keys || []).map(id => keyLabel(api, id)).join(', ');
+  const keys = (pv.Keys || []).filter(id => !watchOf(id)).map(id => keyLabel(api, id)).join(', ');
+  const others = (pv.Keys || []).filter(watchOf).map(id => keyLabel(api, id)).join(', ');
   const fee = pv.Fee == null ? 'unknown (input amounts not known)' : `${amountText(pv.Fee)}`;
   wrap.append(kvList([
     ['Chain', chainInfo(pv.ChainId).name],
@@ -873,6 +886,7 @@ function previewNode(pv, { lockNote } = {}) {
     ['Total in', pv.TotalIn == null ? '' : amountText(pv.TotalIn)],
     ['Total out', amountText(pv.TotalOut)],
     ['Signed by', keys || 'no key here'],
+    ['Someone else signs', others ? `${others} (watch-only)` : ''],
     ['Complete', pv.Complete ? 'yes, fully signed' : ''],
   ]));
   wrap.append(el('h4', 'kt-h4', `Inputs (${pv.Inputs.length})`));
@@ -884,7 +898,9 @@ function previewNode(pv, { lockNote } = {}) {
     const li = el('li');
     const head = el('div', 'kt-io-head');
     head.append(el('span', 'kt-io-amt', i.amount_sats == null ? 'amount unknown' : amountText(i.amount_sats)),
-      el('span', `kt-tag${i.key ? ' id' : ' warn'}`, i.key ? `signed by ${keyLabel(api, i.key)}` : 'not held here'));
+      i.watch_only
+        ? el('span', 'kt-tag warn', `${keyLabel(api, i.key)}: ${i.signer || WATCH_LABEL}`)
+        : el('span', `kt-tag${i.key ? ' id' : ' warn'}`, i.key ? `signed by ${keyLabel(api, i.key)}` : 'not held here'));
     li.append(head, mono(i.txo));
     if (i.address) li.append(mono(i.address));
     const tags = el('div', 'kt-tags');
@@ -921,8 +937,28 @@ async function signPlan(btn, errEl) {
   if (!state.plan) return;
   await busy(btn, 'Signing…', errEl, async () => {
     const reply = await api.kt('btcSign', { Plan: state.plan });
+    if (reply.Partial) { showPartial(reply); return; }
     showSigned(reply.Signed, reply.Preview, 'Signed transaction');
   });
+}
+
+/**
+ * btcSign of a plan with watch-only inputs: a PSBT with the inputs held here
+ * signed, for the co-signer to finish. Loaded into the PSBT workbench.
+ */
+function showPartial(reply) {
+  setPsbt(reply.Psbt);
+  const lines = [
+    ...(reply.SignedInputs || []).map(s => `Input ${s.input}: signed by ${keyLabel(api, s.key)}`),
+    ...(reply.UnsignedInputs || []).map(u => `Input ${u.input}: ${keyLabel(api, u.key)}, ${u.signer || WATCH_LABEL}`),
+  ];
+  showPsbt(reply, 'Partly signed PSBT: hand it to the co-signer', lines, reply.Preview);
+  ui.psbt.open = true;
+  const box = el('div', 'kt-result stack gap-8');
+  box.append(subhead('Not finished yet'),
+    note('Some inputs belong to watch-only keys: their owner signs them. The inputs held here are signed in the PSBT below; send it to the co-signer, then combine and finalize what comes back.'));
+  ui.output.replaceChildren(box);
+  ui.psbt.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
 }
 
 /** A signed network transaction: raw, txid, size, fee, broadcast. */
@@ -983,7 +1019,7 @@ function buildPsbt() {
     note('Paste a PSBT (base64 or hex) or load a .psbt file, from this page or another wallet. Signing here signs only the inputs a key in this page holds.'),
     ui.psbtList,
     button('btn subtle sm', 'Add another PSBT (to combine)', () => addPsbtEntry()),
-    field('Sign with', ui.psbtKeys, 'None ticked: every secp256k1 key in this page that an input needs.'),
+    field('Sign with', ui.psbtKeys, 'None ticked: every secp256k1 key in this page that an input needs. Watch-only entries never sign: their inputs are left for their owner.'),
     details('Advanced', field('Also allow sighash types', ui.psbtAllow, 'Comma-separated. By default only sighash types that commit to the whole transaction are signed.', { optional: true })),
     ui.psbtExtract.label,
     buttons(btn('Review', psbtReview), btn('Sign', psbtSign), btn('Combine', psbtCombine), btn('Finalize', psbtFinalize), btn('Extract', psbtExtractOnly)),
@@ -1034,8 +1070,8 @@ function setPsbt(value) {
 function refreshPsbtKeys() {
   if (!ui.psbtKeys) return;
   const ticked = new Set([...ui.psbtKeys.querySelectorAll('input:checked')].map(b => b.value));
-  const keys = api.keys().filter(k => k.Curve === 'secp256k1');
-  if (!keys.length) { ui.psbtKeys.replaceChildren(hint('No secp256k1 key in this page.')); return; }
+  const keys = api.keys().filter(k => k.Curve === 'secp256k1' && !isWatch(k));
+  if (!keys.length) { ui.psbtKeys.replaceChildren(hint('No secp256k1 key that can sign in this page (watch-only entries can’t).')); return; }
   ui.psbtKeys.replaceChildren(...keys.map(k => {
     const c = checkbox(keyName(k), ticked.has(k.Id));
     c.box.value = k.Id;

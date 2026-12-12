@@ -184,6 +184,7 @@ const KIND_NAMES = {
 const FORMAT_NAMES = {
   hex: 'hex', wif: 'WIF', keystore: 'Ethereum keystore', 'json-array': 'JSON byte array', base64: 'base64',
   base58: 'base58', 'solana-keypair': 'Solana keypair', bip39: 'recovery phrase',
+  address: 'an address', pubkey: 'a public key', xonly: 'an x-only public key', 'solana-address': 'a Solana address',
 };
 const CANDIDATE_ADDRESS_NAMES = {
   EVM: 'EVM', BitcoinP2WPKH: 'Bitcoin native SegWit', BitcoinP2SHP2WPKH: 'Bitcoin nested SegWit',
@@ -194,6 +195,7 @@ const chainName = chain => CHAIN_NAMES[chain] || chain;
 const keyName = k => k.Label || `Key ${k.Id}`;
 
 function keyTypeName(curve, keyType) {
+  if (keyType === 'watch') return curve === 'secp256k1' ? 'secp256k1, watch-only' : 'Ed25519, watch-only';
   if (curve === 'secp256k1') return 'secp256k1';
   return keyType === 'scalar' ? 'Ed25519 raw scalar' : 'Ed25519 seed';
 }
@@ -206,6 +208,12 @@ function describeSource(src = {}) {
     case 'mnemonic': return `From a recovery phrase, path ${src.Path}${hint}`;
     case 'xprv': return `From an extended key (${src.Format}), path ${src.Path}${hint}`;
     case 'generated': return 'Generated in this page';
+    case 'watch': {
+      const origin = src.Bip32 ? ` (origin ${src.Bip32.Fingerprint}/${src.Bip32.Path.replace(/^m\/?/, '')})` : '';
+      return src.Path
+        ? `Watch-only, from an extended public key (${src.Format}), path ${src.Path}${origin}${hint}`
+        : `Watch-only, from ${fmt}: no secret, someone else signs`;
+    }
     default: return src.Type || 'Unknown source';
   }
 }
@@ -429,6 +437,48 @@ async function xpImport() {
   await added(reply);
 }
 
+// Watch-only: an address, a public key or an extended public key.
+const looksExtended = v => /^\[|^[xyztuv]pub/i.test(v.trim());
+const looks32 = v => /^(0x)?[0-9a-f]{64}$/i.test(v.trim());
+
+function watchInputChanged() {
+  const v = $('wKey').value;
+  $('wXpubRow').hidden = !looksExtended(v);
+  $('wCurveRow').hidden = !looks32(v);
+  $('wError').textContent = '';
+}
+
+/** KeyTool:import parameters of the watch-only form's values. */
+function watchParams({ key, label = '', curve = '', paths = '', branch = '0', start = 0, count = 5, origin = '' }) {
+  const Key = String(key || '').trim();
+  if (!Key) throw new Error('Enter an address, a public key or an extended public key.');
+  const params = { Type: 'watch', Key, Label: String(label).trim() };
+  if (looks32(Key) && curve) params.Curve = curve;
+  if (looksExtended(Key)) {
+    const list = String(paths).split('\n').map(p => p.trim()).filter(Boolean);
+    if (list.length) params.Paths = list;
+    else params.Range = { Branch: String(branch), Start: Number(start) || 0, Count: Number(count) || 1 };
+    if (String(origin).trim() && !Key.startsWith('[')) params.Origin = String(origin).trim();
+  }
+  return params;
+}
+
+async function watchImport() {
+  const err = $('wError');
+  let params;
+  try {
+    params = watchParams({
+      key: $('wKey').value, label: $('wLabel').value, curve: $('wCurve').value, paths: $('wPaths').value,
+      branch: $('wBranch').value, start: $('wStart').value, count: $('wCount').value, origin: $('wOrigin').value,
+    });
+  } catch (e) { err.textContent = e.message; return; }
+  const reply = await busy($('wSubmit'), 'Adding…', err, () => kt('import', params));
+  if (!reply) return;
+  for (const id of ['wKey', 'wLabel', 'wPaths', 'wOrigin']) $(id).value = '';
+  watchInputChanged();
+  await added(reply);
+}
+
 async function generate() {
   const reply = await busy($('genSubmit'), 'Generating…', $('genError'),
     () => kt('generate', { Curve: $('genCurve').value, Label: $('genLabel').value.trim() }));
@@ -487,8 +537,13 @@ function keyCard(k) {
   label.addEventListener('keydown', event => { if (event.key === 'Enter') label.blur(); });
   const tags = el('div', 'kt-tags');
   tags.append(el('span', 'kt-tag id', k.Id), el('span', 'kt-tag', keyTypeName(k.Curve, k.KeyType)));
+  if (k.Watch) {
+    card.classList.add('watch');
+    tags.append(el('span', 'kt-tag warn', 'watch-only: no secret'));
+  }
   if (k.Curve === 'secp256k1' && k.Compressed === false) tags.append(el('span', 'kt-tag warn', 'uncompressed'));
-  if (k.Curve === 'secp256k1' && k.Compressed == null) tags.append(el('span', 'kt-tag', 'compression unknown'));
+  if (k.Curve === 'secp256k1' && k.Compressed == null && !k.Watch) tags.append(el('span', 'kt-tag', 'compression unknown'));
+  if (k.XOnly) tags.append(el('span', 'kt-tag', 'x-only (Taproot)'));
   head.append(label, tags);
   card.append(head, el('p', 'kt-source', describeSource(k.Source)));
 
@@ -505,7 +560,7 @@ function keyCard(k) {
 
   const details = el('details', 'kt-addrs');
   details.open = openDetails.has(k.Id);
-  details.append(el('summary', '', `All ${all.length} addresses and the public key`));
+  details.append(el('summary', '', k.PublicKey ? `All ${all.length} addresses and the public key` : 'The address (its public key isn’t known)'));
   details.addEventListener('toggle', () => { if (details.open) openDetails.add(k.Id); else openDetails.delete(k.Id); });
   const byChain = new Map();
   for (const a of all) {
@@ -522,15 +577,16 @@ function keyCard(k) {
     details.append(group);
   }
   const pub = el('section', 'kt-chain');
-  pub.append(el('h3', '', 'Public key'), el('p', 'kt-addr', k.PublicKey));
-  details.append(pub);
+  if (k.PublicKey) {
+    pub.append(el('h3', '', k.XOnly ? 'Public key (x-only)' : 'Public key'), el('p', 'kt-addr', k.PublicKey));
+    details.append(pub);
+  }
   card.append(details);
 
   const actions = el('div', 'kt-actions');
-  actions.append(
-    button('btn ghost sm', 'Export…', () => openExport(k)),
-    button('btn subtle sm', 'Remove', () => removeKey(k)),
-  );
+  // A watch-only key has no secret to export.
+  if (!k.Watch) actions.append(button('btn ghost sm', 'Export…', () => openExport(k)));
+  actions.append(button('btn subtle sm', 'Remove', () => removeKey(k)));
   card.append(actions);
   return card;
 }
@@ -549,8 +605,9 @@ async function setLabel(k, input) {
 }
 
 async function removeKey(k) {
-  const ok = await confirmAction(
-    `Remove ${keyName(k)} (${k.Id})? Its secret is wiped from memory. Export it first if you still need it.`, 'Remove key');
+  const ok = await confirmAction(k.Watch
+    ? `Remove the watch-only ${keyName(k)} (${k.Id})?`
+    : `Remove ${keyName(k)} (${k.Id})? Its secret is wiped from memory. Export it first if you still need it.`, 'Remove key');
   if (!ok) return;
   try {
     await kt('remove', { Key: k.Id });
@@ -752,7 +809,9 @@ function defaultScheme(chain, kind) {
 function renderSignOptions() {
   const select = $('signAddress');
   const previous = select.value;
-  const groups = keys.map(k => {
+  // Watch-only keys can't sign.
+  const signers = keys.filter(k => !k.Watch);
+  const groups = signers.map(k => {
     const group = el('optgroup');
     group.label = `${keyName(k)} (${k.Id})`;
     for (const a of addrs.get(k.Id) || []) {
@@ -768,15 +827,15 @@ function renderSignOptions() {
     return group;
   });
   select.replaceChildren(...groups);
-  if (!keys.length) {
+  if (!signers.length) {
     const none = el('option', '', 'Add a key first');
     none.value = '';
     select.append(none);
   }
   if (previous && [...select.options].some(o => o.value === previous)) select.value = previous;
   else signAddressChanged();
-  select.disabled = !keys.length;
-  $('signSubmit').disabled = !keys.length;
+  select.disabled = !signers.length;
+  $('signSubmit').disabled = !signers.length;
 }
 
 function signAddressChanged() {
@@ -938,7 +997,7 @@ function wire() {
   for (const b of $('addMode').querySelectorAll('button')) b.addEventListener('click', () => setAddMode(b.dataset.mode));
 
   for (const [form, run] of [['formPrivateKey', () => pkImport()], ['formMnemonic', mnImport], ['formXprv', xpImport],
-    ['formGenerate', generate], ['formLookup', lookup], ['formSign', signMessage], ['formVerify', verifyMessage],
+    ['formGenerate', generate], ['formWatch', watchImport], ['formLookup', lookup], ['formSign', signMessage], ['formVerify', verifyMessage],
     ['exportForm', runExport]]) {
     $(form).addEventListener('submit', event => { event.preventDefault(); run(); });
   }
@@ -967,6 +1026,7 @@ function wire() {
     });
   }
 
+  $('wKey').addEventListener('input', watchInputChanged);
   $('signAddress').addEventListener('change', signAddressChanged);
   $('signCopy').addEventListener('click', () => copyText($('signSignature').value, $('signCopy')));
   $('signToVerify').addEventListener('click', signToVerify);

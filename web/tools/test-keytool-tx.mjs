@@ -5,7 +5,7 @@
 // by two held keys and a v0 transaction with a lookup table (@solana/web3.js
 // vectors), and a Bitcoin transaction
 // spending coins of two different held keys, signed directly and through a
-// PSBT. `fetch` is disabled throughout: nothing here may touch the network.
+// PSBT, and one shared with a watch-only xpub's owner. `fetch` is disabled throughout: nothing here may touch the network.
 //   node web/tools/test-keytool-tx.mjs [pkg dir, default web/pkg]
 // Expects the glue already patched by inject-entropy.mjs.
 
@@ -304,6 +304,52 @@ await test('Dogecoin: a change under the 0.01 DOGE dust limit is left to the fee
   assert.equal(p.Outputs.length, 1, '1 DOGE less the fee is under 0.01 DOGE of change: left to the fee');
   assert.equal(p.Fee, 1000000);
   assert.equal((await plan(98000000)).Outputs.length, 2);
+});
+
+await test('Bitcoin: a held key and a watch-only xpub child, co-signed through a PSBT', async () => {
+  const ABANDON = 'abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about';
+  const zpub = 'zpub6rFR7y4Q2AijBEqTUquhVz398htDFrtymD9xYYfG1m4wAcvPhXNfE3EfH1r1ADqtfSdVCToUG868RvUUkgDKf31mGDtKsAYz2oz2AGutZYs';
+  const mine = await importHex(hex(fill(0x11)), 'secp256k1');
+  const w = (await kt('import', { Session, Type: 'watch', Key: `[73c5da0a/84'/0'/0']${zpub}`, Range: { Count: 1 }, Label: 'theirs' })).Keys[0];
+  assert.equal(w.Watch, true);
+  assert.equal(w.KeyType, 'watch');
+  assert.equal(w.Addresses['bitcoin:p2wpkh'], 'bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu');
+  assert.deepEqual(w.Source.Bip32, { Fingerprint: '73c5da0a', Path: "m/84'/0'/0'/0/0" });
+  await assert.rejects(kt('export', { Session, Key: w.Id, Format: 'hex' }), /watch-only/);
+  const txo = n => `${n.toString(16).padStart(2, '0').repeat(32)}:0`;
+  const { Plan, Preview } = await kt('btcPlan', {
+    Session,
+    Tx: {
+      ChainId: 'bitcoin', FeeRate: 2, Change: { key: mine.Id, script: 'p2wpkh' },
+      UTXOs: [
+        { txo: txo(0x31), amount_sats: 40000, key: mine.Id, script: 'p2wpkh', confirmed: true },
+        { txo: txo(0x32), amount_sats: 50000, address: w.Addresses['bitcoin:p2wpkh'], confirmed: true },
+      ],
+      Outputs: [{ address: 'bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq', amount: 85000 }],
+    },
+  });
+  const wi = Plan.Inputs.findIndex(i => i.key === w.Id);
+  assert.deepEqual(Plan.Inputs[wi].bip32, { fingerprint: '73c5da0a', path: "m/84'/0'/0'/0/0" });
+  assert.equal(Preview.Inputs[wi].watch_only, true);
+  assert.equal(Preview.Inputs[wi].signer, 'watch-only (someone else signs)');
+  assert.ok(Preview.Warnings.some(x => x.code === 'watch_only_inputs'));
+  // signing here: a PSBT with only the held input signed
+  const part = await kt('btcSign', { Session, Plan });
+  assert.equal(part.Partial, true);
+  assert.deepEqual(part.SignedInputs, [{ input: 1 - wi, key: mine.Id }]);
+  assert.deepEqual(part.UnsignedInputs.map(u => [u.input, u.key]), [[wi, w.Id]]);
+  await assert.rejects(kt('btcPsbtSign', { Session, Psbt: part.Psbt, Keys: [w.Id] }), /watch-only/);
+  // the owner, in a session of their own, completes it
+  const other = (await kt('open')).Session;
+  await kt('import', { Session: other, Type: 'mnemonic', Mnemonic: ABANDON, Path: "m/84'/0'/0'/0/0" });
+  const done = await kt('btcPsbtSign', { Session: other, Psbt: part.Psbt, ChainId: 'bitcoin' });
+  assert.equal(done.Signed.length, 1);
+  assert.equal(done.Preview.Complete, false, 'signed, not yet finalized');
+  const fin = await kt('btcPsbtFinalize', { Psbt: done.Psbt, Extract: true });
+  assert.equal(fin.Finalized, 2);
+  assert.equal(fin.Signed.Fee, Plan.Fee);
+  assert.equal(fin.Signed.Txid, Preview.Txid);
+  await kt('close', { Session: other });
 });
 
 assert.equal((await kt('close', { Session })).Closed, true);
