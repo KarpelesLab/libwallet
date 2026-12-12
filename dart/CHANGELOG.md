@@ -42,6 +42,23 @@
   `eth_signTransaction`, `eth_decrypt`, `eth_getEncryptionPublicKey` and
   node-side `personal_*` methods are never offered, even when listed in
   `methods`. A dApp that *requires* one of them may now refuse the session.
+- **Recipient checks (`client.recipients`, `RecipientApi`).** `check()`
+  (`Recipient:check`) tells whether an address is a saved contact, one of
+  the wallet's own accounts or a past recipient (`sentCount`, from the
+  stored transaction history; not in the browser build), a first-time
+  recipient, a lookalike of a known address (address poisoning: at least 3
+  leading and 3 trailing characters of the address body in common, 7 or
+  more in total, case-insensitive) or on the host's denylist
+  (`setDenylist()`, stored in the wallet database). EVM, Bitcoin family,
+  Solana and Tron. `Transaction:simulate` now also returns
+  `recipient_denylisted` (block), `recipient_lookalike` (warn) and
+  `recipient_first_time` (info) warnings for the payee, so an unknown
+  recipient now always carries a `recipient_first_time` info warning.
+- **Reverse name lookup (`client.names.reverse`, `ReverseName`).**
+  `Names:reverse` returns the ENS primary name of an EVM address or the SNS
+  primary domain of a Solana address, only when it resolves back to the
+  same address; a reverse record that does not is reported as
+  `unverified` without its name.
 - **Docs: Wallet Security Framework.** New
   `docs/wallet-security-framework.md` maps every Coinspect Wallet Security
   Framework control (WSC) and Wallet Security Ranking / Benchmark check

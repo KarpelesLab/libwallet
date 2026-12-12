@@ -11,6 +11,7 @@ import '../api/crash_api.dart';
 import '../api/info_api.dart';
 import '../api/lifecycle_api.dart';
 import '../api/name_api.dart';
+import '../api/recipient_api.dart';
 import '../api/network_api.dart';
 import '../api/nft_api.dart';
 import '../api/remote_key_api.dart';
@@ -70,6 +71,7 @@ class LibwalletClient {
   late final SwapApi swap = SwapApi(_transport);
   late final TokenApi tokens = TokenApi(_transport);
   late final ContactApi contacts = ContactApi(_transport);
+  late final RecipientApi recipients = RecipientApi(_transport);
   late final Web3Api web3 = Web3Api(_transport);
   late final Web3ConnectionApi web3Connections =
       Web3ConnectionApi(_transport);

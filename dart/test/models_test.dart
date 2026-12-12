@@ -2,6 +2,90 @@ import 'package:test/test.dart';
 import 'package:libwallet/libwallet.dart';
 
 void main() {
+  group('RecipientCheck', () {
+    test('parses a lookalike first-time recipient', () {
+      final r = RecipientCheck.fromJson({
+        'address': '0x1a2b000000000000000000000000000000009f8e',
+        'chain': 'evm',
+        'isContact': false,
+        'isOwnAccount': false,
+        'sentCount': 0,
+        'sentBefore': false,
+        'firstTime': true,
+        'lookalikes': [
+          {
+            'address': '0x1a2b3c4d5e6f708192a3b4c5d6e7f80912ab9f8e',
+            'source': 'contact',
+            'id': 'ct-1',
+            'name': 'Alice',
+            'prefixMatch': 4,
+            'suffixMatch': 4,
+          },
+        ],
+        'denylisted': false,
+        'historyCovered': true,
+        'warnings': [
+          {
+            'code': 'recipient_lookalike',
+            'severity': 'warn',
+            'message': 'x',
+            'field': 'to',
+          },
+          {
+            'code': 'recipient_first_time',
+            'severity': 'info',
+            'message': 'y',
+            'field': 'to',
+          },
+        ],
+      });
+      expect(r.firstTime, isTrue);
+      expect(r.isLookalike, isTrue);
+      expect(r.lookalikes.single.name, 'Alice');
+      expect(r.lookalikes.single.prefixMatch, 4);
+      expect(r.warnings.map((w) => w.code), [
+        'recipient_lookalike',
+        'recipient_first_time',
+      ]);
+      expect(r.contactName, isNull);
+    });
+
+    test('parses a contact', () {
+      final r = RecipientCheck.fromJson({
+        'address': 'x',
+        'chain': 'solana',
+        'isContact': true,
+        'contact': {'id': 'ct-2', 'name': 'Bob'},
+        'sentCount': 3,
+        'lastSent': '2026-01-01T00:00:00Z',
+      });
+      expect(r.isContact, isTrue);
+      expect(r.contactName, 'Bob');
+      expect(r.sentCount, 3);
+      expect(r.lookalikes, isEmpty);
+    });
+  });
+
+  group('ReverseName', () {
+    test('verified and unverified', () {
+      final v = ReverseName.fromJson({
+        'address': '0xab',
+        'chain': 'evm',
+        'name': 'a.eth',
+        'status': 'verified',
+      });
+      expect(v.isVerified, isTrue);
+      final u = ReverseName.fromJson({
+        'address': '0xab',
+        'chain': 'evm',
+        'name': null,
+        'status': 'unverified',
+      });
+      expect(u.isVerified, isFalse);
+      expect(u.name, isNull);
+    });
+  });
+
   group('SwapCloseAccount', () {
     test('parses a closed account', () {
       final c = SwapCloseAccount.fromJson({
@@ -19,8 +103,10 @@ void main() {
     });
 
     test('parses a skip reason', () {
-      final c = SwapCloseAccount.fromJson(
-          {'status': 'skipped', 'reason': 'hardware wallet'});
+      final c = SwapCloseAccount.fromJson({
+        'status': 'skipped',
+        'reason': 'hardware wallet',
+      });
       expect(c.isClosed, isFalse);
       expect(c.reason, 'hardware wallet');
       expect(c.burned, BigInt.zero);
@@ -86,9 +172,27 @@ void main() {
         'Created': '2024-01-01T00:00:00Z',
         'Modified': '2024-01-01T00:00:00Z',
         'Keys': [
-          {'Id': 'wkey-1', 'Wallet': 'wlt-abc', 'Type': 'Password', 'Key': '', 'Gen': 0},
-          {'Id': 'wkey-2', 'Wallet': 'wlt-abc', 'Type': 'Password', 'Key': '', 'Gen': 0},
-          {'Id': 'wkey-3', 'Wallet': 'wlt-abc', 'Type': 'Password', 'Key': '', 'Gen': 0},
+          {
+            'Id': 'wkey-1',
+            'Wallet': 'wlt-abc',
+            'Type': 'Password',
+            'Key': '',
+            'Gen': 0,
+          },
+          {
+            'Id': 'wkey-2',
+            'Wallet': 'wlt-abc',
+            'Type': 'Password',
+            'Key': '',
+            'Gen': 0,
+          },
+          {
+            'Id': 'wkey-3',
+            'Wallet': 'wlt-abc',
+            'Type': 'Password',
+            'Key': '',
+            'Gen': 0,
+          },
         ],
       });
       expect(w.isUnsafe, true);
@@ -147,20 +251,20 @@ void main() {
     });
 
     Network mk(NetworkType t, String chainId, String resolved) => Network(
-          id: 'net-x',
-          type: t,
-          chainId: chainId,
-          name: '',
-          rpc: '',
-          currencySymbol: '',
-          currencyDecimals: 18,
-          blockExplorer: 'auto',
-          resolvedBlockExplorer: resolved,
-          testNet: false,
-          priority: 0,
-          created: DateTime.parse('2024-01-01T00:00:00Z'),
-          updated: DateTime.parse('2024-01-01T00:00:00Z'),
-        );
+      id: 'net-x',
+      type: t,
+      chainId: chainId,
+      name: '',
+      rpc: '',
+      currencySymbol: '',
+      currencyDecimals: 18,
+      blockExplorer: 'auto',
+      resolvedBlockExplorer: resolved,
+      testNet: false,
+      priority: 0,
+      created: DateTime.parse('2024-01-01T00:00:00Z'),
+      updated: DateTime.parse('2024-01-01T00:00:00Z'),
+    );
 
     group('addressUrl/transactionUrl', () {
       test('EVM mainnet', () {
@@ -170,29 +274,47 @@ void main() {
       });
 
       test('Solana mainnet (no cluster suffix)', () {
-        final n = mk(NetworkType.solana, 'mainnet', 'https://explorer.solana.com');
+        final n = mk(
+          NetworkType.solana,
+          'mainnet',
+          'https://explorer.solana.com',
+        );
         expect(n.addressUrl('Aaa'), 'https://explorer.solana.com/address/Aaa');
         expect(n.transactionUrl('sig'), 'https://explorer.solana.com/tx/sig');
       });
 
       test('Solana devnet appends ?cluster=devnet', () {
-        final n = mk(NetworkType.solana, 'devnet', 'https://explorer.solana.com');
-        expect(n.addressUrl('Aaa'),
-            'https://explorer.solana.com/address/Aaa?cluster=devnet');
-        expect(n.transactionUrl('sig'),
-            'https://explorer.solana.com/tx/sig?cluster=devnet');
+        final n = mk(
+          NetworkType.solana,
+          'devnet',
+          'https://explorer.solana.com',
+        );
+        expect(
+          n.addressUrl('Aaa'),
+          'https://explorer.solana.com/address/Aaa?cluster=devnet',
+        );
+        expect(
+          n.transactionUrl('sig'),
+          'https://explorer.solana.com/tx/sig?cluster=devnet',
+        );
       });
 
       test('Solana mainnet-beta alias is bare', () {
-        final n =
-            mk(NetworkType.solana, 'mainnet-beta', 'https://explorer.solana.com');
+        final n = mk(
+          NetworkType.solana,
+          'mainnet-beta',
+          'https://explorer.solana.com',
+        );
         expect(n.addressUrl('Aaa'), 'https://explorer.solana.com/address/Aaa');
       });
 
       test('Tron uses tronscan\'s /transaction/ route', () {
         final n = mk(NetworkType.tron, 'mainnet', 'https://tronscan.org/#');
         expect(n.addressUrl('TAbc'), 'https://tronscan.org/#/address/TAbc');
-        expect(n.transactionUrl('ab12'), 'https://tronscan.org/#/transaction/ab12');
+        expect(
+          n.transactionUrl('ab12'),
+          'https://tronscan.org/#/transaction/ab12',
+        );
       });
 
       test('No resolved explorer returns empty (host hides link)', () {
@@ -218,8 +340,10 @@ void main() {
           'Updated': '2024-01-01T00:00:00Z',
         });
         expect(n.resolvedBlockExplorer, 'https://explorer.solana.com');
-        expect(n.addressUrl('Aaa'),
-            'https://explorer.solana.com/address/Aaa?cluster=devnet');
+        expect(
+          n.addressUrl('Aaa'),
+          'https://explorer.solana.com/address/Aaa?cluster=devnet',
+        );
       });
     });
   });
@@ -369,17 +493,17 @@ void main() {
 
   group('Asset', () {
     Asset assetWithKey(String key) => Asset(
-          id: 'a',
-          key: key,
-          name: '',
-          symbol: '',
-          amount: Amount.zero(),
-          type: 'fungible',
-          network: '',
-          testNet: false,
-          created: DateTime.parse('2024-01-01T00:00:00Z'),
-          updated: DateTime.parse('2024-01-01T00:00:00Z'),
-        );
+      id: 'a',
+      key: key,
+      name: '',
+      symbol: '',
+      amount: Amount.zero(),
+      type: 'fungible',
+      network: '',
+      testNet: false,
+      created: DateTime.parse('2024-01-01T00:00:00Z'),
+      updated: DateTime.parse('2024-01-01T00:00:00Z'),
+    );
 
     test('fromJson accepts the empty timestamps of computed assets', () {
       // Live (non-persisted) assets — Account:nativeAsset, the native and
@@ -408,10 +532,18 @@ void main() {
     });
 
     test('isNative is false for tokens', () {
-      expect(assetWithKey('evm.1.0xA0b86991C6218B36c1d19D4A2e9Eb0cE3606eB48')
-          .isNative, isFalse);
-      expect(assetWithKey('solana.mainnet.EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v')
-          .isNative, isFalse);
+      expect(
+        assetWithKey(
+          'evm.1.0xA0b86991C6218B36c1d19D4A2e9Eb0cE3606eB48',
+        ).isNative,
+        isFalse,
+      );
+      expect(
+        assetWithKey(
+          'solana.mainnet.EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v',
+        ).isNative,
+        isFalse,
+      );
       expect(assetWithKey('').isNative, isFalse);
       // "NATIVE" must be the trailing segment — a key that contains
       // it elsewhere is still a token.
@@ -420,13 +552,17 @@ void main() {
 
     test('tokenAddress returns the address for tokens, null for native', () {
       expect(
-          assetWithKey('evm.1.0xA0b86991C6218B36c1d19D4A2e9Eb0cE3606eB48')
-              .tokenAddress,
-          '0xA0b86991C6218B36c1d19D4A2e9Eb0cE3606eB48');
+        assetWithKey(
+          'evm.1.0xA0b86991C6218B36c1d19D4A2e9Eb0cE3606eB48',
+        ).tokenAddress,
+        '0xA0b86991C6218B36c1d19D4A2e9Eb0cE3606eB48',
+      );
       expect(
-          assetWithKey('solana.mainnet.EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v')
-              .tokenAddress,
-          'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v');
+        assetWithKey(
+          'solana.mainnet.EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v',
+        ).tokenAddress,
+        'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v',
+      );
       expect(assetWithKey('evm.1.NATIVE').tokenAddress, isNull);
       expect(assetWithKey('').tokenAddress, isNull);
       expect(assetWithKey('no-dots').tokenAddress, isNull);
