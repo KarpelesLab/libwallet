@@ -190,7 +190,7 @@ is asked afresh on each `info` after that.
 CatCard:info     → {board, firmware, protocol, unlocked, blank, pairing, hostWallet, bench, paired, hostInfo}
 CatCard:getKeys  {Account?, Scripts?}       → {format: "catcard", master_fingerprint, version, keys: […]}
 CatCard:getKeys  {Paths, Chain?, Format?}   → the same shape, one key per path
-CatCard:import   {Keys, Name?, Wallet?}     → {wallet, accounts, skipped}
+CatCard:import   {Keys, Name?, Wallet?}     → {wallet, accounts, skipped, existing}
 ```
 
 `CatCard:info` is the device's `Identify`: it needs no pairing and asks nobody
@@ -267,7 +267,11 @@ call waits up to fifteen minutes.
 
 `CatCard:import` creates the wallet, or with `Wallet` adds to an existing
 CatCard wallet — to import a second account, run `getKeys` again and pick it
-on the device; keys the wallet already holds are skipped. It does not need the
+on the device; keys the wallet already holds are skipped: they are not in
+`accounts` (the accounts created), and the accounts the wallet already had for
+them are in `existing`. A key is recognised by itself — public key, chain
+code, path and script — not by its address, so an account whose address was
+stored in another chain's format is not imported twice. It does not need the
 device. It refuses `Keys` whose
 address is not the one the key derives, and then creates nothing.
 

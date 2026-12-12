@@ -631,9 +631,18 @@ class CatCardImportResult {
   /// The accounts created by this import (not the wallet's earlier ones).
   final List<Account> accounts;
 
+  /// The wallet's accounts for keys it already held (an import into
+  /// `wallet:` of keys imported before): not created again. Keys are
+  /// matched by themselves (public key, chain code, path, script), not by
+  /// their address.
+  final List<Account> existing;
+
   CatCardImportResult.fromJson(Map<String, dynamic> j)
       : wallet = Wallet.fromJson(Map<String, dynamic>.from(j['wallet'] as Map)),
         accounts = ((j['accounts'] as List?) ?? const [])
+            .map((a) => Account.fromJson(Map<String, dynamic>.from(a as Map)))
+            .toList(),
+        existing = ((j['existing'] as List?) ?? const [])
             .map((a) => Account.fromJson(Map<String, dynamic>.from(a as Map)))
             .toList();
 }

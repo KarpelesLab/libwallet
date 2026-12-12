@@ -442,6 +442,9 @@ class AirgapImportResult {
   final List<Account> accounts;
   /// Keys that were not imported (unsupported chain), with reasons.
   final List<AirgapKey> skipped;
+  /// Accounts the wallet already held for keys of the export (always empty
+  /// for `importKeys`, which creates a new wallet).
+  final List<Account> existing;
 
   AirgapImportResult.fromJson(Map<String, dynamic> j)
       : wallet = Wallet.fromJson(Map<String, dynamic>.from(j['wallet'] as Map)),
@@ -450,6 +453,9 @@ class AirgapImportResult {
             .toList(),
         skipped = ((j['skipped'] as List?) ?? const [])
             .map((k) => AirgapKey.fromJson(Map<String, dynamic>.from(k as Map)))
+            .toList(),
+        existing = ((j['existing'] as List?) ?? const [])
+            .map((a) => Account.fromJson(Map<String, dynamic>.from(a as Map)))
             .toList();
 }
 

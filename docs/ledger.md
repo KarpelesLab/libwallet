@@ -48,7 +48,7 @@ read app by app, into the same wallet:
 
 ```
 Ledger:getKeys   {Account?: 0, Count?: 1, Scripts?, Paths?}  → {keys: […], master_fingerprint?}
-Ledger:import    {Keys, Name?, Wallet?}                      → {wallet, accounts}
+Ledger:import    {Keys, Name?, Wallet?}                      → {wallet, accounts, skipped, existing}
 ```
 
 - **Ethereum** — one account per index at `m/44'/60'/i'/0/0` (Ledger Live's
@@ -59,7 +59,11 @@ Ledger:import    {Keys, Name?, Wallet?}                      → {wallet, accoun
 - **Tron** — one account per index at `m/44'/195'/i'/0/0`, or at each of `Paths`.
 
 `Ledger:import` creates the wallet, or with `Wallet` adds to an existing Ledger
-wallet; keys it already holds are skipped. It does not need the device. It refuses `Keys` whose
+wallet; keys it already holds are skipped: they are not in
+`accounts` (the accounts created), and the accounts the wallet already had for
+them are in `existing`. A key is recognised by itself — public key, chain
+code, path and script — not by its address, so an account whose address was
+stored in another chain's format is not imported twice. It does not need the device. It refuses `Keys` whose
 address is not the one the key derives, and then creates nothing.
 
 `Ledger:info` reports the running app (`BOLOS` on the dashboard),

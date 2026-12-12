@@ -18,6 +18,21 @@
   `type` other than 0 to 2 now fails with 4200 before any prompt (these
   fields used to be dropped and an EIP-1559 transaction signed).
 
+- **(change) A re-import is recognised by the key, not the address.**
+  `LedgerApi.importKeys` / `CatCardApi.importKeys` into a `wallet:` skip a
+  key the wallet already holds even when its account's address was stored
+  in another chain's format (a Litecoin account imported before per-chain
+  addresses); new `LedgerImportResult.existing` /
+  `CatCardImportResult.existing` (and `AirgapImportResult.existing`) list
+  the wallet's accounts for those keys, while `accounts` still lists only
+  the accounts created.
+- **(change) KeyTool: a PSBT preview tags a watch-only address's inputs.**
+  With the session, `btcPreview` (raw or PSBT) and the previews of
+  `btcSign` / `btcPsbtSign` match an input paying a watch-only *address*
+  (no public key) by its scriptPubKey: it carries the entry's id as `key`,
+  `watch_only: true` and the watch-only `signer`, and warns
+  `watch_only_inputs` instead of `foreign_inputs`.
+
 - **(new) KeyTool watch-only senders and signers.** `evmSign` of a
   watch-only key (an EVM address, a public key) returns the transaction
   unsigned (`WatchOnly: true`, `Unsigned` with the signing hash) and
@@ -51,7 +66,12 @@
   `M…`, `D…`) and `uri` names the chain (`litecoin:`, `dogecoin:`), no
   longer a Bitcoin-format address or the current network's. A signer key
   with no address on its chain (P2WPKH at coin type 3) is skipped at import.
-  Accounts imported before keep their stored address. The air-gapped
+  Accounts imported before are migrated when libwallet starts: their
+  stored Bitcoin-format address and `bitcoin:` URI are re-encoded for their
+  chain (same account id, key and path; an address that can't be
+  re-encoded, such as a Dogecoin P2WPKH key's, is left as it was). The
+  old values are kept in the `migrate:account-chain-display` config
+  entry. The air-gapped
   signer's accepted Bitcoin-family transaction carries `chainId` and is
   broadcast to that chain's node.
 

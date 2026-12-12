@@ -436,6 +436,15 @@ origin: the owner's wallet recognises the script. `tap_merkle_root` and
 lock any script (P2SH-P2WPKH or a multisig), so neither the spend's size nor
 its signer can be known — import the public key (P2SH-P2WPKH) instead.
 
+A preview with the session (`btcPreview` of a `Raw` transaction or a `Psbt`,
+and the `Preview` that `btcSign` and `btcPsbtSign` return) recognises a
+watch-only address's inputs and outputs by their scriptPubKey, since no public
+key of theirs is known: such an input carries the entry's id as `key`, with
+`"watch_only": true` and the watch-only `signer`, and counts toward
+`watch_only_inputs` rather than `foreign_inputs`. A watch-only P2SH address is
+recognised too; its input's `script` then comes from the PSBT's redeem script
+when it has one.
+
 #### PSBT (BIP-174)
 
 - `KeyTool:btcPsbt` {Plan, Online?, Rpc?}: the unsigned plan as a PSBT
