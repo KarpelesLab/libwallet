@@ -700,4 +700,27 @@ mod tests {
         // Version 2, little-endian, is the first 4 bytes.
         assert!(hex.starts_with("02000000"));
     }
+
+    /// The change floor on Bitcoin, pinned byte for byte: a change of 546
+    /// satoshi is left to the fee (one output), 547 is made an output. These
+    /// are the transactions the signer produced when the floor was a constant
+    /// 546, so moving to `bitcoin::change_floor` changed nothing on Bitcoin.
+    #[test]
+    fn bitcoin_change_floor_vector() {
+        let a = derive_addresses(M, "").unwrap();
+        let sign = |amount: u64| {
+            let tx = format!(
+                r#"{{"utxos":[{{"txid":"{}","vout":1,"value":100000}}],"to":"bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4","amountSats":{amount},"feeSats":1000,"changeAddress":"{}"}}"#,
+                "11".repeat(32),
+                a.bitcoin
+            );
+            sign_bitcoin_tx(M, "", &tx).unwrap()
+        };
+        let dropped = sign(100_000 - 1_000 - 546);
+        let kept = sign(100_000 - 1_000 - 547);
+        // One output (98454 to the recipient); the 546 is in the fee.
+        assert_eq!(dropped, "0200000000010111111111111111111111111111111111111111111111111111111111111111110100000000ffffffff019680010000000000160014751e76e8199196d454941c45d1b3a323f1433bd602483045022100a67096c66494115d48af077f874c233f9d599973dbb36204e48b36b50ce974700220533ab878dd419f8c9f53b85f8ffdecb1e1a4d4b7c665c051b0fc38a44db1b49301210330d54fd0dd420a6e5f8d3624f5f3482cae350f79d5f0753bf5beef9c2d91af3c00000000");
+        // Two outputs: 98453 to the recipient, 547 (0x0223) of change.
+        assert_eq!(kept, "0200000000010111111111111111111111111111111111111111111111111111111111111111110100000000ffffffff029580010000000000160014751e76e8199196d454941c45d1b3a323f1433bd62302000000000000160014c0cebcd6c3d3ca8c75dc5ec62ebe55330ef910e20247304402205bcf273510804fc5efab8afb4b7459b41cb55c458d10810543cbf05590b47f1f02207c2ddda461033711baffc8f0a7a28d63b56296587603ecd3ed5f8c86c8a43b2d01210330d54fd0dd420a6e5f8d3624f5f3482cae350f79d5f0753bf5beef9c2d91af3c00000000");
+    }
 }
