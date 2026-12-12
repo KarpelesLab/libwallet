@@ -85,8 +85,12 @@ A dApp reaches libwallet in two ways:
   per-frame API; see
   [webview_integration.md → Frame origin](../dart/doc/webview_integration.md#frame-origin-required-security-critical).
 - **WalletConnect v2.** `WalletConnect:*` (`rust/src/handlers/wc.rs`,
-  `rust/src/wcmanager.rs`). Session proposals and requests are events your app
-  answers; see [walletconnect_integration.md](../dart/doc/walletconnect_integration.md).
+  `rust/src/wcmanager.rs`). Session proposals are events your app answers.
+  Approving one records its accounts as the connection of the synthetic
+  origin `wc:<sessionTopic>`; each session request is then passed to
+  `WalletConnect:handle {Topic, Id}`, which runs it through the same
+  `Web3:request` pipeline under that origin. See
+  [walletconnect_integration.md](../dart/doc/walletconnect_integration.md).
 
 Anything privileged becomes a **pending request**: libwallet stores it,
 broadcasts a `request` event (Dart: `client.pendingRequests`, typed as
@@ -107,10 +111,10 @@ time, so nothing is signed without the user unlocking a share.
 | PERM-002~Mobile | Wallet unlock before requests | **B** | Signing approvals need `Keys`. With a vault reference (`{"Type":"Vault","Key":id}`) and the default policy (`UserPresence: true`, `CacheSeconds: 0`, `rust/src/vault/mod.rs:80`), each approval triggers Face ID / fingerprint inside libwallet. Connect prompts and read calls do not need keys. | When locked, show your unlock screen before rendering any `PendingRequest`; approve with vault references so the OS prompt is enforced. Over WalletConnect too. |
 | PERM-002~Browser | Wallet unlock before requests | **B** | As above. Password vault entries (`Backend: password`) are unsealed with `Vault:unlock`. | Same, for browser hosts. |
 | PERM-003 | Mismatching EIP-712 chainId detection | **A** | `eth_signTypedData*` refuses a domain whose `chainId` differs from the active EVM chain, before any prompt (`web3.rs:673`). Test `sign_typed_data_rejects_a_foreign_domain_chain_id` (`web3.rs:1243`). `eth_sendTransaction` does the same for a tx `chainId` (`web3.rs:745`, test at `web3.rs:1192`). | Nothing. |
-| PERM-004 | Connected dApp management | **B** | `Web3/Connection` lists (`GET`, optional `Host`) and deletes (`DELETE`) connected sites (`web3.rs:17`); Dart `client.web3Connections`. After a delete, `eth_accounts` returns `[]` and signing is refused (test `revoke_permissions_disconnects_and_stops_leaking_address`, `web3.rs:1016`). WalletConnect: `WalletConnect:sessions` / `WalletConnect:disconnect`. No `accountsChanged` is pushed to the open page on delete ([G11](#g11-provider-events-chainchanged-and-disconnect)). | Build a "Connected sites" screen listing both and offering revoke. |
+| PERM-004 | Connected dApp management | **B** | `Web3/Connection` lists (`GET`, optional `Host`) and deletes (`DELETE`) connected sites (`web3.rs:17`); Dart `client.web3Connections`. After a delete, `eth_accounts` returns `[]` and signing is refused (test `revoke_permissions_disconnects_and_stops_leaking_address`, `web3.rs:1016`). WalletConnect: `WalletConnect:sessions` / `WalletConnect:disconnect`; a disconnect (either side), expiry, or deleting the session's `wc:<topic>` rows from `Web3/Connection` deletes the connection, rejects open prompts and refuses later requests with 4100 (tests `disconnect_deletes_connection_and_refuses_later_requests`, `connection_delete_revokes_the_session`, `unknown_or_expired_topic_is_refused` in `rust/src/handlers/wc.rs`). No `accountsChanged` is pushed to the open page on delete ([G11](#g11-provider-events-chainchanged-and-disconnect)). | Build a "Connected sites" screen listing both and offering revoke. |
 | PERM-005 | Token approval management | **B** | `Token:allowances {Account \| Address, Network \| ChainId, FromBlock?, MaxBlocks?, ChunkSize?, Spenders?, RPC?}` (`rust/src/handlers/allowance.rs`) lists the approvals still in force: ERC-20 allowances, ERC-721 / ERC-1155 `approvalForAll`, and Uniswap Permit2 sub-allowances of tokens that approve Permit2. Candidates come from the owner's `Approval` / `ApprovalForAll` / Permit2 logs (chunked `eth_getLogs`, the range halved when the node refuses it), then every pair is read live (`allowance`, `isApprovedForAll`, Permit2 `allowance`), so revoked and expired approvals are dropped. Each entry has token, symbol, decimals, spender, `spenderLabel` (contract registry), the raw and decimal-scaled allowance and `unlimited` (≥ 2^255). A per-account cursor in the config store makes later calls scan only new blocks; the first call covers the latest 2,000,000 blocks (older history: `FromBlock`, then `scan.nextFromBlock`). `Token:buildRevoke {Account, Token, Spender, Kind}` returns the unsigned `approve(spender, 0)`, `setApprovalForAll(operator, false)` or Permit2 `approve(token, spender, 0, 0)` as a `Transaction` for `Transaction:signAndSend` / `Account:signAndSendTransaction`. Dart `client.tokens.allowances()` / `buildRevoke()`. Tests in `rust/src/handlers/allowance/tests.rs`. Privacy: the log query names the address to the RPC node. | Build an "Approvals" screen from `Token:allowances`: flag `unlimited` entries and empty `spenderLabel`s, offer Revoke via `Token:buildRevoke` and the normal signing sheet. Say that the scan asks the RPC node about the address; use a node the user trusts. |
 | PERM-006 | eth_sign method disabled | **A** | `eth_sign`, `eth_signTransaction` and every other unimplemented `eth_sign*` method (any case) are refused with 4200 and never relayed (`web3.rs:198-220`). Test `passthrough_refuses_node_management_and_key_methods` (`web3.rs:1128`). WalletConnect sessions never advertise them, even if the host's `Methods` allow-list names them (`rust/src/walletconnect.rs:651`, test `build_namespaces_never_advertises_refused_methods`, `rust/tests/walletconnect.rs:313`). | Forward WC requests to `Web3:request`; don't answer `eth_sign` in your own handler. |
-| PERM-007~Mobile | Confirmation for requests from WalletConnect | **B** | Session proposals need `WalletConnect:approveSession`. Requests outside the approved chains, methods or accounts are answered with WC errors 5100/5101/5103 before reaching the app (`wcmanager.rs:120-131`; tests `request_violation_enforces_approved_namespaces`, `request_account_violation_enforces_approved_accounts` in `rust/tests/walletconnect.rs`, `requests_outside_approved_namespaces_are_auto_rejected` in `rust/tests/wcmanager_audit.rs`). The rest are events the app must answer. | Route every `wc_session_request` through `Web3:request` so the normal approval prompts fire; never answer a signing method without a prompt. Note [G13](#g13-walletconnect-request-routing): the documented routing is broken today. |
+| PERM-007~Mobile | Confirmation for requests from WalletConnect | **B** | Session proposals need `WalletConnect:approveSession`. Requests outside the approved chains, methods or accounts are answered with WC errors 5100/5101/5103 before reaching the app (`wcmanager.rs` `pump`; tests `request_violation_enforces_approved_namespaces`, `request_account_violation_enforces_approved_accounts` in `rust/tests/walletconnect.rs`, `requests_outside_approved_namespaces_are_auto_rejected` in `rust/tests/wcmanager_audit.rs`). The rest are queued; `WalletConnect:handle {Topic, Id}` runs each through the `Web3:request` pipeline under the origin `wc:<topic>`, so privileged methods raise the normal prompt and refused methods (`eth_sign`, …) are refused; the result or error goes back to the dApp. An EVM request for a chain other than the current network is refused (4901). Tests `approved_session_is_a_wc_origin_connection_and_requests_reach_the_queue`, `eth_sign_over_walletconnect_is_refused`, `claimed_url_is_never_the_origin` (`rust/src/handlers/wc.rs`). | Pass every `wc_session_request` to `WalletConnect:handle` (Dart `walletConnect.handle(req)`); never answer a signing method with `WalletConnect:respond`. |
 | PERM-008~Browser | User consent for dApp access | **A** | `eth_accounts` returns only accounts connected to the exact origin, else `[]` (`web3.rs:96`); `personal_sign`, `eth_signTypedData*`, `eth_sendTransaction` refuse an origin with no connection or an unconnected `from` (`web3.rs:403`, `749`, `802`). `eth_requestAccounts` always raises a `connect` prompt. Test `eth_accounts_is_scoped_to_the_connected_origin` (`web3.rs:1106`). `eth_decrypt` / `eth_getEncryptionPublicKey` and the other wallet-only methods (`solana_*`, `mpurse_*`, `snap_*`, `metamask_*` not implemented) answer 4200 without contacting the RPC node, so the address is not leaked to it (`web3.rs:207`, test `wallet_only_methods_are_refused_without_contacting_the_node`, `web3.rs:1465`). | Nothing. |
 | PERM-009 | User confirmation before switching chains | **A** | `wallet_switchEthereumChain` always raises a `chain_switch` approval, even for a known chain (`web3.rs:500`); unknown chains get 4902. `wallet_addEthereumChain` raises `add_network` (`web3.rs:436`). Approve path tested in `chain_switch_approve_switches_current_network` (`rust/tests/request_approve.rs:162`). | Render `ChainSwitchRequest` / `AddNetworkRequest`; never auto-approve. |
 | PERM-010~Mobile | Confirmation for requests from embedded browser | **A** | Every privileged method goes through `request::run_approved` (`request.rs:42`): connect, message and typed-data signing, transactions, chain add/switch. `wallet_watchAsset` and other unimplemented `wallet_*` methods are refused with 4200 (`web3.rs:193-195`). | Nothing beyond rendering the prompts. |
@@ -127,7 +131,7 @@ time, so nothing is signed without the user unlocking a share.
 | THRE-003 | Phishing dApp detection | **D** | No phishing-domain check. See [G6](#g6-dapp-origin-checks-trusted-homograph-phishing). | Until G6: check the page origin against a phishing list (e.g. MetaMask's `eth-phishing-detect`) before loading it and before showing a connect prompt. |
 | THRE-004 | dApp access disclosure dialog | **C** | `ConnectRequest` carries the origin and the accounts that may be shared. | In the connect dialog, state that the site will see the selected addresses, their balances and activity, and will be able to request signatures and transactions. |
 | THRE-005 | Unknown address detection | **B** | `Recipient:check` returns `isContact` (+ `contact`), `isOwnAccount`, `sentCount` / `sentBefore` / `lastSent` and `firstTime`; `Transaction:simulate` adds a `recipient_first_time` (info) warning. Past sends come from the stored `Transaction` rows (`Transaction:signAndSend` and `Transaction:backfill`; ERC-20 payees read from the calldata). Not covered: sends made with `Account:signAndSendTransaction` (no row is stored), Solana SPL sends (the row holds the token account), and the browser build, which has no `Transaction` table (`historyCovered: false`). Tests: `contact_lookalike_and_first_time`, `past_sends_count_and_lookalike` (`handlers/recipient.rs`). | Show the first-time notice on the confirm screen; if you send through `Account:signAndSendTransaction` or keep history elsewhere, add your own "sent before" signal. |
-| THRE-006 | Full dApp URL display | **B** | `req.host` is the full `scheme://host[:port]` of the requesting frame, never reduced to a parent domain (`web3.rs:835`). | Show the full origin (scheme, every subdomain, port), never truncated or ellipsised. For WalletConnect, label the dApp's self-reported URL as unverified. |
+| THRE-006 | Full dApp URL display | **B** | `req.host` is the full `scheme://host[:port]` of the requesting frame, never reduced to a parent domain (`web3.rs:835`). | Show the full origin (scheme, every subdomain, port), never truncated or ellipsised. For WalletConnect, `req.host` is `wc:<topic>`: show "WalletConnect session" plus `Value.claimedPeer.url` (Dart `req.claimedPeer`), which libwallet marks `verified: false`, as "claims to be … (unverified)". |
 | THRE-007 | Malicious or spam token filtering | **A** | By design: libwallet never auto-discovers tokens or NFTs. The token list is the curated registry (`rust/src/curated.rs`) plus tokens the user adds; the `Nft` table is never filled from an indexer. Airdropped spam never appears. | If you add an indexer, hide unknown assets by default. |
 | PHYS-001 | Clipboard seed phrase leak prevention | **C** | Mnemonics reach the app only through `Wallet:generateMnemonic` and the export endpoints. | Warn before copying a secret, clear the clipboard after a short delay, and block screenshots on the secret screens (Android `FLAG_SECURE`, iOS secure text field / capture detection). |
 | PHYS-002~Mobile | Robust authentication | **B** | `Vault` secure backend: a per-entry key in the Secure Enclave / Keystore behind biometrics or device passcode (`Vault:capabilities`, `Vault:create {Backend:"secure"}`); passwords use Argon2id. Wrong passwords on a password entry back off: 3 free tries, then 1 s doubling to 5 min, per entry, in memory, reset on success; inside the wait the attempt fails at once with the retry time (`rust/src/vault/session.rs`, `unseal_throttled`; test `unlock_backs_off_after_wrong_passwords`). | Prefer the secure backend; reject weak PINs; show the retry time; throttle any password prompt that doesn't go through a vault entry (a plain `Password` share). |
@@ -167,7 +171,7 @@ time, so nothing is signed without the user unlocking a share.
 | 4.9 | Show ENS name of destination | **B** | `Names:resolve` (name → address, homograph refusal in `rust/src/names.rs`) and `Names:reverse {Address, Chain?, RPC?}` (`rust/src/handlers/names.rs`, `names::reverse_ens` / `reverse_sns`): the ENS primary name, or the SNS primary domain for Solana, returned only when it resolves forward to the same address (`status: verified`); a reverse record that does not is `unverified` and its name is withheld. Native builds only. Tests: `reverse_ens_returns_a_forward_verified_name`, `reverse_ens_rejects_a_spoofed_reverse_record` (`handlers/names.rs`), `reverse_sns_returns_a_forward_verified_primary`, `reverse_sns_rejects_a_stale_or_spoofed_primary` (`names.rs`). | Show the name the user typed, or the verified reverse name, next to the full address. |
 | 4.10 | Friendly tx details (contract, function, spender, amount, gas) | **B** | See VERI-003 / VERI-005. | Render `decodedMethod`, `decodedArgs`, effects, fee. |
 | 4.11 | Show EIP-712 domain + only the signed struct | **B** | Declared-only reduction is enforced (`web3.rs:688`); domain is in the typed data. | Display `domain` and the primary struct. |
-| 4.12 | Separate dApp-sourced from wallet info | **C** | The WebView path passes no dApp-chosen title, only the origin. WalletConnect metadata (`name`, `url`, `icons`) is dApp-supplied. | Frame dApp-supplied strings visually, cap their length, never let them sit where wallet text goes. |
+| 4.12 | Separate dApp-sourced from wallet info | **C** | The WebView path passes no dApp-chosen title, only the origin. WalletConnect metadata (`name`, `url`, `icons`) is dApp-supplied; on prompts it arrives as `Value.claimedPeer` with `verified: false`, length-capped and with `https:` icons only. | Frame dApp-supplied strings visually, cap their length, never let them sit where wallet text goes. |
 | 4.13 | Parse well-known EIP-712 protocols | **B** | See VERI-004: `typedDataSummary` for Permit, DAI permit, Permit2 and Seaport. | Show the summary. |
 | 4.14 | Do not truncate dApp domain | **B** | See THRE-006. | Show the full origin. |
 | 4.15 | Review all data before sign is enabled | **C** | See VERI-007. | Scroll gate. |
@@ -222,8 +226,9 @@ libwallet request to use. "Dart" refers to `LibwalletClient`.
 3. **WalletConnect proposals**: show the dApp's self-reported `name`/`url`
    as unverified. `WalletConnect:approveSession` offers only the methods
    `Web3:request` implements when you pass no `Methods`, and never
-   `eth_sign` / `eth_decrypt`. Forward each session request to
-   `Web3:request` (PERM-007).
+   `eth_sign` / `eth_decrypt`. Pass each session request to
+   `WalletConnect:handle {Topic, Id}`; its prompts have host `wc:<topic>`
+   and an unverified `claimedPeer` (PERM-007, THRE-006).
 4. **Frame origin**: pass the requesting frame's origin to `Web3:request`
    from the WebView's per-frame message API (WSC 6.2).
 5. **Injection timing**: inject `Web3:injectionScript` at document start where
@@ -354,32 +359,6 @@ Files: `rust/src/handlers/request.rs` (`approve_chain_switch`),
 `rust/src/handlers/network.rs` (`set_current`), `web3.rs`
 (`connection_route`, revoke arm).
 
-### G13. WalletConnect request routing
-
-The documented flow in `dart/doc/walletconnect_integration.md` (Step 4)
-does not work today, for three reasons:
-
-- It calls `web3.request(url: …)`, a parameter that no longer exists
-  (`origin` is required).
-- It uses the dApp's self-reported metadata URL as the origin, which an
-  attacker can set to anything.
-- No `ConnectedSite` exists for that origin, so every signing request fails
-  with "no addr available".
-
-Fix:
-
-- Have `WalletConnect:approveSession` record the approved accounts under an
-  origin of `wc:<sessionTopic>`, and drop that record on disconnect or
-  expiry.
-- Provide a `WalletConnect:handle {Topic, Id}` that runs the request through
-  `Web3:request` under that origin, with the claimed URL carried as
-  `claimedUrl`.
-- Optionally verify the origin through the WalletConnect Verify API.
-
-Then fix the guide. PERM-007, THRE-006.
-Files: `rust/src/wcmanager.rs`, `rust/src/handlers/wc.rs`,
-`dart/lib/src/api/wallet_connect_api.dart`,
-`dart/doc/walletconnect_integration.md`.
 
 ### G14. Explorer URL validation
 
@@ -477,9 +456,16 @@ Other properties that matter for a test setup:
   [webview_integration.md](../dart/doc/webview_integration.md): yes**, for
   the extension campaign and `WSR-PERM-010~Mobile`. Nothing in the dApp
   depends on a particular wallet brand.
-- **WalletConnect (mobile campaign): not until [G13](#g13-walletconnect-request-routing).**
-  Pairing and session approval work, but signing requests routed as the
-  guide shows fail.
+- **WalletConnect (mobile campaign): not yet, now because of the relay
+  transport.** Request routing works: approved sessions are connected as
+  `wc:<topic>` and `WalletConnect:handle` sends their requests through the
+  normal prompts, so `WSR-PERM-007~Mobile` and the WalletConnect transport
+  of the other checks can be exercised once a session exists. But the core
+  dials plain `ws://` relays only (`walletconnect::connect_ws`): no TLS and
+  no project-id authentication, so it cannot reach the public relay that
+  the campaign's Reown AppKit dApp uses. A TLS-terminating, authenticating
+  proxy in front of it, or `wss://` + project-id support in `connect_ws`,
+  is what is left.
 
 ### Steps a human can follow today
 
@@ -497,8 +483,12 @@ Other properties that matter for a test setup:
 5. For each step, do what the wizard says (usually reject). Take screenshots
    of your app's prompts; they are the evidence the WSR needs.
 6. Skip the WalletConnect-only mobile checks (`WSR-PERM-002~Mobile`,
-   `WSR-PERM-007~Mobile`, and the mobile transport of the others) until G13
-   is fixed.
+   `WSR-PERM-007~Mobile`, and the mobile transport of the others) until the
+   core can reach the public WalletConnect relay (see above). The routing
+   they test is in place: wire `WalletConnect:handle` as in
+   [walletconnect_integration.md](../dart/doc/walletconnect_integration.md),
+   and keep Polygon current, since requests for another chain are refused
+   with 4901.
 
 What to expect from libwallet itself:
 
