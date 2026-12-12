@@ -244,7 +244,7 @@ fn eth_call_string(rpc: &str, to: &str, selector: &str) -> Result<String, ApiErr
 /// Decode an ABI-encoded string return value (ERC-20 / TRC-20 `name()` /
 /// `symbol()`). The offset/length words are attacker-controlled, so every
 /// bound is range-checked before slicing.
-fn decode_abi_string(raw: &[u8]) -> String {
+pub(super) fn decode_abi_string(raw: &[u8]) -> String {
     // ABI string: [offset(32)][length(32)][bytes]. Accept the canonical
     // offset==32 layout with a bounded length; otherwise fall back to raw.
     if raw.len() >= 64 {

@@ -6,6 +6,8 @@
 // account::balance_impl / sign_and_send_impl directly, not through route().
 pub(crate) mod account;
 pub(crate) mod airgap;
+// Token:allowances / Token:buildRevoke (approval listing and revoke, G8).
+pub(crate) mod allowance;
 pub(crate) mod ledger;
 pub(crate) mod signer;
 pub(crate) mod catcard;
@@ -465,6 +467,10 @@ pub fn route(handle: &Handle, path: &str, verb: &str, params: &Value) -> ApiResu
         "Token:listCurated" => token::list_curated(&handle.env, params),
         #[cfg(not(target_arch = "wasm32"))]
         "Token:discoverToken" => token::discover_token(&handle.env, params),
+        // The browser awaits allowance::allowances from dispatch::handle_parsed_async.
+        #[cfg(not(target_arch = "wasm32"))]
+        "Token:allowances" => crate::rt::block_on(Box::pin(allowance::allowances(&handle.env, params))),
+        "Token:buildRevoke" => allowance::build_revoke(&handle.env, params),
         "Nft" => nft::route(&handle.env, verb, params),
         #[cfg(not(target_arch = "wasm32"))]
         "Transaction" => transaction::route(&handle.env, verb, params),

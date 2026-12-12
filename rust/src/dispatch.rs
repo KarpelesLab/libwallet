@@ -180,6 +180,7 @@ async fn handle_parsed_async(handle: &Handle, req: &mut Request) -> String {
         (p, _) if p.starts_with("CatCard:") => crate::handlers::catcard::route(&handle.env, &p["CatCard:".len()..], &req.params).await,
         (p, _) if p.starts_with("KeyTool:") => crate::handlers::keytool::route(&p["KeyTool:".len()..], &req.params).await,
         ("Transaction:simulate", _) => crate::handlers::simulate::simulate_impl(&handle.env, &req.params).await,
+        ("Token:allowances", _) => crate::handlers::allowance::allowances(&handle.env, &req.params).await,
         _ => return route_bound(handle, req),
     };
     match out {
