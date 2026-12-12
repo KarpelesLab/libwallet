@@ -69,8 +69,9 @@
 - **Pending requests carry what the approval sheet shows.** The request
   fields the models promised are now filled when libwallet raises the
   request. `TransactionSignRequest`: `from`, `network` / `networkId` /
-  `networkName`, `sizeBytes` (Solana / Bitcoin), `evmTransaction`, and a
-  simulation run before the prompt (`decodedMethod`, `decodedArgs`,
+  `networkName`, `sizeBytes` (Solana / Bitcoin), `evmTransaction`, the
+  `Recipient:check` warnings for the payee (always, even without a
+  simulation), and a simulation run before the prompt (`decodedMethod`, `decodedArgs`,
   `effects`, `balanceChanges`, `willRevert` / `revertReason`, fee, Solana
   logs / units, Bitcoin inputs / outputs / fee, its `warnings`). It is
   best-effort and bounded: `Web3Api.setSimulationTimeout` (default 2.5 s,
