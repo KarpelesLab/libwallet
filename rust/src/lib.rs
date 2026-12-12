@@ -23,6 +23,7 @@ pub mod bip39;
 pub mod hdderive;
 pub mod solana;
 pub mod walletcore;
+pub mod password_policy;
 pub mod vault;
 // SQLite persistence — graphitesql is pure Rust with a wasm in-memory VFS.
 // (Compiled for wasm now; its consumers migrate in later steps — hence the

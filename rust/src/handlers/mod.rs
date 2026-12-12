@@ -351,6 +351,7 @@ pub fn route(handle: &Handle, path: &str, verb: &str, params: &Value) -> ApiResu
         "Quote:get" => quote::get(&handle.env, params),
         "StoreKey:create" => storekey::create(&handle.env, params),
         "StoreKey:derivePassword" => storekey::derive_password(&handle.env, params),
+        "Password:check" => crate::password_policy::request(params).map_err(|e| ApiError::new(400, e)),
         #[cfg(not(target_arch = "wasm32"))]
         "WalletConnect:start" => wc::start(&handle.env, params),
         #[cfg(not(target_arch = "wasm32"))]
