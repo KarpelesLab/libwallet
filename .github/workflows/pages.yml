@@ -71,6 +71,9 @@ jobs:
       - name: Test the KeyTool (memory-only keys) in the built WASM
         run: node web/tools/test-keytool.mjs web/pkg
 
+      - name: Test KeyTool transactions (Bitcoin, EVM, Solana; offline) in the built WASM
+        run: node web/tools/test-keytool-tx.mjs web/pkg
+
       - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@v3
         with:

@@ -30,6 +30,10 @@ wasm build): every call is a `KeyTool:<action>` request.
   labels, curves, public keys, addresses, signatures. Error messages never
   echo key material, and the Rust `Debug` output of a key shows its id, curve
   and label only.
+- **No network unless asked.** Building, signing and previewing are
+  offline. Only the requests and flags documented as online contact a
+  node, and an RPC call shows that node your addresses and your IP (see
+  [Transactions](#transactions)).
 - **No guessing.** An input with several readings (64 hex characters are a
   secp256k1 key, an Ed25519 seed and an Ed25519 scalar at once) is not
   imported: the reply lists the readings and the caller chooses.
