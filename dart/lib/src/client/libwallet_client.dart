@@ -259,16 +259,17 @@ class LibwalletClient {
 
   /// Stream of incoming WalletConnect v2 session proposals — one per
   /// inbound `wc_sessionPropose`. Call
-  /// `client.walletConnect.approveSession(proposal.pairingTopic, …)` or
+  /// `client.walletConnect.approveSession(proposal, …)` or
   /// `rejectSession(proposal.pairingTopic)` in response.
   Stream<WcSessionProposal> get walletConnectProposals => events
       .where((e) => e.event == 'wc_session_propose')
       .map((e) => WcSessionProposal.fromJson(e.data));
 
   /// Stream of incoming WalletConnect v2 `wc_sessionRequest` events —
-  /// JSON-RPC calls a connected dApp wants the wallet to execute. Route
-  /// through `client.web3.request(...)` and reply with
-  /// `client.walletConnect.respond(...)`.
+  /// JSON-RPC calls a connected dApp wants the wallet to execute. Answer
+  /// each with `client.walletConnect.handle(req)`, which runs it through
+  /// the approval pipeline under the origin `wc:<topic>` and replies to
+  /// the dApp.
   Stream<WcSessionRequest> get walletConnectRequests => events
       .where((e) => e.event == 'wc_session_request')
       .map((e) => WcSessionRequest.fromJson(e.data));

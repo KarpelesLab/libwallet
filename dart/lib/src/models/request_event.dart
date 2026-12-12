@@ -4,6 +4,7 @@ import 'dart:typed_data';
 import 'account.dart';
 import 'network.dart';
 import 'transaction.dart';
+import 'wc_session.dart';
 
 /// A Web3 request awaiting user action.
 ///
@@ -66,6 +67,21 @@ sealed class PendingRequest {
   bool get isAccepted => status == 'accepted';
   bool get isRejected => status == 'rejected';
   bool get isTimedOut => status == 'timedout';
+
+  /// Whether the request came over WalletConnect: its [host] is then the
+  /// session's synthetic origin `wc:<topic>`, not a web origin.
+  bool get isWalletConnect => host.startsWith('wc:');
+
+  /// For a WalletConnect request, the dApp's self-reported name/url/icons
+  /// — UNVERIFIED (see [WcClaimedPeer]). Null otherwise.
+  WcClaimedPeer? get claimedPeer {
+    final v = rawValue;
+    if (v is Map && v['claimedPeer'] is Map) {
+      return WcClaimedPeer.fromJson(
+          Map<String, dynamic>.from(v['claimedPeer'] as Map));
+    }
+    return null;
+  }
 
   /// Parse a request from its JSON wire shape. Dispatches to the correct
   /// concrete subtype based on the `Type` field.

@@ -123,7 +123,7 @@ export 'src/models/swap_quote.dart'
         SwapError;
 export 'src/models/unsigned_transaction.dart' show UnsignedTransaction;
 export 'src/models/wc_session.dart'
-    show WcSession, WcSessionProposal, WcSessionRequest;
+    show WcClaimedPeer, WcSession, WcSessionProposal, WcSessionRequest;
 export 'src/api/ledger_api.dart'
     show
         LedgerApi,

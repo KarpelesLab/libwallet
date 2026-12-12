@@ -73,6 +73,27 @@
   0, 0)`) as a `RevokeTransaction` whose `transaction` goes to the usual
   sign-and-send call. Also in the browser build. The log scan tells the RPC
   node which address you are asking about. Covers WSR-PERM-005.
+- **(change) WalletConnect requests go through the approval pipeline.**
+  Approving a session now records its approved accounts as the connection
+  of a synthetic origin `wc:<sessionTopic>`; the dApp's self-reported URL is
+  never used as an origin. New `WalletConnect:handle {Topic, Id}` (Dart
+  `walletConnect.handle(req)`) runs a received `wc_sessionRequest` through
+  the same `Web3:request` pipeline as the WebView: privileged methods raise
+  the usual prompt, refused methods such as `eth_sign` stay refused, and the
+  result or error is published to the dApp. Prompts for such requests have
+  `host` `wc:<topic>` and a `claimedPeer` (`{name, url, icons, verified:
+  false}`, Dart `PendingRequest.claimedPeer` / `WcClaimedPeer`) to show as
+  "claims to be … (unverified)". An EVM request for a chain other than the
+  wallet's current network is refused with 4901. `WalletConnect:disconnect`,
+  a peer's `wc_sessionDelete`, session expiry and deleting the session's
+  `Web3/Connection` rows all revoke it: the connection is deleted, open
+  prompts are rejected, and later requests are refused (4100). The old
+  guide's `web3.request(url: peerMetadata.url)` routing never worked; use
+  `handle`. Dart: `approveSession` now takes the `WcSessionProposal` (it
+  must send the proposal id and payload) and returns the session topic;
+  `pair` and `start` send the parameter names the core reads (`Uri`,
+  `RelayUrl`).
+
 - **Docs: Wallet Security Framework.** New
   `docs/wallet-security-framework.md` maps every Coinspect Wallet Security
   Framework control (WSC) and Wallet Security Ranking / Benchmark check

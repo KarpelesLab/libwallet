@@ -86,7 +86,8 @@ class WcSessionProposal {
   /// dApp-chosen proposal id (echoed in the JSON-RPC response).
   final int proposalId;
 
-  /// dApp metadata (name, description, url, icons).
+  /// dApp metadata (name, description, url, icons), self-reported and
+  /// UNVERIFIED.
   final Map<String, dynamic> proposer;
 
   /// Full proposal payload — `{requiredNamespaces, optionalNamespaces,
@@ -138,7 +139,9 @@ class WcSessionRequest {
   /// Method-specific parameters (shape depends on [method]).
   final dynamic params;
 
-  /// Peer metadata copied from the session for convenience.
+  /// The dApp's self-reported metadata (name, url, icons), copied from the
+  /// session. UNVERIFIED: any dApp can claim any URL. Show it as "claims to
+  /// be …", never as the origin. The origin is the session, `wc:<topic>`.
   final Map<String, dynamic> peerMetadata;
 
   const WcSessionRequest({
@@ -159,5 +162,37 @@ class WcSessionRequest {
         peerMetadata: json['peerMetadata'] is Map
             ? Map<String, dynamic>.from(json['peerMetadata'] as Map)
             : const <String, dynamic>{},
+      );
+}
+
+/// The self-reported identity of a WalletConnect dApp, attached to the
+/// approval prompts its requests raise (`PendingRequest.claimedPeer`).
+///
+/// UNVERIFIED: these are whatever the dApp put in its session proposal.
+/// Render them as "claims to be [url] (unverified)", framed apart from
+/// wallet text, and do not fetch [icons] without the user's consent.
+class WcClaimedPeer {
+  final String name;
+  final String url;
+
+  /// `https:` icon URLs only, at most four.
+  final List<String> icons;
+
+  /// Always false today (no WalletConnect Verify API check).
+  final bool verified;
+
+  const WcClaimedPeer({
+    required this.name,
+    required this.url,
+    required this.icons,
+    required this.verified,
+  });
+
+  factory WcClaimedPeer.fromJson(Map<String, dynamic> json) => WcClaimedPeer(
+        name: (json['name'] as String?) ?? '',
+        url: (json['url'] as String?) ?? '',
+        icons: (json['icons'] as List?)?.whereType<String>().toList() ??
+            const [],
+        verified: json['verified'] == true,
       );
 }

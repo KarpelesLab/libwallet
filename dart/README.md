@@ -139,10 +139,11 @@ await client.walletConnect.start(projectId: myProjectId);
 final topic = await client.walletConnect.pair(scannedUri);
 
 client.walletConnectProposals.listen((proposal) async {
-  // show approval sheet, then approveSession / rejectSession
+  // show approval sheet, then approveSession(proposal, …) / rejectSession
 });
 client.walletConnectRequests.listen((req) async {
-  // route through client.web3.request, reply via walletConnect.respond
+  // libwallet prompts (origin wc:<topic>) and answers the dApp itself
+  await client.walletConnect.handle(req);
 });
 ```
 
