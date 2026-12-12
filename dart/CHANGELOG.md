@@ -66,6 +66,40 @@
   empty `projectId` that URL is dialled without authentication). Stored
   active sessions are resubscribed on `start`. Before this, the core only
   dialled `ws://` and ignored `projectId`. Native only, as before.
+- **Pending requests carry what the approval sheet shows.** The request
+  fields the models promised are now filled when libwallet raises the
+  request. `TransactionSignRequest`: `from`, `network` / `networkId` /
+  `networkName`, `sizeBytes` (Solana / Bitcoin), `evmTransaction`, and a
+  simulation run before the prompt (`decodedMethod`, `decodedArgs`,
+  `effects`, `balanceChanges`, `willRevert` / `revertReason`, fee, Solana
+  logs / units, Bitcoin inputs / outputs / fee, its `warnings`). It is
+  best-effort and bounded: `Web3Api.setSimulationTimeout` (default 2.5 s,
+  0 = off); when it fails or times out, new `effectsUnavailable` says why
+  and `warnings` gains `simulation_unavailable`. It never changes what is
+  signed. `MessageSignRequest`: `from`, `structuredData` /
+  `structuredPrimaryType` / `structuredDomain` (the declared-only document
+  that is signed), `verifyingContractLabel`, and a `message_not_text`
+  warning for a message that is not readable text. `ChainSwitchRequest`:
+  `currentNetwork` / `targetNetwork` are Network objects (**(change)**
+  `targetNetwork` was a string id on the wire; the id is now
+  `targetNetworkId`), `isNewNetwork`, `candidateAccounts`.
+  `AddNetworkRequest`: `isKnown`, `knownName`, `alreadyExists`, and new
+  `warnings` (`network_symbol_mismatch`). `Network.fromJson` accepts a
+  network without `Created` / `Updated`.
+- **Provider events.** `js:chainChanged` `{host, chainId}` is now emitted,
+  once per connected origin (and to the origin that asked), when an
+  approved `wallet_switchEthereumChain` or `Network:setCurrent` changes the
+  EVM chain. `js:accountsChanged` `{host, accounts}` is emitted when a
+  connection is removed (`wallet_revokePermissions`, `solana_disconnect`,
+  `Web3/Connection` delete): `[]` once the origin has none left. Forward
+  each event only to frames of its `host`; the provider also ignores any
+  event tagged for another origin.
+- **`TransactionApi.validateAddress`** wraps `Address:validate`
+  (new `AddressValidation`: `valid`, `checksummed`, `warning`, `error`).
+- **(change) Recovery sweep** accepts an all-uppercase EVM destination, as
+  every EVM signer does; a bad mixed-case checksum is still refused.
+- Docs: the WebView guide injects at document start, and no longer
+  promises a `WatchAssetRequest` (`wallet_watchAsset` is refused with 4200).
 - **EIP-55 checks on every EVM signing path.** **(change)** A recipient
   written in mixed case must be its exact EIP-55 checksum on every EVM
   signer: the Ledger, air-gap, CatCard and Bitfi flows used to sign such a

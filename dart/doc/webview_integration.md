@@ -8,7 +8,7 @@ real-time state updates.
 The libwallet side is already done. What the host app has to do:
 
 1. Ask libwallet for the injected JS blob (`client.web3.injectionScript(...)`).
-2. Run it in the WebView on every page load.
+2. Run it in the WebView on every page load, at document start.
 3. Forward JS-initiated RPC calls to libwallet (`client.web3.request(...)`)
    and route responses back into the WebView.
 4. Forward libwallet events (`client.jsEvents`) into the WebView.
@@ -68,7 +68,6 @@ final js = await client.web3.injectionScript(
   uuid: Uuid().v4(),                     // fresh per page load (spec requirement)
   icon: 'data:image/svg+xml;base64,...', // or https://... URL
   bridge: 'libwalletBridge',             // name of the JS channel you install
-  host: currentPageUrl,                  // optional — pre-fills connected accounts
 );
 ```
 
@@ -169,28 +168,35 @@ origin is the *real requesting frame's* origin.
 
 ## Step 3 — inbound: libwallet events → WebView
 
-libwallet emits `js:accountsChanged` and `js:chainChanged` events
-whenever the connected account set or current chain changes. The
-provider's `__libwalletEvent(name, data)` entry point re-dispatches
-them per standard (EIP-1193 emit, mpurse `updateEmitter`, etc.).
+libwallet emits `js:accountsChanged` and `js:chainChanged` events, each
+tagged with the origin (`host`) it is for. The provider's
+`__libwalletEvent(name, data)` entry point re-dispatches them per
+standard (EIP-1193 emit, mpurse `updateEmitter`, etc.).
+
+| Event | Data | When |
+|---|---|---|
+| `js:accountsChanged` | `{"host", "accounts": ["0x…"]}` | A `connect` approval added an account to `host`; a connection of `host` was removed (`wallet_revokePermissions`, `solana_disconnect`, `client.web3Connections` delete). `accounts` is what `eth_accounts` now returns there: `[]` once nothing is left. |
+| `js:chainChanged` | `{"host", "chainId": "0x89"}` | The EVM chain changed: an approved `wallet_switchEthereumChain`, or `client.networks.setCurrent(...)` to an EVM network on another chain. One event per connected origin, plus the origin that asked for the switch. Origins with no connection get none. |
 
 ```dart
-client.jsEvents.listen((event) {
+client.jsEvents.listen((event) async {
   // event.jsEventName is 'accountsChanged' or 'chainChanged'
+  final host = event.data['host'];
+  final page = Uri.parse(await webview.currentUrl() ?? '').origin;
+  if (host != page) return; // another origin's event
   final name = jsonEncode(event.jsEventName);
   final data = jsonEncode(event.data);
   webview.runJavaScript('__libwalletEvent($name, $data)');
 });
 ```
 
-`js:accountsChanged` is per origin: its data is
-`{"host": "https://dapp.example", "accounts": ["0x…"]}`, where `host` is
-the origin whose connection changed and `accounts` is exactly what
-`eth_accounts` now returns for that origin (EVM addresses only). Forward
-it only to frames of that origin — never to the top page or to other
-frames when `host` differs, or one site learns the accounts connected to
-another. The provider also drops an `accountsChanged` whose `host` is not
-its own `location.origin`, as a second line of defence.
+Both are per origin. Forward an event only to frames of its `host` —
+never to the top page or to other frames when `host` differs, or one
+site learns the accounts connected to another, or that the user is
+active elsewhere. The provider also drops any event whose `host` is not
+its own `location.origin`, as a second line of defence. With
+main-frame-only injection, that means: deliver it when `host` is the
+current page's origin, drop it otherwise.
 
 Use a single, long-lived subscription — don't re-subscribe per page
 load (the host's event stream is the same across navigations).
@@ -223,10 +229,16 @@ client.pendingRequests.listen((req) async {
       // mpurse_signRawTransaction. Branch on req.chain / req.method
       // for chain-specific copy; the decoded payload (effects,
       // balanceChanges, warnings, fee, etc.) drives the sheet.
+      // libwallet simulated the transaction before raising the
+      // request (bounded by web3.setSimulationTimeout). When it
+      // could not, req.effectsUnavailable says why and the effects
+      // are empty: tell the user the outcome is unknown.
       final ok = await showTransactionSheet(
         host: req.host,
+        from: req.from,
         chain: req.chain,
         method: req.method,
+        effectsUnavailable: req.effectsUnavailable,
         decodedMethod: req.decodedMethod,
         decodedArgs: req.decodedArgs,
         effects: req.effects,
@@ -260,6 +272,7 @@ client.pendingRequests.listen((req) async {
       //
       final ok = await showMessageSheet(
         host: req.host,
+        from: req.from,
         chain: req.chain,
         method: req.method,
         text: req.messageText,
@@ -267,6 +280,7 @@ client.pendingRequests.listen((req) async {
         structured: req.structuredData,
         primaryType: req.structuredPrimaryType,
         domain: req.structuredDomain,
+        verifyingContractLabel: req.verifyingContractLabel,
         isSiwe: req.isSiwe,
         isSiws: req.isSiws,
         siweFields: req.siweFields,
@@ -279,68 +293,36 @@ client.pendingRequests.listen((req) async {
 
     case AddNetworkRequest():
       // dApp called wallet_addEthereumChain — pure add, no
-      // switch. Show the proposed network. On approve, libwallet
-      // saves the Network record without activating it (distinct
-      // from ChainSwitchRequest below which DOES switch). No
-      // host-side `networks.setCurrent` call needed.
-      final ok = await showAddNetworkSheet(req.host, req.network);
+      // switch. Show the proposed network next to what the chain
+      // registry knows (req.isKnown / req.knownName) and every
+      // req.warnings entry. On approve, libwallet saves the Network
+      // record without activating it (distinct from
+      // ChainSwitchRequest below which DOES switch). No host-side
+      // `networks.setCurrent` call needed.
+      final ok = await showAddNetworkSheet(
+        host: req.host,
+        network: req.network,
+        isKnown: req.isKnown,
+        knownName: req.knownName,
+        warnings: req.warnings,
+      );
       ok
           ? await client.requests.approve(req.id)
           : await client.requests.reject(req.id);
 
     case ChainSwitchRequest():
-      // Every network switch comes through this single request
-      // type. Two shapes:
-      //
-      //   • Pre-specified target (req.targetNetwork != null):
-      //     dApp explicitly asked for a specific chain via
-      //     wallet_switchEthereumChain. UI shows a confirm
-      //     sheet, user picks only an account. When
-      //     req.isNewNetwork is true, approval implies
-      //     Add + Switch — surface the added risk in the copy.
-      //
-      //   • Picker (req.targetNetwork == null): dApp triggered
-      //     a cross-family action (e.g. solana_signTransaction
-      //     while the wallet is on EVM). UI shows both a
-      //     network and an account picker.
-      //
-      // On approve libwallet atomically: Saves the network
-      // if new, calls SetCurrent, and connects the dApp to
-      // the chosen account. The host does NOT need a separate
-      // `networks.setCurrent(...)` call afterwards.
-      if (req.targetNetwork != null) {
-        final account = await showTargetSwitchSheet(
-          host: req.host,
-          target: req.targetNetwork!,
-          isNew: req.isNewNetwork,
-          accounts: req.candidateAccounts,
-        );
-        if (account == null) {
-          await client.requests.reject(req.id);
-        } else {
-          await client.requests.approve(req.id, accounts: [account.id]);
-        }
-      } else {
-        final pick = await showChainAccountPicker(
-          family: req.requestedFamily, // "evm" / "solana" / "bitcoin"
-          method: req.requestedMethod, // for UI copy
-          currentNetwork: req.currentNetwork,
-          networks: req.candidateNetworks,
-          accounts: req.candidateAccounts,
-        );
-        if (pick == null) {
-          await client.requests.reject(req.id);
-        } else {
-          await client.requests.approve(
-            req.id,
-            network: pick.network.id,
-            accounts: [pick.account.id],
-          );
-        }
-      }
-
-    case WatchAssetRequest():
-      final ok = await showWatchAssetSheet(req.host, req.token);
+      // dApp called wallet_switchEthereumChain. Show the current and
+      // target networks; when req.isNewNetwork is true the target is
+      // a chain-registry network the user never saved (say so).
+      // On approve libwallet makes the target the current network
+      // and emits js:chainChanged; the connected accounts are
+      // unchanged. No `networks.setCurrent(...)` call needed.
+      final ok = await showSwitchSheet(
+        host: req.host,
+        from: req.currentNetwork,
+        to: req.targetNetwork,
+        isNew: req.isNewNetwork,
+      );
       ok
           ? await client.requests.approve(req.id)
           : await client.requests.reject(req.id);
@@ -364,14 +346,15 @@ once and never asks again. Before you build a workaround, check here.
 
 ### Who actually switches the network on approval?
 
-**libwallet does — server-side, atomically with `approve()`.** Every
-network switch (whether from `wallet_switchEthereumChain` or an
-implicit cross-family action method) flows through a single
-`ChainSwitchRequest`. On approve libwallet calls `SetCurrent`
-(and `Save` first if the chain is freshly proposed) before the
-original RPC handler returns to the dApp. A `chainChanged` event is
-then broadcast on `client.jsEvents` and the EIP-1193 provider
-re-emits it.
+**libwallet does — server-side, atomically with `approve()`.** A
+`wallet_switchEthereumChain` raises a `ChainSwitchRequest`. On approve
+libwallet makes the target the current network (a chain-registry
+network the user never saved is selected as is, not saved) before the
+original RPC handler returns to the dApp. A `js:chainChanged` event is
+then broadcast on `client.jsEvents` for each connected origin and the
+requesting one, and the EIP-1193 provider re-emits it. The same event
+goes out when your own UI changes the network with
+`client.networks.setCurrent(...)`.
 
 The host should **not** call `client.networks.setCurrent(...)` after
 `requests.approve(...)`. Doing so is harmless (it's a no-op since
@@ -382,18 +365,11 @@ the switch didn't happen.
 
 ### Who switches the connected account?
 
-For `ChainSwitchRequest`, libwallet **both** switches the current
-network AND saves a `ConnectedSite` for `(host, account)` on
-approval — the user's pick is treated as implicit consent for the
-dApp to use that account. The original action method then proceeds
-against the new state, with the dApp already considered connected.
-
-Apps may still see a follow-up `ConnectRequest` if the original
-method was `eth_requestAccounts` / `solana_connect` /
-`mpurse_getAddress` — the connect handlers don't (yet) skip the
-prompt when a ConnectedSite already exists. For now: render the
-second prompt; the user will see "Connect <dApp>?" and can confirm
-once more. Tracked as a follow-up.
+Nobody: a chain switch does not change which accounts a dApp is
+connected to. EVM addresses are the same on every EVM chain, so the
+dApp keeps the account(s) it was given at connect time.
+`ChainSwitchRequest.candidateAccounts` is there for context only, and
+`accounts` passed to `approve` is ignored for a chain switch.
 
 ### EIP-2255 permissions wire shape
 
@@ -436,35 +412,64 @@ Handled fully server-side — no `PendingRequest` fires. Per EIP-2255,
 revoking shouldn't require user confirmation (the dApp is asking the
 wallet to forget about it), so we just drop every `ConnectedSite`
 row for the host and return `null`. The next call to `eth_accounts`
-returns `[]`; a `chainChanged` / `accountsChanged` is NOT emitted
-since there's no signed-in account left to change.
+returns `[]`, and a `js:accountsChanged` `{host, accounts: []}` is
+emitted for that origin, as it is when your UI deletes a connection
+through `client.web3Connections`, so an open page drops the account it
+cached.
+
+### `wallet_watchAsset`
+
+Not supported: libwallet refuses it with EIP-1193 error 4200 before any
+prompt, so a host never receives a `WatchAssetRequest` (the type exists
+only for forward compatibility). To track a token, use your own UI and
+`client.tokens`.
 
 If you see `failed to decode response to wallet_revokePermissions:
 invalid character 'm' looking for beginning of value`, you're on a
 build older than 0.3.21 — that's the chain RPC relay returning a
 plain "method not found" string. Update libwallet.
 
-## Step 5 — inject on every page load
+## Step 5 — inject at document start, on every page load
+
+Inject the script **before the page's own scripts run**, in every new
+document, so a dApp that looks for `window.ethereum` (or listens for
+the EIP-6963 announce) as soon as it loads finds it:
+
+- iOS / macOS `WKWebView`: a `WKUserScript` with
+  `injectionTime: .atDocumentStart`, `forMainFrameOnly: true`.
+- Android: `WebViewCompat.addDocumentStartJavaScript(webView, js,
+  setOf("*"))` (AndroidX WebKit, when
+  `WebViewFeature.DOCUMENT_START_SCRIPT` is supported).
+- `flutter_inappwebview`: a `UserScript` with
+  `injectionTime: UserScriptInjectionTime.AT_DOCUMENT_START`,
+  `forMainFrameOnly: true`.
 
 ```dart
-webview.setNavigationDelegate(NavigationDelegate(
-  onPageFinished: (url) async {
-    final js = await client.web3.injectionScript(
-      name: 'MyWallet',
-      rdns: 'com.example.mywallet',
-      uuid: Uuid().v4(), // fresh UUIDv4 per load — spec requirement
-      icon: iconDataUrl,
-      bridge: 'libwalletBridge',
-      host: url,
-    );
-    await webview.runJavaScript(js);
-  },
+final js = await client.web3.injectionScript(
+  name: 'MyWallet',
+  rdns: 'com.example.mywallet',
+  uuid: Uuid().v4(), // fresh UUIDv4 per page load — spec requirement
+  icon: iconDataUrl,
+  bridge: 'libwalletBridge',
+);
+// flutter_inappwebview
+await controller.addUserScript(userScript: UserScript(
+  source: js,
+  injectionTime: UserScriptInjectionTime.AT_DOCUMENT_START,
+  forMainFrameOnly: true,
 ));
 ```
 
-Inject on `onPageFinished` rather than `onPageStarted` — some dApp
-bundles race-check `window.ethereum` at DOM-ready, and late injection
-after bundle load still works because EIP-6963 is event-driven.
+A document-start script registered once runs in every later document,
+so the EIP-6963 `uuid` would stay the same across page loads: remove
+and re-add it with a fresh UUID when a navigation starts.
+
+Only when the WebView has no document-start hook (plain
+`webview_flutter` on some platforms), fall back to `runJavaScript` from
+`onPageStarted`, or `onPageFinished` at the latest. The provider still
+works when injected late (it defines `window.ethereum` and answers
+EIP-6963 `requestProvider` whenever it arrives), but a dApp that checked
+for a wallet before that may report "no wallet" until it is reloaded.
 
 ## Gotchas
 
@@ -525,21 +530,26 @@ class _WebWalletWebViewState extends State<WebWalletWebView> {
       ..setJavaScriptMode(JavaScriptMode.unrestricted)
       ..addJavaScriptChannel('libwalletBridge', onMessageReceived: _onRpc)
       ..setNavigationDelegate(NavigationDelegate(
-        onPageFinished: (url) async {
+        // webview_flutter has no document-start hook: inject as early as
+        // it allows. With flutter_inappwebview or a native WebView, use a
+        // document-start user script instead (Step 5).
+        onPageStarted: (url) async {
           final js = await widget.client.web3.injectionScript(
             name: 'MyWallet',
             rdns: 'com.example.mywallet',
             uuid: const Uuid().v4(), // fresh per injection
             icon: _kWalletIconDataUrl,
             bridge: 'libwalletBridge',
-            host: url,
           );
           await _webview.runJavaScript(js);
         },
       ))
       ..loadRequest(Uri.parse(widget.url));
 
-    _eventsSub = widget.client.jsEvents.listen((e) {
+    _eventsSub = widget.client.jsEvents.listen((e) async {
+      // Per-origin events: deliver only to the page they are for.
+      final page = Uri.parse(await _webview.currentUrl() ?? widget.url).origin;
+      if (e.data['host'] != page) return;
       final name = jsonEncode(e.jsEventName);
       final data = jsonEncode(e.data);
       _webview.runJavaScript('__libwalletEvent($name, $data)');
@@ -554,8 +564,9 @@ class _WebWalletWebViewState extends State<WebWalletWebView> {
     String payload;
     try {
       final result = await widget.client.web3.request(
-        // Main-frame-only injection (this example injects on onPageFinished,
-        // which is the main frame), so the frame origin is the page origin.
+        // Main-frame-only injection (this example injects with
+        // runJavaScript, which is the main frame), so the frame origin is
+        // the page origin.
         // For sub-frame injection, use the per-frame origin API — see the
         // "Frame origin" section above.
         origin: Uri.parse(await _webview.currentUrl() ?? widget.url).origin,

@@ -88,9 +88,13 @@ class Web3Api {
   /// (recommended — works offline and avoids leaking the user's wallet
   /// to your CDN) or HTTPS URL.
   ///
-  /// [host] is optional. When provided (e.g. the current page URL), the
-  /// returned script pre-populates connected accounts so the provider can
-  /// answer `eth_accounts` synchronously on first paint.
+  /// [host] is accepted but not used: the script never carries the
+  /// page's accounts (no autoconnect; a dApp gets them only through
+  /// `eth_accounts` / `eth_requestAccounts` for its own origin).
+  ///
+  /// Inject the script at document start (`WKUserScript`
+  /// `.atDocumentStart`, Android `addDocumentStartJavaScript`) where the
+  /// WebView allows it; see the guide's Step 5.
   Future<String> injectionScript({
     required String name,
     required String rdns,
