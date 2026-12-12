@@ -73,6 +73,22 @@ impl<T: wc::RelayTransport> WcManager<T> {
         }
     }
 
+    /// Subscribe to the topic of every stored, unexpired active session (on
+    /// `WalletConnect:start`): a new relay connection has no subscriptions, so
+    /// without this, sessions approved before an app restart or reconnect
+    /// would receive nothing. Returns how many topics were subscribed.
+    pub fn resubscribe_active(&mut self, env: &Env) -> Result<usize> {
+        let now = now_unix();
+        let mut n = 0;
+        for s in wc_session::list_by_state(env, "active")? {
+            if !s.is_expired(now) {
+                self.client.subscribe(&s.topic)?;
+                n += 1;
+            }
+        }
+        Ok(n)
+    }
+
     /// `WalletConnect:pair`: parse the pairing URI, generate the wallet's
     /// proposal keypair, persist the pairing session, and subscribe to its
     /// topic. Returns the pairing topic.

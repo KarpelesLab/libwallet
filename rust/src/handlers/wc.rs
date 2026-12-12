@@ -69,6 +69,16 @@ pub fn start(env: &Arc<Env>, params: &Value) -> ApiResult {
     // Sessions that expired while the app was closed lose their connection.
     crate::wcmanager::prune_wc_connections(env).map_err(ApiError::internal)?;
     env.wc_start(Box::new(transport)).map_err(ApiError::internal)?;
+    // Sessions approved earlier (before a restart, or on a previous
+    // connection) need their topics subscribed on this connection.
+    let resubscribed = match env.wc_manager() {
+        Some(mgr) => mgr.lock().unwrap().resubscribe_active(env),
+        None => Ok(0),
+    };
+    if let Err(e) = resubscribed {
+        env.wc_stop();
+        return Err(ApiError::internal(e));
+    }
     Ok(serde_json::json!({ "started": true, "relayUrl": base, "clientId": client_id }))
 }
 
@@ -706,7 +716,11 @@ mod tests {
                         Ok(resp)
                     });
                     if let Ok(mut ws) = ws {
-                        while ws.read().is_ok() {}
+                        while let Ok(msg) = ws.read() {
+                            if let Ok(t) = msg.into_text() {
+                                let _ = tx.send(format!("frame:{t}"));
+                            }
+                        }
                     }
                 });
             }
@@ -728,7 +742,13 @@ mod tests {
         let env = Arc::new(Env::init_memory().unwrap());
         super::super::init_models(&env).unwrap();
         let (relay, uris) = uri_recording_relay();
-        let wait = || uris.recv_timeout(Duration::from_secs(10)).expect("relay saw a connection");
+        // The next upgrade URI the relay saw (frames in between are skipped).
+        let wait = || loop {
+            let m = uris.recv_timeout(Duration::from_secs(10)).expect("relay saw a connection");
+            if !m.starts_with("frame:") {
+                break m;
+            }
+        };
 
         // Neither a project id nor a relay URL: the public relay needs one.
         assert_eq!(start(&env, &json!({})).unwrap_err().code, 400);
@@ -760,6 +780,22 @@ mod tests {
         assert_eq!(auth_iss(&wait()), id2);
         env.wc_stop();
         assert_eq!(crate::walletconnect::relay_client_id(&crate::wcmanager::relay_client_key(&env).unwrap()), id2);
+
+        // A stored active session is resubscribed on start; expired and
+        // non-active rows are not.
+        let topic = "ab".repeat(32);
+        let far = (chrono::Utc::now() + chrono::Duration::days(1)).to_rfc3339();
+        let past = (chrono::Utc::now() - chrono::Duration::days(1)).to_rfc3339();
+        wc_session::create_active(&env, &topic, "p", "", "", "", "", "", "{}", &far).unwrap();
+        wc_session::create_active(&env, &"cd".repeat(32), "p", "", "", "", "", "", "{}", &past).unwrap();
+        start(&env, &json!({ "RelayUrl": relay })).unwrap();
+        wait();
+        let sub = uris.recv_timeout(Duration::from_secs(10)).expect("a subscribe frame");
+        assert!(sub.contains("irn_subscribe") && sub.contains(&topic), "{sub}");
+        env.wc_stop();
+        while let Ok(m) = uris.recv_timeout(Duration::from_millis(200)) {
+            assert!(!m.contains(&"cd".repeat(32)), "expired session resubscribed: {m}");
+        }
 
         // No project id: the URL is dialled bare (local/test relays), no client id.
         let r = start(&env, &json!({ "RelayUrl": relay })).unwrap();
