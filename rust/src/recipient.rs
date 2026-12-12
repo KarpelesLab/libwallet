@@ -275,13 +275,60 @@ struct Known {
     name: String,
 }
 
+/// The mint of a Solana SPL history row: `Transaction:backfill` stores an SPL
+/// transfer as type `spl-token`, asset `<network>.<mint>`, with the source and
+/// destination TOKEN accounts as `from` / `to`, not the wallets owning them.
+#[cfg(not(target_arch = "wasm32"))]
+fn spl_mint(tx: &crate::models::transaction::Transaction) -> Option<[u8; 32]> {
+    if tx.kind != "spl-token" {
+        return None;
+    }
+    let mint = tx.asset.rsplit_once('.').map_or(tx.asset.as_str(), |(_, m)| m);
+    bs58::decode(mint).into_vec().ok()?.try_into().ok()
+}
+
+/// Matches the token accounts of SPL rows to wallets, locally: a token
+/// account is the wallet's when it is the wallet's associated token account
+/// for the row's mint (Token or Token-2022 program). Derivations are cached.
+/// A token account that is not an associated one (rare for wallets) stays
+/// unmatched.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Default)]
+struct SplOwners {
+    atas: HashMap<(String, [u8; 32]), Vec<String>>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl SplOwners {
+    /// Whether `token_account` is `owner`'s associated token account for `mint`.
+    fn owns(&mut self, owner: &str, mint: &[u8; 32], token_account: &str) -> bool {
+        self.atas
+            .entry((owner.to_owned(), *mint))
+            .or_insert_with(|| {
+                let Some(owner) = bs58::decode(owner).into_vec().ok().and_then(|b| <[u8; 32]>::try_from(b).ok()) else {
+                    return Vec::new();
+                };
+                [crate::solana_spl::SPL_TOKEN_PROGRAM_B58, crate::solana_spl::TOKEN_2022_PROGRAM_B58]
+                    .iter()
+                    .filter_map(|p| crate::solana_spl::derive_ata(&owner, mint, &crate::solana_spl::program_id(p)))
+                    .map(|a| bs58::encode(a).into_string())
+                    .collect()
+            })
+            .iter()
+            .any(|a| a == token_account)
+    }
+}
+
 /// Past sends of `chain`: canonical recipient → (count, last time), counting
-/// only rows whose `from` is one of `ours`. Native only: the browser build
+/// only rows whose `from` is one of `ours`. `owners` are the wallets a Solana
+/// SPL row's destination token account is matched to (see [`SplOwners`]): the
+/// row then counts as a send to that wallet. Native only: the browser build
 /// has no `Transaction` table.
 #[cfg(not(target_arch = "wasm32"))]
-fn past_sends(env: &Env, chain: Chain, ours: &HashSet<String>) -> Result<HashMap<String, (u64, String)>> {
+fn past_sends(env: &Env, chain: Chain, ours: &HashSet<String>, owners: &[String]) -> Result<HashMap<String, (u64, String)>> {
     let mut kinds: HashMap<String, Option<String>> = HashMap::new();
     let mut out: HashMap<String, (u64, String)> = HashMap::new();
+    let mut spl = SplOwners::default();
     for tx in crate::models::transaction::list(env)? {
         let kind = kinds
             .entry(tx.network.clone())
@@ -294,10 +341,16 @@ fn past_sends(env: &Env, chain: Chain, ours: &HashSet<String>) -> Result<HashMap
             continue;
         }
         let Ok(from) = canonical(chain, &tx.from) else { continue };
-        if !ours.contains(&from) {
+        let mint = if chain == Chain::Solana { spl_mint(&tx) } else { None };
+        if !ours.contains(&from) && !mint.is_some_and(|m| ours.iter().any(|o| spl.owns(o, &m, &from))) {
             continue;
         }
-        let Some(to) = tx_recipient(chain, &tx.to, &tx.data).and_then(|t| canonical(chain, &t).ok()) else { continue };
+        let Some(mut to) = tx_recipient(chain, &tx.to, &tx.data).and_then(|t| canonical(chain, &t).ok()) else { continue };
+        if let Some(m) = mint {
+            if let Some(owner) = owners.iter().find(|o| spl.owns(o, &m, &to)) {
+                to = owner.clone();
+            }
+        }
         let e = out.entry(to).or_insert((0, String::new()));
         e.0 += 1;
         if tx.created > e.1 {
@@ -308,7 +361,7 @@ fn past_sends(env: &Env, chain: Chain, ours: &HashSet<String>) -> Result<HashMap
 }
 
 #[cfg(target_arch = "wasm32")]
-fn past_sends(_env: &Env, _chain: Chain, _ours: &HashSet<String>) -> Result<HashMap<String, (u64, String)>> {
+fn past_sends(_env: &Env, _chain: Chain, _ours: &HashSet<String>, _owners: &[String]) -> Result<HashMap<String, (u64, String)>> {
     Ok(HashMap::new())
 }
 
@@ -365,7 +418,10 @@ pub fn check(env: &Env, input: &CheckInput<'_>) -> Result<Value> {
             known.push(Known { canon: cc, source: "contact", id: c.id, name: c.name });
         }
     }
-    let sends = past_sends(env, chain, &ours)?;
+    // Wallets an SPL row's token account may belong to: the one checked, and
+    // every account and contact (whose lookalikes are looked for below).
+    let owners: Vec<String> = std::iter::once(canon.clone()).chain(known.iter().map(|k| k.canon.clone())).collect();
+    let sends = past_sends(env, chain, &ours, &owners)?;
     for to in sends.keys() {
         known.push(Known { canon: to.clone(), source: "sent", id: String::new(), name: String::new() });
     }
@@ -373,7 +429,7 @@ pub fn check(env: &Env, input: &CheckInput<'_>) -> Result<Value> {
     let (sent_count, last_sent) = match input.account {
         Some(acct) => {
             let mine: HashSet<String> = canonical(chain, &acct.address).into_iter().collect();
-            past_sends(env, chain, &mine)?.remove(&canon).unwrap_or_default()
+            past_sends(env, chain, &mine, &owners)?.remove(&canon).unwrap_or_default()
         }
         None => sends.get(&canon).cloned().unwrap_or_default(),
     };
@@ -478,6 +534,50 @@ pub fn warnings(result: &Value) -> Vec<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // `Transaction:backfill` stores an SPL transfer between token accounts;
+    // the send counts for the wallet owning the destination's associated
+    // token account (Token or Token-2022), and only when the source is ours.
+    #[test]
+    fn spl_history_rows_match_the_owning_wallets() {
+        let env = Env::init_memory().unwrap();
+        crate::handlers::init_models(&env).unwrap();
+        let ours = "9WzDXwBbmkg8ZTbNMqUxvQRAyrZzDsGYdLVL9zYtAWWM";
+        let payee = "4Nd1mBQtrMJVYVfKf2PJy9NZUZdTAsp7D4xWLs4gDB4T";
+        let stranger = "DRpbCBMxVnDK7maPM5tGv6MvB3v1sRMC86PZ8okm21hy";
+        let mint = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
+        let acct = crate::models::account::create_view(&env, "Main", "solana", ours).unwrap();
+        let net = crate::handlers::network_for_kind(&env, &json!({}), "solana").unwrap();
+        let b = |s: &str| <[u8; 32]>::try_from(bs58::decode(s).into_vec().unwrap()).unwrap();
+        let ata = |owner: &str, program: &str| {
+            bs58::encode(crate::solana_spl::derive_ata(&b(owner), &b(mint), &crate::solana_spl::program_id(program)).unwrap()).into_string()
+        };
+        let row = |from: String, to: String| crate::models::transaction::Transaction {
+            id: xuid::Xuid::new("tx").to_string(),
+            kind: "spl-token".into(),
+            asset: format!("{}.{mint}", net.key_prefix()),
+            from,
+            to,
+            network: net.id.clone(),
+            created: crate::now_rfc3339(),
+            ..Default::default()
+        };
+        let (token, token22) = (crate::solana_spl::SPL_TOKEN_PROGRAM_B58, crate::solana_spl::TOKEN_2022_PROGRAM_B58);
+        crate::models::transaction::persist(&env, &row(ata(ours, token), ata(payee, token))).unwrap();
+        crate::models::transaction::persist(&env, &row(ata(ours, token22), ata(payee, token22))).unwrap();
+        // Incoming: the payee's token account sent to ours. Not a send of ours.
+        crate::models::transaction::persist(&env, &row(ata(payee, token), ata(ours, token))).unwrap();
+
+        let out = check(&env, &CheckInput { chain: Chain::Solana, address: payee, account: Some(&acct) }).unwrap();
+        assert_eq!(out["sentCount"], 2, "{out}");
+        assert_eq!(out["sentBefore"], true);
+        assert_eq!(out["firstTime"], false);
+        let out = check(&env, &CheckInput { chain: Chain::Solana, address: stranger, account: None }).unwrap();
+        assert_eq!(out["sentCount"], 0);
+        assert_eq!(out["firstTime"], true);
+        // The owner of an incoming transfer's source is no past recipient.
+        assert_eq!(check(&env, &CheckInput { chain: Chain::Solana, address: ours, account: None }).unwrap()["sentBefore"], false);
+    }
 
     const A: &str = "0x1a2b3c4d5e6f708192a3b4c5d6e7f80912ab9f8e";
 
