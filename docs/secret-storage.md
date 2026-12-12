@@ -185,10 +185,11 @@ await client.walletKeys.moveToVault(walletKeyId,
 prompting. Do this for each share the device holds, and keep at least one
 share recoverable without this device (see [Recovery](#recovery)).
 
-**The web wallet's legacy `encrypt_blob` storage** (PBKDF2, decrypts the
-phrase into JavaScript): decrypt it one last time, import the phrase sealed
-to a password vault entry (as in the extension example below), store the new
-blob, and delete the old one.
+**The web wallet's `encrypt_blob` storage** (decrypts the phrase into
+JavaScript): decrypt it one last time, import the phrase sealed to a
+password vault entry (as in the extension example below), store the new
+blob, and delete the old one. Until then, see [The web wallet's
+vault](#the-web-wallets-vault) for how its blob is protected.
 
 ## Browser extensions and pages without secure hardware
 
@@ -224,6 +225,55 @@ Notes:
   but not below OWASP's floor of 19 MiB × 2.
 - The blob's cleartext header shows the entry's id, label, kind and policy, but not
   the secret. Don't put anything sensitive in `Label`.
+
+### The web wallet's vault
+
+The browser wallet in `web/` doesn't use `Vault` yet: it keeps the phrase
+(or a private-key document) in `localStorage` as one blob from
+`encrypt_blob` (`walletcore::encrypt`). The blob is
+`"LW" ‖ version ‖ salt(16) ‖ nonce(24) ‖ tag(16) ‖ ciphertext`, and the
+version byte fixes the KDF and its cost (nothing else in the blob does, so
+a crafted blob can't ask for more memory):
+
+| Version | KDF | Notes |
+|---|---|---|
+| `1` (`LW1`) | PBKDF2-HMAC-SHA256, 210 000 iterations | Every vault written up to libwallet 0.5.16. Still opens, and is upgraded at the next unlock. |
+| `2` (`LW2`) | Argon2id v1.3, 64 MiB, t = 3, p = 1 | What `encrypt_blob` writes. The 3-byte header is the AEAD's associated data, so the version can't be relabelled. Same cost as a Password share. |
+
+Both use XChaCha20-Poly1305. `encrypt_blob` applies the password policy;
+`decrypt_blob` doesn't, so an old vault under a now-refused password still
+opens.
+
+**Upgrade on unlock.** When a version-1 vault unlocks, the page re-seals it
+as version 2 under the same password (`upgrade_blob`, which skips the
+policy, since this password already opens the vault). It never leaves
+storage without a blob that opens (`web/vault-upgrade.mjs`):
+
+1. The old blob is copied to `libwallet.vault.v1.backup` and read back.
+   If that fails, nothing else is written.
+2. The new blob replaces `libwallet.vault.v1`, is read back, decrypted
+   with the password and compared with the plaintext that just unlocked.
+3. On any mismatch or storage error the old blob is written back.
+4. The backup stays until the next successful unlock of the version-2
+   vault, which deletes it. "Remove wallet" deletes it too.
+
+If even the rollback fails (storage refusing a write it accepted a moment
+before), the console names the backup key, and the old blob in it opens with
+the same password. `web/tools/test-vault-migrate.mjs` runs each of these
+failures against the built WASM.
+
+**The KDF is the defence that counts.** The page's wrong-password backoff
+(3 free tries, then 1 s doubling to 5 min) lives in memory: a reload resets
+it, and anyone who copies the blob out of `localStorage` (malware, a synced
+profile, a shared computer) guesses offline where no backoff applies. What
+slows them is the cost of each guess. PBKDF2 at 210 000 rounds is cheap on a
+GPU or ASIC, which run thousands of SHA-256 chains in parallel; Argon2id
+needs 64 MiB of memory per guess, which is what such hardware lacks. On a
+desktop CPU the two cost about the same wall time (the wasm build under Node:
+about 150 ms per Argon2id unlock, 65 ms for PBKDF2; the one-time upgrade adds
+about half a second to that first unlock); expect several times that on a
+phone. A strong password still matters most: no KDF saves `12345678`, which
+is why the policy refuses it.
 
 ## Platform requirements
 
