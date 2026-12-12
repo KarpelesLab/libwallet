@@ -12,6 +12,36 @@
   `Transaction:simulate` / `Transaction:validate` and in a dApp
   transaction request's `value.warnings`. New `Address:validate
   {Address}` returns `{valid, checksummed, warning}` for send forms.
+- **(change) Sign-In With Ethereum / Solana checked against the origin.**
+  `personal_sign` and `solana_signMessage` parse EIP-4361 and Sign-In With
+  Solana messages. One whose domain or `URI` is not the requesting origin is
+  now refused with EIP-1193 error 4100 before any `MessageSignRequest` is
+  raised, so the user cannot approve it by mistake. Otherwise the request
+  now fills `isSiwe` / `isSiws` and `siweFields` (plus `scheme` and
+  `statement`), and `warnings` gains `siwe_address_mismatch`,
+  `siwe_chain_mismatch`, `siwe_expired`, `siwe_not_yet_valid`,
+  `siwe_uri_unverifiable` and `siwe_malformed`.
+- **EIP-712 summaries.** `MessageSignRequest.typedDataSummary` (new
+  `TypedDataSummary` / `TypedDataToken`) summarises ERC-2612 and DAI
+  permits, Uniswap Permit2 (`PermitSingle`, `PermitBatch`,
+  `PermitTransferFrom`, `PermitBatchTransferFrom`) and Seaport orders:
+  token, spender or offerer with curated labels, decimal-scaled amount,
+  deadline, offer and consideration, and a one-line `title`. `warnings`
+  gains `eip712_unlimited_amount`, `eip712_deadline_far_future`,
+  `eip712_no_deadline`, `eip712_deadline_passed`,
+  `eip712_unexpected_verifying_contract`,
+  `seaport_offerer_receives_nothing` and `seaport_third_party_recipient`.
+- **(change) Wallet-only methods are no longer relayed to the RPC node.**
+  `eth_decrypt`, `eth_getEncryptionPublicKey`, unimplemented `eth_sign*`
+  methods and unimplemented `solana_*`, `mpurse_*`, `snap_*`, `metamask_*`
+  methods now answer EIP-1193 4200 from `Web3:request` instead of being
+  forwarded (with the user's address) to the node.
+- **(change) WalletConnect session methods.** `approveSession` with no
+  `methods` no longer echoes the dApp's list: the session offers the
+  requested methods `Web3:request` implements. `eth_sign`,
+  `eth_signTransaction`, `eth_decrypt`, `eth_getEncryptionPublicKey` and
+  node-side `personal_*` methods are never offered, even when listed in
+  `methods`. A dApp that *requires* one of them may now refuse the session.
 - **Docs: Wallet Security Framework.** New
   `docs/wallet-security-framework.md` maps every Coinspect Wallet Security
   Framework control (WSC) and Wallet Security Ranking / Benchmark check

@@ -72,8 +72,12 @@ class WalletConnectApi {
 
   /// Approve a session proposal. [accounts] is a CAIP-10 list, e.g.
   /// `['eip155:1:0xabc...', 'solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp:someBase58']`.
-  /// [methods] and [events] let the host restrict the approved surface;
-  /// leave empty to echo the dApp's request verbatim.
+  /// [methods] and [events] let the host restrict the approved surface.
+  /// With no [methods], the session offers the requested methods that
+  /// `Web3:request` implements (signing, accounts, chain switching);
+  /// methods libwallet refuses (`eth_sign`, `eth_decrypt`,
+  /// `eth_getEncryptionPublicKey`, …) are never offered, even when listed
+  /// in [methods]. With no [events], the requested events are echoed.
   Future<void> approveSession(
     String pairingTopic, {
     required List<String> accounts,

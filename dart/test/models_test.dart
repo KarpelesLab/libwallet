@@ -309,6 +309,64 @@ void main() {
     });
   });
 
+  group('MessageSignRequest', () {
+    test('SIWE fields and typed-data summary', () {
+      final req = PendingRequest.fromJson({
+        'Id': 'r1',
+        'Type': 'message_sign',
+        'Status': 'pending',
+        'Host': 'https://dapp.example',
+        'Value': {
+          'method': 'eth_signTypedData_v4',
+          'chain': 'evm',
+          'isSiwe': true,
+          'siweFields': {'domain': 'dapp.example', 'chainid': '1'},
+          'typedDataSummary': {
+            'protocol': 'permit2_permit_single',
+            'title': 'Permit2: allow X to spend unlimited USDC',
+            'spender': '0x3fC91A3afd70395Cd496C647d5a6CC9D4B2b7FAD',
+            'spenderLabel': 'Uniswap: Universal Router',
+            'deadline': '1704069000',
+            'deadlineTime': '2024-01-01T00:30:00Z',
+            'deadlineField': 'sigDeadline',
+            'tokens': [
+              {
+                'token': '0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48',
+                'amount': '1500000',
+                'amountFormatted': '1.5',
+                'symbol': 'USDC',
+                'decimals': 6,
+                'unlimited': true,
+              }
+            ],
+          },
+          'warnings': [
+            {
+              'code': 'eip712_unlimited_amount',
+              'severity': 'warn',
+              'message': 'Grants an unlimited amount of USDC',
+              'field': 'amount',
+            }
+          ],
+        },
+      });
+      expect(req, isA<MessageSignRequest>());
+      final m = req as MessageSignRequest;
+      expect(m.isSiwe, true);
+      expect(m.siweFields['domain'], 'dapp.example');
+      final s = m.typedDataSummary!;
+      expect(s.protocol, 'permit2_permit_single');
+      expect(s.spenderLabel, 'Uniswap: Universal Router');
+      expect(s.deadlineTime, '2024-01-01T00:30:00Z');
+      expect(s.tokens.single.symbol, 'USDC');
+      expect(s.tokens.single.decimals, 6);
+      expect(s.tokens.single.amountFormatted, '1.5');
+      expect(s.tokens.single.unlimited, true);
+      expect(s.offer, isEmpty);
+      expect(m.warnings.single.code, 'eip712_unlimited_amount');
+    });
+  });
+
   group('Asset', () {
     Asset assetWithKey(String key) => Asset(
           id: 'a',

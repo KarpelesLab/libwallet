@@ -250,8 +250,13 @@ client.pendingRequests.listen((req) async {
       // Branch on req.method or use the decoded helpers:
       //
       //   - req.isSiwe / req.isSiws  → render "Login to <domain>"
+      //     (a sign-in for another site than req.host never gets
+      //     here: libwallet refuses it with 4100)
+      //   - req.typedDataSummary     → Permit / Permit2 / Seaport
+      //     summary (token, spender, amount, deadline)
       //   - req.structuredData       → typed-data tree view
       //   - req.messageText          → plain text fallback
+      //   - req.warnings             → show every one, prominently
       //
       final ok = await showMessageSheet(
         host: req.host,
@@ -265,6 +270,7 @@ client.pendingRequests.listen((req) async {
         isSiwe: req.isSiwe,
         isSiws: req.isSiws,
         siweFields: req.siweFields,
+        summary: req.typedDataSummary,
         warnings: req.warnings,
       );
       ok

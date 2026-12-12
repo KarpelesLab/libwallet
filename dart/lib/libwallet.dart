@@ -75,6 +75,8 @@ export 'src/models/request_event.dart'
         TxSignBalanceChange,
         TxSignWarning,
         TxSignBitcoinIO,
+        TypedDataSummary,
+        TypedDataToken,
         UnknownPendingRequest;
 export 'src/models/web3_connection.dart' show Web3Connection;
 export 'src/models/name_resolution.dart' show NameResolution;

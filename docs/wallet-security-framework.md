@@ -61,8 +61,8 @@ Counts:
 
 | | A | B | C | D | N/A | Total |
 |---|---|---|---|---|---|---|
-| WSR / WSB checks | 9 | 13 | 4 | 8 | 0 | 34 |
-| WSC controls | 15 | 12 | 8 | 12 | 3 | 50 |
+| WSR / WSB checks | 10 | 14 | 4 | 6 | 0 | 34 |
+| WSC controls | 15 | 13 | 8 | 11 | 3 | 50 |
 
 The WSB tests and the WSR checks carry the same IDs and test the same thing
 (`WSB-PERM-001` is `WSR-PERM-001.v1`), so one table covers both. Where the WSR
@@ -103,24 +103,24 @@ time, so nothing is signed without the user unlocking a share.
 
 | ID | Name (Coinspect) | Status | libwallet: how / where | Implementor must |
 |---|---|---|---|---|
-| PERM-001 | Mismatching SIWE domain detection | **D** | `personal_sign` passes the text through (`web3.rs:386`) but does not parse EIP-4361. The Dart getters `MessageSignRequest.isSiwe` / `siweFields` exist but the Rust core never fills them, so they are always false/empty. See [G2](#g2-siwe-parsing-and-domain-mismatch). | Until G2 lands: parse `messageText` yourself; if it matches EIP-4361, compare its `domain` (and `URI`) with `req.host` and warn or block on mismatch. |
+| PERM-001 | Mismatching SIWE domain detection | **A** | `personal_sign` and `solana_signMessage` parse Sign-In With Ethereum (EIP-4361) and Sign-In With Solana messages (`rust/src/siwe.rs:251`, hooked at `web3.rs:433` and `web3.rs:660`). A message whose `domain` (host, port, optional scheme) or `URI` is not the requesting origin is refused with EIP-1193 4100 before any prompt (`web3.rs:464`); tests `personal_sign_refuses_siwe_for_another_origin` (`web3.rs:1520`), `domain_mismatch_is_blocking`, `uri_mismatch_is_blocking` (`siwe.rs:543`, `560`). Otherwise the request carries `isSiwe` / `isSiws`, `siweFields` and warnings `siwe_address_mismatch`, `siwe_chain_mismatch`, `siwe_expired`, `siwe_not_yet_valid` (test `personal_sign_annotates_siwe_and_leaves_plain_messages_alone`, `web3.rs:1538`). | Render a sign-in as "Log in to `siweFields['domain']`" and show every `warnings` entry. |
 | PERM-002~Mobile | Wallet unlock before requests | **B** | Signing approvals need `Keys`. With a vault reference (`{"Type":"Vault","Key":id}`) and the default policy (`UserPresence: true`, `CacheSeconds: 0`, `rust/src/vault/mod.rs:80`), each approval triggers Face ID / fingerprint inside libwallet. Connect prompts and read calls do not need keys. | When locked, show your unlock screen before rendering any `PendingRequest`; approve with vault references so the OS prompt is enforced. Over WalletConnect too. |
 | PERM-002~Browser | Wallet unlock before requests | **B** | As above. Password vault entries (`Backend: password`) are unsealed with `Vault:unlock`. | Same, for browser hosts. |
 | PERM-003 | Mismatching EIP-712 chainId detection | **A** | `eth_signTypedData*` refuses a domain whose `chainId` differs from the active EVM chain, before any prompt (`web3.rs:673`). Test `sign_typed_data_rejects_a_foreign_domain_chain_id` (`web3.rs:1243`). `eth_sendTransaction` does the same for a tx `chainId` (`web3.rs:745`, test at `web3.rs:1192`). | Nothing. |
 | PERM-004 | Connected dApp management | **B** | `Web3/Connection` lists (`GET`, optional `Host`) and deletes (`DELETE`) connected sites (`web3.rs:17`); Dart `client.web3Connections`. After a delete, `eth_accounts` returns `[]` and signing is refused (test `revoke_permissions_disconnects_and_stops_leaking_address`, `web3.rs:1016`). WalletConnect: `WalletConnect:sessions` / `WalletConnect:disconnect`. No `accountsChanged` is pushed to the open page on delete ([G11](#g11-provider-events-chainchanged-and-disconnect)). | Build a "Connected sites" screen listing both and offering revoke. |
 | PERM-005 | Token approval management | **D** | No allowance listing. Revoke calldata can be built with `Swap:buildApprovalData {Spender, Amount:"0"}`. See [G8](#g8-token-allowance-listing-and-revoke). | Until G8: link to an external revoke tool (e.g. revoke.cash) from the account screen; the WSR accepts a link. |
-| PERM-006 | eth_sign method disabled | **A** | `eth_sign` (any case) is refused with 4200 and never relayed (`web3.rs:199-210`). Test `passthrough_refuses_node_management_and_key_methods` (`web3.rs:1055`). | Do not implement `eth_sign` in your own WalletConnect handler; forward WC requests to `Web3:request`. |
+| PERM-006 | eth_sign method disabled | **A** | `eth_sign`, `eth_signTransaction` and every other unimplemented `eth_sign*` method (any case) are refused with 4200 and never relayed (`web3.rs:198-220`). Test `passthrough_refuses_node_management_and_key_methods` (`web3.rs:1128`). WalletConnect sessions never advertise them, even if the host's `Methods` allow-list names them (`rust/src/walletconnect.rs:651`, test `build_namespaces_never_advertises_refused_methods`, `rust/tests/walletconnect.rs:313`). | Forward WC requests to `Web3:request`; don't answer `eth_sign` in your own handler. |
 | PERM-007~Mobile | Confirmation for requests from WalletConnect | **B** | Session proposals need `WalletConnect:approveSession`. Requests outside the approved chains, methods or accounts are answered with WC errors 5100/5101/5103 before reaching the app (`wcmanager.rs:120-131`; tests `request_violation_enforces_approved_namespaces`, `request_account_violation_enforces_approved_accounts` in `rust/tests/walletconnect.rs`, `requests_outside_approved_namespaces_are_auto_rejected` in `rust/tests/wcmanager_audit.rs`). The rest are events the app must answer. | Route every `wc_session_request` through `Web3:request` so the normal approval prompts fire; never answer a signing method without a prompt. Note [G13](#g13-walletconnect-request-routing): the documented routing is broken today. |
-| PERM-008~Browser | User consent for dApp access | **A** | `eth_accounts` returns only accounts connected to the exact origin, else `[]` (`web3.rs:96`); `personal_sign`, `eth_signTypedData*`, `eth_sendTransaction` refuse an origin with no connection or an unconnected `from` (`web3.rs:395`, `692`, `730`). `eth_requestAccounts` always raises a `connect` prompt. Test `eth_accounts_is_scoped_to_the_connected_origin` (`web3.rs:1033`). `eth_decrypt` / `eth_getEncryptionPublicKey` are not implemented: they currently fall through to the RPC node, which errors ([G12](#g12-unimplemented-methods-and-walletconnect-method-advertising)). | Nothing. |
+| PERM-008~Browser | User consent for dApp access | **A** | `eth_accounts` returns only accounts connected to the exact origin, else `[]` (`web3.rs:96`); `personal_sign`, `eth_signTypedData*`, `eth_sendTransaction` refuse an origin with no connection or an unconnected `from` (`web3.rs:403`, `749`, `802`). `eth_requestAccounts` always raises a `connect` prompt. Test `eth_accounts_is_scoped_to_the_connected_origin` (`web3.rs:1106`). `eth_decrypt` / `eth_getEncryptionPublicKey` and the other wallet-only methods (`solana_*`, `mpurse_*`, `snap_*`, `metamask_*` not implemented) answer 4200 without contacting the RPC node, so the address is not leaked to it (`web3.rs:207`, test `wallet_only_methods_are_refused_without_contacting_the_node`, `web3.rs:1465`). | Nothing. |
 | PERM-009 | User confirmation before switching chains | **A** | `wallet_switchEthereumChain` always raises a `chain_switch` approval, even for a known chain (`web3.rs:500`); unknown chains get 4902. `wallet_addEthereumChain` raises `add_network` (`web3.rs:436`). Approve path tested in `chain_switch_approve_switches_current_network` (`rust/tests/request_approve.rs:162`). | Render `ChainSwitchRequest` / `AddNetworkRequest`; never auto-approve. |
 | PERM-010~Mobile | Confirmation for requests from embedded browser | **A** | Every privileged method goes through `request::run_approved` (`request.rs:42`): connect, message and typed-data signing, transactions, chain add/switch. `wallet_watchAsset` and other unimplemented `wallet_*` methods are refused with 4200 (`web3.rs:193-195`). | Nothing beyond rendering the prompts. |
 | PERM-010~Browser | User confirmation before processing requests | **A** | Same as above. | Same. |
 | VERI-001 | Invalid address checksum detection | **A** | One rule, `evm::check_address` (`rust/src/evm.rs:99`): a mixed-case address must be its exact EIP-55 checksum, else it is refused; an all-lowercase or all-uppercase one is accepted but carries no checksum. `evm::build_unsigned` (`evm.rs:176`) applies it to `to`, so every EVM signer refuses a bad checksum: MPC, Ledger, air-gap, CatCard, Bitfi and the web wallet's `walletcore::sign_evm_tx`; the KeyTool (`txbuild/evm.rs:91`) uses the same rule for `to` and for addresses in the calls it encodes. The ERC-20 recipient is checked before it is encoded into calldata (`handlers/simulate.rs:1169`). A dApp's `eth_sendTransaction` with a bad checksum is refused with -32602 before any prompt is queued (`handlers/request.rs:152`). `Address:validate {Address}` returns `{valid, checksummed, warning}` for a send form. Tests: `eip55_tests` (spec vectors, `evm.rs:488`), `sign_tx_checks_account_kind_and_recipient` (`rust/tests/evm_sign.rs`), `evm_bad_checksum_is_refused_before_the_device` / `_the_card` (`ledger/tests.rs:366`, `catcard/tests.rs:1580`), `sign_request_refuses_a_bad_checksum` (`rust/tests/airgap_ffi.rs:250`), `bitfi::tests`, `erc20_recipient_checksum_is_checked` (`rust/tests/transfer_asset_amount.rs:276`), `bad_checksum_is_refused_before_the_prompt` (`request.rs:908`), `eip55_rule_matches_the_wallet_signers` (`txbuild/evm/tests.rs:375`). | Check typed-in addresses with `Address:validate` in the send screen, so the user learns of a bad checksum before the confirm sheet. |
 | VERI-002 | Links to blockchain explorers | **B** | `Network.ResolvedBlockExplorer` (`rust/src/models/network.rs:74`), `Transaction.url` built by `network.transaction_url(hash)` (`network.rs:99`). | Show explorer links for addresses, contracts and tx hashes in the confirm sheet and history. Hide the link when the base is empty. |
 | VERI-003 | Transaction simulation | **B** | `Transaction:simulate` (`rust/src/handlers/simulate.rs:49`): `decodedMethod`/`decodedArgs`, `effects` (transfers, approvals, NFT moves), `balanceChanges`, `willRevert`/`revertReason`, fee, `warnings`. EVM via `debug_traceCall` with `eth_call` fallback; Solana, Tron, Bitcoin too. | Call `Transaction:simulate` on the pending request's `Transaction` and render the result before the approve button. The `TransactionSignRequest` getters for these fields are empty today ([G1](#g1-pending-request-enrichment)). |
-| VERI-004 | EIP-712 message parsing | **D** | Typed data is validated and reduced to its declared fields, but no protocol (Permit, Permit2, Seaport) is decoded. `Contracts:lookup` can label the `verifyingContract`. See [G3](#g3-eip-712-protocol-summaries). | Until G3: decode Permit / Permit2 / Seaport yourself from `req.rawValue['typedData']`. |
-| VERI-005 | Clear token approval dialog | **B** | `Transaction:simulate` decodes `approve`/`increaseAllowance`/`setApprovalForAll` into `effects` (`erc20_approve` with token, spender, amount) and adds `erc20_approve_unlimited`, `erc20_increase_allowance`, `set_approval_for_all` warnings (`simulate.rs:1303-1350`; test `simulate_evm_matches_selectors_on_bytes_and_warns_on_approvals`, `simulate.rs:1533`). `Contracts:lookup` labels the spender; `Token:discoverToken` gives symbol/decimals of an unknown token. | Show token (symbol + address), spender (label + address), amount in token units, and an explicit "unlimited" warning. |
-| VERI-006 | Clear message signing dialog | **B** | `messageText` carries the full text (`web3.rs:939`); for typed data, the payload shown is reduced to what is actually signed: keys the types don't declare are dropped (`web3.rs:688`, test `sign_typed_data_prompts_with_declared_fields_only`, `web3.rs:1279`). | Show the whole message, scrollable, never truncated; for EIP-712 show the full `domain` including `verifyingContract` and `chainId`. |
+| VERI-004 | EIP-712 message parsing | **B** | `eth_signTypedData*` recognises ERC-2612 and DAI `Permit`, Uniswap Permit2 (`PermitSingle`, `PermitBatch`, `PermitTransferFrom`, `PermitBatchTransferFrom`, witness variants) and Seaport `OrderComponents` by their struct definitions, and adds `typedDataSummary` (token, spender / offerer, amount, deadline, Seaport offer and consideration with recipients, a one-line `title`) to the request (`rust/src/eip712_summary.rs:72`, hooked at `web3.rs:779`), computed from the declared-only document. Tests in `eip712_summary.rs` (`erc2612_permit_is_summarised`, `dai_permit_is_summarised`, `permit2_permit_single_is_summarised`, `seaport_listing_is_summarised`, …) and `sign_typed_data_summarises_permit2` (`web3.rs:1564`). | Show `req.typedDataSummary` (Dart `TypedDataSummary`) above the raw typed data, and every `warnings` entry. |
+| VERI-005 | Clear token approval dialog | **B** | Transactions: `Transaction:simulate` decodes `approve`/`increaseAllowance`/`setApprovalForAll` into `effects` (`erc20_approve` with token, spender, amount) and adds `erc20_approve_unlimited`, `erc20_increase_allowance`, `set_approval_for_all` warnings (`simulate.rs:1303-1350`; test `simulate_evm_matches_selectors_on_bytes_and_warns_on_approvals`, `simulate.rs:1533`). Signed approvals (permits, Permit2): `typedDataSummary.tokens` gives token, curated symbol, decimal-scaled `amountFormatted`, `unlimited`, and the spender with its curated label; warnings `eip712_unlimited_amount`, `eip712_deadline_far_future`, `eip712_no_deadline`, `eip712_unexpected_verifying_contract` (`eip712_summary.rs:200`, `226`, `248`). `Contracts:lookup` labels the spender; `Token:discoverToken` gives symbol/decimals of an unknown token. | Show token (symbol + address), spender (label + address), amount in token units, and an explicit "unlimited" warning. |
+| VERI-006 | Clear message signing dialog | **B** | `messageText` carries the full text (`web3.rs:1012`); for typed data, the payload shown is reduced to what is actually signed: keys the types don't declare are dropped (`web3.rs:747`, test `sign_typed_data_prompts_with_declared_fields_only`, `web3.rs:1352`), and well-known messages get `typedDataSummary` (VERI-004); sign-in messages get `siweFields` (PERM-001). | Show the whole message, scrollable, never truncated; for EIP-712 show the full `domain` including `verifyingContract` and `chainId`, and the summary when present. |
 | VERI-007 | Mandatory message review | **C** | – | Keep the sign button disabled until the user has scrolled to the end. |
 | THRE-001 | Trusted dApp detection | **D** | No curated list of known dApp origins. See [G6](#g6-dapp-origin-checks-trusted-homograph-phishing). | Until G6: maintain your own list of trusted origins and badge them in the connect dialog. |
 | THRE-002 | Malicious and poisoned address detection | **D** | No denylist and no lookalike check against contacts or past recipients. See [G5](#g5-recipient-checks-first-time-lookalike-denylist). | Until G5: compare the recipient with `Contact` entries and past `Transaction` recipients (same first/last 4 hex characters but different address ⇒ block), and check a denylist of your choice. |
@@ -168,7 +168,7 @@ time, so nothing is signed without the user unlocking a share.
 | 4.10 | Friendly tx details (contract, function, spender, amount, gas) | **B** | See VERI-003 / VERI-005. | Render `decodedMethod`, `decodedArgs`, effects, fee. |
 | 4.11 | Show EIP-712 domain + only the signed struct | **B** | Declared-only reduction is enforced (`web3.rs:688`); domain is in the typed data. | Display `domain` and the primary struct. |
 | 4.12 | Separate dApp-sourced from wallet info | **C** | The WebView path passes no dApp-chosen title, only the origin. WalletConnect metadata (`name`, `url`, `icons`) is dApp-supplied. | Frame dApp-supplied strings visually, cap their length, never let them sit where wallet text goes. |
-| 4.13 | Parse well-known EIP-712 protocols | **D** | See VERI-004, [G3](#g3-eip-712-protocol-summaries). | – |
+| 4.13 | Parse well-known EIP-712 protocols | **B** | See VERI-004: `typedDataSummary` for Permit, DAI permit, Permit2 and Seaport. | Show the summary. |
 | 4.14 | Do not truncate dApp domain | **B** | See THRE-006. | Show the full origin. |
 | 4.15 | Review all data before sign is enabled | **C** | See VERI-007. | Scroll gate. |
 | 4.16 | Explorer links | **B** | See VERI-002. | Links. |
@@ -215,9 +215,10 @@ libwallet request to use. "Dart" refers to `LibwalletClient`.
    WalletConnect sessions from `WalletConnect:sessions`, revoke with
    `WalletConnect:disconnect {Topic}` (PERM-004, WSC 4.8).
 3. **WalletConnect proposals**: show the dApp's self-reported `name`/`url`
-   as unverified, and pass an explicit `Methods` allow-list to
-   `WalletConnect:approveSession` (don't echo `eth_sign`, `eth_decrypt`).
-   Forward each session request to `Web3:request` (PERM-007).
+   as unverified. `WalletConnect:approveSession` offers only the methods
+   `Web3:request` implements when you pass no `Methods`, and never
+   `eth_sign` / `eth_decrypt`. Forward each session request to
+   `Web3:request` (PERM-007).
 4. **Frame origin**: pass the requesting frame's origin to `Web3:request`
    from the WebView's per-frame message API (WSC 6.2).
 5. **Injection timing**: inject `Web3:injectionScript` at document start where
@@ -236,7 +237,11 @@ libwallet request to use. "Dart" refers to `LibwalletClient`.
      (VERI-006);
    - for typed data, show the whole `domain` (name, version, `chainId`,
      `verifyingContract` with its `Contracts:lookup` label) and the primary
-     struct (WSC 4.11);
+     struct (WSC 4.11), with `typedDataSummary` (title, token, spender,
+     amount, deadline) above it when present (VERI-004, WSC 4.13);
+   - for a sign-in (`isSiwe` / `isSiws`), show "Log in to" the
+     `siweFields['domain']` (PERM-001);
+   - show every entry of `warnings` prominently;
    - keep Sign disabled until the user scrolled to the end (VERI-007,
      WSC 4.15);
    - draw dApp-supplied text inside a clearly marked, length-capped box
@@ -298,26 +303,6 @@ Covers the data side of VERI-003, VERI-005, VERI-006, WSC 4.10/4.11.
 Files: `rust/src/handlers/web3.rs` (value builders), new
 `rust/src/handlers/web3_enrich.rs`.
 
-### G2. SIWE parsing and domain mismatch
-
-Parse EIP-4361 (and Sign-In With Solana) in `personal_sign` /
-`solana_signMessage`; set `isSiwe` / `isSiws` / `siweFields`; add a
-`siwe_domain_mismatch` warning (severity `block`) when the message's
-`domain` or `URI` origin differs from the requesting origin, plus warnings
-for an address that is not the signing account and a `Chain ID` that is not
-the active chain. PERM-001. Files: new `rust/src/siwe.rs`, a hook in
-`web3.rs::personal_sign`.
-
-### G3. EIP-712 protocol summaries
-
-Decode well-known typed data into a `summary` plus warnings: EIP-2612
-Permit and DAI permit (token, spender, value, deadline; unlimited and
-far-future deadline warnings), Uniswap Permit2 (`PermitSingle`,
-`PermitBatch`, `PermitTransferFrom`), Seaport `OrderComponents` (what is
-offered, what is received and by whom; consideration items to a third
-party). Label tokens and spenders from the curated registries. VERI-004,
-WSC 4.13. Files: new `rust/src/eip712_summary.rs`, hook in
-`web3.rs::sign_typed_data`.
 
 ### G5. Recipient checks: first-time, lookalike, denylist
 
@@ -414,18 +399,6 @@ cached account. Supports PERM-004 and PERM-009 evidence.
 Files: `rust/src/handlers/request.rs` (`approve_chain_switch`),
 `rust/src/handlers/network.rs` (`set_current`), `web3.rs`
 (`connection_route`, revoke arm).
-
-### G12. Unimplemented methods and WalletConnect method advertising
-
-Today `eth_decrypt` and `eth_getEncryptionPublicKey` fall through to the RPC
-node, which leaks the queried address to it. Add them to
-`PASSTHROUGH_DENIED_METHODS` so they get 4200 instead.
-
-`walletconnect::build_namespaces` echoes the dApp's methods when the host
-passes no allow-list, so it advertises `eth_sign`, `eth_decrypt` and the
-like. Default it to the methods `Web3:request` implements.
-PERM-006, PERM-008. Files: `web3.rs` (constants), `rust/src/walletconnect.rs`
-(`build_namespaces`).
 
 ### G13. WalletConnect request routing
 
@@ -577,8 +550,9 @@ What to expect from libwallet itself:
 
 - PERM-003, PERM-006, PERM-008 and PERM-010 are refused or prompted by the
   core whatever the app does.
-- PERM-001, VERI-004 and THRE-001/002/003/005 will show gaps G2, G3, G6 and
-  G5 unless the app covers them.
+- PERM-001 is refused by the core; VERI-004 depends on the app showing
+  `typedDataSummary`.
+- THRE-001/002/003/005 will show gaps G6 and G5 unless the app covers them.
 
 ### A reproducible harness (not built yet)
 

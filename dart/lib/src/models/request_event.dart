@@ -380,6 +380,8 @@ class TransactionSignRequest extends PendingRequest {
 /// - [messageBytes] / [messageText] — raw bytes + UTF-8 decode
 /// - [structuredData] / [structuredPrimaryType] /
 ///   [structuredDomain] — for EIP-712 typed data
+/// - [typedDataSummary] — readable summary of a well-known EIP-712
+///   message (ERC-2612 / DAI permit, Permit2, Seaport order)
 /// - [isSiwe] / [isSiws] / [siweFields] — auto-detected
 ///   Sign-In-With-Ethereum / Sign-In-With-Solana pattern
 /// - [warnings] — advisories (e.g. message contains a URL)
@@ -461,6 +463,18 @@ class MessageSignRequest extends PendingRequest {
   String get verifyingContractLabel =>
       _v?['verifyingContractLabel'] as String? ?? '';
 
+  /// Readable summary of a well-known EIP-712 message — ERC-2612 or DAI
+  /// `Permit`, Uniswap Permit2 (`PermitSingle`, `PermitBatch`,
+  /// `PermitTransferFrom`, `PermitBatchTransferFrom`) or a Seaport
+  /// `OrderComponents` order. Null for other messages. It describes
+  /// exactly what is signed; its risks (unlimited amount, far-future or
+  /// missing deadline, unexpected `verifyingContract`, Seaport order
+  /// paying a third party) are in [warnings].
+  TypedDataSummary? get typedDataSummary {
+    final v = _v?['typedDataSummary'];
+    return v is Map ? TypedDataSummary._(Map<String, dynamic>.from(v)) : null;
+  }
+
   /// True when the message matches the EIP-4361 (Sign-In With
   /// Ethereum) pattern. UI can render a friendlier "Login to
   /// example.com" prompt with [siweFields] instead of the raw
@@ -474,7 +488,15 @@ class MessageSignRequest extends PendingRequest {
   /// Parsed SIWE/SIWS fields when [isSiwe] / [isSiws] is true:
   /// `domain`, `address`, `uri`, `version`, `chainid`, `nonce`,
   /// `issuedat`, `expirationtime`, `notbefore`, `requestid`,
-  /// `resources`. Lowercase keys with no spaces.
+  /// `resources` (newline-separated), plus `scheme` and `statement`
+  /// when the message has them. Lowercase keys with no spaces.
+  ///
+  /// A sign-in message whose domain or URI is not the requesting
+  /// origin never reaches the app: libwallet refuses it (EIP-1193
+  /// 4100) before raising the request. Address, chain and validity
+  /// problems are [warnings] (`siwe_address_mismatch`,
+  /// `siwe_chain_mismatch`, `siwe_expired`, `siwe_not_yet_valid`,
+  /// `siwe_uri_unverifiable`, `siwe_malformed`).
   Map<String, String> get siweFields {
     final v = _v?['siweFields'];
     if (v is Map) {
@@ -497,6 +519,120 @@ class MessageSignRequest extends PendingRequest {
   /// `{signature, publicKey}` map for Solana — depends on [method].
   /// Null while pending.
   dynamic get signResult => result;
+}
+
+/// Readable summary of a well-known EIP-712 message — see
+/// [MessageSignRequest.typedDataSummary]. Amounts are exact base-unit
+/// strings; [TypedDataToken.amountFormatted] is the decimal-scaled form
+/// when the token is in libwallet's curated list.
+class TypedDataSummary {
+  TypedDataSummary._(this.raw);
+
+  /// The full summary object as sent by libwallet.
+  final Map<String, dynamic> raw;
+
+  /// `erc2612_permit` | `dai_permit` | `permit2_permit_single` |
+  /// `permit2_permit_batch` | `permit2_transfer_from` |
+  /// `permit2_batch_transfer_from` | `seaport_order`.
+  String get protocol => raw['protocol'] as String? ?? '';
+
+  /// One-line description, e.g. `Permit2: allow Uniswap: Universal
+  /// Router (0x3fC9…) to spend unlimited USDC`. Addresses are never
+  /// shortened in it.
+  String get title => raw['title'] as String? ?? '';
+
+  String get primaryType => raw['primaryType'] as String? ?? '';
+
+  /// The EIP-712 domain's `verifyingContract`, and its curated label.
+  String get verifyingContract => raw['verifyingContract'] as String? ?? '';
+  String get verifyingContractLabel =>
+      raw['verifyingContractLabel'] as String? ?? '';
+
+  /// Who may spend / transfer (permits, Permit2), and its curated label.
+  String get spender => raw['spender'] as String? ?? '';
+  String get spenderLabel => raw['spenderLabel'] as String? ?? '';
+
+  /// Token owner named in a permit (`owner` / DAI `holder`).
+  String get owner => raw['owner'] as String? ?? '';
+
+  /// Tokens and amounts the signature grants (permits, Permit2).
+  List<TypedDataToken> get tokens => _list('tokens');
+
+  /// The deadline / expiry, Unix seconds as a decimal string (may exceed
+  /// 64 bits); `0` with a DAI permit means "never expires".
+  String get deadline => raw['deadline'] as String? ?? '';
+
+  /// [deadline] as an RFC 3339 UTC time, empty when it is not a real
+  /// date (e.g. the uint256 maximum) or absent.
+  String get deadlineTime => raw['deadlineTime'] as String? ?? '';
+
+  /// The message field [deadline] comes from (`deadline`, `sigDeadline`,
+  /// `expiry`, `endTime`).
+  String get deadlineField => raw['deadlineField'] as String? ?? '';
+
+  /// Seaport: the order's maker.
+  String get offerer => raw['offerer'] as String? ?? '';
+
+  /// Seaport: what the offerer gives.
+  List<TypedDataToken> get offer => _list('offer');
+
+  /// Seaport: what is paid, and to whom ([TypedDataToken.recipient]).
+  List<TypedDataToken> get consideration => _list('consideration');
+
+  List<TypedDataToken> _list(String key) {
+    final v = raw[key];
+    if (v is! List) return const [];
+    return v
+        .whereType<Map>()
+        .map((e) => TypedDataToken._(Map<String, dynamic>.from(e)))
+        .toList();
+  }
+}
+
+/// One token amount in a [TypedDataSummary]: a permit / Permit2 grant
+/// or a Seaport offer / consideration item.
+class TypedDataToken {
+  TypedDataToken._(this.raw);
+
+  final Map<String, dynamic> raw;
+
+  /// Token contract (zero address for a Seaport native item).
+  String get token => raw['token'] as String? ?? '';
+
+  /// Curated contract label of [token], when known.
+  String get tokenLabel => raw['tokenLabel'] as String? ?? '';
+
+  /// Symbol and decimals when the token is known; empty / null otherwise
+  /// (show [amount] as raw base units then).
+  String get symbol => raw['symbol'] as String? ?? '';
+  int? get decimals => (raw['decimals'] as num?)?.toInt();
+
+  /// Amount in base units (permits, Permit2). Seaport items use
+  /// [startAmount] / [endAmount].
+  String get amount => raw['amount'] as String? ?? '';
+
+  /// Decimal-scaled amount (`"1.5"`), when [decimals] is known.
+  String get amountFormatted => raw['amountFormatted'] as String? ?? '';
+
+  /// True for the "infinite" amounts (type maximum, or 2^128 and up).
+  bool get unlimited => raw['unlimited'] == true;
+
+  /// Permit2 allowance expiration (Unix seconds, decimal string; `0`
+  /// means "the current block") and its RFC 3339 form.
+  String get expiration => raw['expiration'] as String? ?? '';
+  String get expirationTime => raw['expirationTime'] as String? ?? '';
+
+  /// Seaport: `native` | `erc20` | `erc721` | `erc1155` |
+  /// `erc721_criteria` | `erc1155_criteria`.
+  String get itemType => raw['itemType'] as String? ?? '';
+
+  /// Seaport: token id (or criteria root).
+  String get identifier => raw['identifier'] as String? ?? '';
+  String get startAmount => raw['startAmount'] as String? ?? '';
+  String get endAmount => raw['endAmount'] as String? ?? '';
+
+  /// Seaport consideration: who receives this item.
+  String get recipient => raw['recipient'] as String? ?? '';
 }
 
 /// One observable transfer or approval — a row in
