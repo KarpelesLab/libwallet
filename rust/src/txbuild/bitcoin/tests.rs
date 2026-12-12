@@ -387,6 +387,59 @@ fn selection_is_largest_first_across_keys_and_honours_coin_control() {
 }
 
 #[test]
+fn outputs_and_inputs_reorder_without_changing_what_is_paid() {
+    use super::plan::{reorder, Order};
+    let coins = json!([coin(1, 10_000, "alice", "p2wpkh", 5), coin(2, 80_000, "bob", "p2tr", 0), coin(3, 30_000, "carol", "p2wpkh", 9), coin(4, 50_000, "alice", "p2tr", 9)]);
+    let req = json!({ "ChainId": "bitcoin", "UTXOs": coins, "Outputs": [{ "address": PAYEE, "amount": 120_000 }, { "address": addr(&three_keys(), "carol", ScriptType::P2tr), "amount": 1_000 }],
+        "Change": { "key": "bob", "script": "p2wpkh" }, "FeeRate": 2 });
+    let base = plan_of(req.clone()).unwrap();
+    assert_eq!(base.outputs.iter().map(|o| o.kind).collect::<Vec<_>>(), [OutputKind::Payment, OutputKind::Payment, OutputKind::Change]);
+    let sorted = |p: &Plan| {
+        let mut i: Vec<String> = p.inputs.iter().map(|i| i.txo.clone()).collect();
+        let mut o: Vec<(u64, String)> = p.outputs.iter().map(|o| (o.amount, o.script_pubkey.clone())).collect();
+        i.sort();
+        o.sort();
+        (i, o)
+    };
+
+    // BIP-69: outputs by amount then script, inputs by outpoint
+    let mut p = base.clone();
+    reorder(&mut p, Order::Bip69, false).unwrap();
+    assert!(p.outputs.windows(2).all(|w| (w[0].amount, unhex(&w[0].script_pubkey).unwrap()) <= (w[1].amount, unhex(&w[1].script_pubkey).unwrap())));
+    assert!(p.inputs.windows(2).all(|w| parse_txo(&w[0].txo).unwrap() <= parse_txo(&w[1].txo).unwrap()));
+    assert_eq!(sorted(&p), sorted(&base));
+    assert_eq!(p.resolve().unwrap().fee, base.fee, "still a valid plan, same fee");
+    sign_plan(&p, &three_keys()).unwrap();
+
+    // random: the same inputs and outputs, in more than one order over a few draws
+    let mut seen = std::collections::HashSet::new();
+    for _ in 0..40 {
+        let mut p = base.clone();
+        reorder(&mut p, Order::Random, false).unwrap();
+        assert_eq!(sorted(&p), sorted(&base));
+        p.resolve().unwrap();
+        seen.insert(p.outputs.iter().map(|o| o.amount).collect::<Vec<_>>());
+    }
+    assert!(seen.len() > 1, "the outputs were never shuffled");
+
+    // pinned inputs keep their order; as-given changes nothing
+    let mut p = base.clone();
+    reorder(&mut p, Order::Random, true).unwrap();
+    assert_eq!(p.inputs, base.inputs);
+    let mut p = base.clone();
+    reorder(&mut p, Order::AsGiven, false).unwrap();
+    assert_eq!(p, base);
+
+    // SINGLE binds an input to its output's index: no reordering
+    let mut single = req;
+    single["UTXOs"][1]["sighash"] = json!("SINGLE");
+    let mut p = plan_of(single).unwrap();
+    assert!(reorder(&mut p, Order::Bip69, false).is_err());
+    assert_eq!(Order::parse("bip69").unwrap(), Order::Bip69);
+    assert!(Order::parse("sorted").is_err());
+}
+
+#[test]
 fn max_send_dust_change_no_change_and_absolute_fee() {
     let coins = json!([coin(1, 10_000, "alice", "p2wpkh", 5), coin(2, 20_000, "bob", "p2tr", 5)]);
     // max: everything less the fee, no change

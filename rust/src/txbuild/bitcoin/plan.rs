@@ -960,6 +960,80 @@ pub(crate) fn plan(req: &PlanRequest, keys: &dyn KeySource) -> Result<Plan> {
     Ok(plan)
 }
 
+// ---------------------------------------------------------------------------
+// Ordering
+// ---------------------------------------------------------------------------
+
+/// The order of a plan's inputs and outputs. [`plan`] lays them out as given
+/// (coins largest first or as pinned, payments as listed, change before a
+/// data output), which tells an observer which output is the change; a
+/// caller that cares reorders the plan with [`reorder`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Order {
+    /// As planned.
+    AsGiven,
+    /// A uniform shuffle from the OS RNG.
+    Random,
+    /// BIP-69: inputs by previous txid (display order) then index, outputs by
+    /// amount then scriptPubKey bytes.
+    Bip69,
+}
+
+impl Order {
+    pub(crate) fn parse(s: &str) -> Result<Order> {
+        Ok(match s.trim().to_ascii_lowercase().as_str() {
+            "as-given" | "asgiven" | "none" => Order::AsGiven,
+            "random" | "shuffle" => Order::Random,
+            "bip69" | "bip-69" => Order::Bip69,
+            _ => return Err(err(format!("unknown order {s:?}: random, bip69 or as-given"))),
+        })
+    }
+}
+
+fn random_below(n: usize) -> usize {
+    let mut b = [0u8; 8];
+    purecrypto::rng::RngCore::fill_bytes(&mut purecrypto::rng::OsRng, &mut b);
+    // n is a transaction's input or output count: the modulo bias is nil
+    (u64::from_le_bytes(b) % n as u64) as usize
+}
+
+fn shuffle<T>(v: &mut [T]) {
+    for i in (1..v.len()).rev() {
+        v.swap(i, random_below(i + 1));
+    }
+}
+
+/// Put `plan`'s outputs, and its inputs unless `keep_inputs` (coins the
+/// caller pinned in an order), in `order`. Amounts, fee and size do not
+/// change. Refused when an input signs with SINGLE, which ties it to the
+/// output of the same index.
+pub(crate) fn reorder(plan: &mut Plan, order: Order, keep_inputs: bool) -> Result<()> {
+    if order == Order::AsGiven {
+        return Ok(());
+    }
+    if plan.inputs.iter().any(|i| i.sighash.is_some_and(Sighash::is_single)) {
+        return Err(err("an input signs with SINGLE (bound to the output of its index): keep the order as given"));
+    }
+    match order {
+        Order::AsGiven => {}
+        Order::Random => {
+            shuffle(&mut plan.outputs);
+            if !keep_inputs {
+                shuffle(&mut plan.inputs);
+            }
+        }
+        Order::Bip69 => {
+            let script = |o: &PlanOutput| unhex(&o.script_pubkey).unwrap_or_default();
+            plan.outputs.sort_by(|a, b| a.amount.cmp(&b.amount).then_with(|| script(a).cmp(&script(b))));
+            if !keep_inputs {
+                let outpoint = |i: &PlanInput| parse_txo(&i.txo).unwrap_or(([0xff; 32], u32::MAX));
+                plan.inputs.sort_by_key(outpoint);
+            }
+        }
+    }
+    Ok(())
+}
+
 /// sat/vB, to the thousandth.
 pub(crate) fn rate(fee: u64, vsize: u64) -> f64 {
     if vsize == 0 {
