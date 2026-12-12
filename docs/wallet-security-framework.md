@@ -61,8 +61,8 @@ Counts:
 
 | | A | B | C | D | N/A | Total |
 |---|---|---|---|---|---|---|
-| WSR / WSB checks | 11 | 17 | 4 | 2 | 0 | 34 |
-| WSC controls | 16 | 18 | 8 | 5 | 3 | 50 |
+| WSR / WSB checks | 11 | 20 | 3 | 0 | 0 | 34 |
+| WSC controls | 17 | 22 | 7 | 1 | 3 | 50 |
 
 The WSB tests and the WSR checks carry the same IDs and test the same thing
 (`WSB-PERM-001` is `WSR-PERM-001.v1`), so one table covers both. Where the WSR
@@ -120,18 +120,18 @@ time, so nothing is signed without the user unlocking a share.
 | PERM-010~Mobile | Confirmation for requests from embedded browser | **A** | Every privileged method goes through `request::run_approved` (`request.rs:42`): connect, message and typed-data signing, transactions, chain add/switch. `wallet_watchAsset` and other unimplemented `wallet_*` methods are refused with 4200 (`web3.rs:193-195`). | Nothing beyond rendering the prompts. |
 | PERM-010~Browser | User confirmation before processing requests | **A** | Same as above. | Same. |
 | VERI-001 | Invalid address checksum detection | **A** | One rule, `evm::check_address` (`rust/src/evm.rs:99`): a mixed-case address must be its exact EIP-55 checksum, else it is refused; an all-lowercase or all-uppercase one is accepted but carries no checksum. `evm::build_unsigned` (`evm.rs:176`) applies it to `to`, so every EVM signer refuses a bad checksum: MPC, Ledger, air-gap, CatCard, Bitfi and the web wallet's `walletcore::sign_evm_tx`; the KeyTool (`txbuild/evm.rs:91`) uses the same rule for `to` and for addresses in the calls it encodes. The ERC-20 recipient is checked before it is encoded into calldata (`handlers/simulate.rs:1169`). A dApp's `eth_sendTransaction` with a bad checksum is refused with -32602 before any prompt is queued (`handlers/request.rs:152`). `Address:validate {Address}` returns `{valid, checksummed, warning}` for a send form. Tests: `eip55_tests` (spec vectors, `evm.rs:488`), `sign_tx_checks_account_kind_and_recipient` (`rust/tests/evm_sign.rs`), `evm_bad_checksum_is_refused_before_the_device` / `_the_card` (`ledger/tests.rs:366`, `catcard/tests.rs:1580`), `sign_request_refuses_a_bad_checksum` (`rust/tests/airgap_ffi.rs:250`), `bitfi::tests`, `erc20_recipient_checksum_is_checked` (`rust/tests/transfer_asset_amount.rs:276`), `bad_checksum_is_refused_before_the_prompt` (`request.rs:908`), `eip55_rule_matches_the_wallet_signers` (`txbuild/evm/tests.rs:375`). | Check typed-in addresses with `Address:validate` in the send screen, so the user learns of a bad checksum before the confirm sheet. |
-| VERI-002 | Links to blockchain explorers | **B** | `Network.ResolvedBlockExplorer` (`rust/src/models/network.rs:74`), `Transaction.url` built by `network.transaction_url(hash)` (`network.rs:99`). | Show explorer links for addresses, contracts and tx hashes in the confirm sheet and history. Hide the link when the base is empty. |
+| VERI-002 | Links to blockchain explorers | **B** | `Network.ResolvedBlockExplorer` (`rust/src/models/network.rs:74`), `Transaction.url` built by `network.transaction_url(hash)` (`network.rs:99`). A stored explorer must be `https://` on a public host (`validate_explorer_url`, `network.rs:770`): one from `Network:create` or a dApp's `wallet_addEthereumChain` is refused otherwise (`web3.rs:537`, `request.rs:329`), and a legacy one that fails is ignored when links are built. Tests `explorer_url_validation` (`network.rs:955`), `add_chain_refuses_an_unsafe_explorer` (`web3.rs:1452`). | Show explorer links for addresses, contracts and tx hashes in the confirm sheet and history. Hide the link when the base is empty. |
 | VERI-003 | Transaction simulation | **B** | `Transaction:simulate` (`rust/src/handlers/simulate.rs:49`): `decodedMethod`/`decodedArgs`, `effects` (transfers, approvals, NFT moves), `balanceChanges`, `willRevert`/`revertReason`, fee, `warnings`. EVM via `debug_traceCall` with `eth_call` fallback; Solana, Tron, Bitcoin too. | Call `Transaction:simulate` on the pending request's `Transaction` and render the result before the approve button. The `TransactionSignRequest` getters for these fields are empty today ([G1](#g1-pending-request-enrichment)). |
 | VERI-004 | EIP-712 message parsing | **B** | `eth_signTypedData*` recognises ERC-2612 and DAI `Permit`, Uniswap Permit2 (`PermitSingle`, `PermitBatch`, `PermitTransferFrom`, `PermitBatchTransferFrom`, witness variants) and Seaport `OrderComponents` by their struct definitions, and adds `typedDataSummary` (token, spender / offerer, amount, deadline, Seaport offer and consideration with recipients, a one-line `title`) to the request (`rust/src/eip712_summary.rs:72`, hooked at `web3.rs:779`), computed from the declared-only document. Tests in `eip712_summary.rs` (`erc2612_permit_is_summarised`, `dai_permit_is_summarised`, `permit2_permit_single_is_summarised`, `seaport_listing_is_summarised`, …) and `sign_typed_data_summarises_permit2` (`web3.rs:1564`). | Show `req.typedDataSummary` (Dart `TypedDataSummary`) above the raw typed data, and every `warnings` entry. |
 | VERI-005 | Clear token approval dialog | **B** | Transactions: `Transaction:simulate` decodes `approve`/`increaseAllowance`/`setApprovalForAll` into `effects` (`erc20_approve` with token, spender, amount) and adds `erc20_approve_unlimited`, `erc20_increase_allowance`, `set_approval_for_all` warnings (`simulate.rs:1303-1350`; test `simulate_evm_matches_selectors_on_bytes_and_warns_on_approvals`, `simulate.rs:1533`). Signed approvals (permits, Permit2): `typedDataSummary.tokens` gives token, curated symbol, decimal-scaled `amountFormatted`, `unlimited`, and the spender with its curated label; warnings `eip712_unlimited_amount`, `eip712_deadline_far_future`, `eip712_no_deadline`, `eip712_unexpected_verifying_contract` (`eip712_summary.rs:200`, `226`, `248`). `Contracts:lookup` labels the spender; `Token:discoverToken` gives symbol/decimals of an unknown token. | Show token (symbol + address), spender (label + address), amount in token units, and an explicit "unlimited" warning. |
 | VERI-006 | Clear message signing dialog | **B** | `messageText` carries the full text (`web3.rs:1012`); for typed data, the payload shown is reduced to what is actually signed: keys the types don't declare are dropped (`web3.rs:747`, test `sign_typed_data_prompts_with_declared_fields_only`, `web3.rs:1352`), and well-known messages get `typedDataSummary` (VERI-004); sign-in messages get `siweFields` (PERM-001). | Show the whole message, scrollable, never truncated; for EIP-712 show the full `domain` including `verifyingContract` and `chainId`, and the summary when present. |
 | VERI-007 | Mandatory message review | **C** | – | Keep the sign button disabled until the user has scrolled to the end. |
-| THRE-001 | Trusted dApp detection | **D** | No curated list of known dApp origins. See [G6](#g6-dapp-origin-checks-trusted-homograph-phishing). | Until G6: maintain your own list of trusted origins and badge them in the connect dialog. |
+| THRE-001 | Trusted dApp detection | **B** | A small curated list of exact dApp origins is embedded (`rust/src/origin_data/trusted_dapps.json`); `Web3:setTrustedOrigins` extends or replaces it. Every `connect` request carries `originClassification` (`trusted` / `unknown` / `lookalike`), `originTrusted`, `knownName` and `lookalikeOf` (`origin::annotate_connect`, `rust/src/origin.rs:825`, hooked at `web3.rs:1023`); `Web3:checkOrigin` classifies a page before it loads. Only the exact origin is trusted: another port, scheme or subdomain is `unknown`. Tests `trusted_classification_is_exact_origin`, `lookalikes_of_trusted_origins` (`origin.rs:912`, `927`), `connect_value_carries_origin_classification_and_disclosure` (`web3.rs:1534`). | Badge trusted origins with `knownName`; mark `unknown` ones as unverified; show a strong warning for `lookalike`, naming `lookalikeOf`. Extend the list with the dApps your app features. |
 | THRE-002 | Malicious and poisoned address detection | **B** | `Recipient:check {Address, Chain?, Network?, Account?}` (`rust/src/recipient.rs`, `rust/src/handlers/recipient.rs`) returns `lookalikes`: contacts, own accounts or past recipients whose address body shares ≥ 3 leading and ≥ 3 trailing characters (≥ 7 in total; first 4 + last 4 and its variants), case-insensitive, but is a different address; and `denylisted` against a host-managed list (`Recipient:setDenylist {Addresses, Append?}`, kept in the DB config table). EVM, Bitcoin family, Solana, Tron. `Transaction:simulate` adds `recipient_lookalike` (warn) and `recipient_denylisted` (block) for the payee. Tests: `lookalike_true_positives`, `lookalike_near_misses_are_not_flagged` (`recipient.rs`), `denylist_replace_append_and_match`, `simulate_hook_appends_recipient_warnings` (`handlers/recipient.rs`). | Feed the denylist from a source you trust (`Recipient:setDenylist`) and keep it fresh. Refuse to send to a denylisted address; on a lookalike, show both addresses in full and require an explicit acknowledgement. |
-| THRE-003 | Phishing dApp detection | **D** | No phishing-domain check. See [G6](#g6-dapp-origin-checks-trusted-homograph-phishing). | Until G6: check the page origin against a phishing list (e.g. MetaMask's `eth-phishing-detect`) before loading it and before showing a connect prompt. |
-| THRE-004 | dApp access disclosure dialog | **C** | `ConnectRequest` carries the origin and the accounts that may be shared. | In the connect dialog, state that the site will see the selected addresses, their balances and activity, and will be able to request signatures and transactions. |
+| THRE-003 | Phishing dApp detection | **B** | `Web3:setPhishingList` loads a denylist in MetaMask's `eth-phishing-detect` format (`blacklist` / `whitelist` / `fuzzylist` / `tolerance`), stored across restarts, matched as that project's detector does: allowlist, then blocklist (domain or subdomain), then Levenshtein fuzzy matching (`PhishingList::check`, `origin.rs:607`). A listed origin is refused with EIP-1193 4100 for every method, before any prompt, even if already connected (`origin_gate`, `web3.rs:935`). No list is bundled; without one nothing is blocked. Entries with a path are skipped (an origin has none). Tests `phishing_list_matches_eth_phishing_detect_test_cases` (the project's own `test-config.ts` cases, `origin.rs:979`), `phishing_whitelist_overrides_blacklist_and_fuzzy` (`origin.rs:1042`), `phishing_origins_are_refused_before_any_prompt` (`web3.rs:1500`). | Fetch `https://raw.githubusercontent.com/MetaMask/eth-phishing-detect/main/src/config.json` (or your own list), pass it to `Web3:setPhishingList` at start-up and refresh it regularly. Call `Web3:checkOrigin` before loading a page and show an interstitial for `phishing`. |
+| THRE-004 | dApp access disclosure dialog | **B** | `ConnectRequest.disclosure` states what connecting grants: `accountRead`, `requestSignatures`, `requestTransactions`, and a ready-made `text` (`origin.rs:825`). | Show `disclosure.text` (or your own wording of the same) in the connect dialog. |
 | THRE-005 | Unknown address detection | **B** | `Recipient:check` returns `isContact` (+ `contact`), `isOwnAccount`, `sentCount` / `sentBefore` / `lastSent` and `firstTime`; `Transaction:simulate` adds a `recipient_first_time` (info) warning. Past sends come from the stored `Transaction` rows (`Transaction:signAndSend` and `Transaction:backfill`; ERC-20 payees read from the calldata). Not covered: sends made with `Account:signAndSendTransaction` (no row is stored), Solana SPL sends (the row holds the token account), and the browser build, which has no `Transaction` table (`historyCovered: false`). Tests: `contact_lookalike_and_first_time`, `past_sends_count_and_lookalike` (`handlers/recipient.rs`). | Show the first-time notice on the confirm screen; if you send through `Account:signAndSendTransaction` or keep history elsewhere, add your own "sent before" signal. |
-| THRE-006 | Full dApp URL display | **B** | `req.host` is the full `scheme://host[:port]` of the requesting frame, never reduced to a parent domain (`web3.rs:835`). | Show the full origin (scheme, every subdomain, port), never truncated or ellipsised. For WalletConnect, `req.host` is `wc:<topic>`: show "WalletConnect session" plus `Value.claimedPeer.url` (Dart `req.claimedPeer`), which libwallet marks `verified: false`, as "claims to be … (unverified)". |
+| THRE-006 | Full dApp URL display | **B** | `req.host` is the full `scheme://host[:port]` of the requesting frame, never reduced to a parent domain (`host_key`, `web3.rs`). The connect request adds `origin` (normalised, ASCII) and `originUnicode` (punycode decoded) (`origin.rs:825`). | Show the full origin (scheme, every subdomain, port), never truncated or ellipsised. For WalletConnect, label the dApp's self-reported URL as unverified. |
 | THRE-007 | Malicious or spam token filtering | **A** | By design: libwallet never auto-discovers tokens or NFTs. The token list is the curated registry (`rust/src/curated.rs`) plus tokens the user adds; the `Nft` table is never filled from an indexer. Airdropped spam never appears. | If you add an indexer, hide unknown assets by default. |
 | PHYS-001 | Clipboard seed phrase leak prevention | **C** | Mnemonics reach the app only through `Wallet:generateMnemonic` and the export endpoints. | Warn before copying a secret, clear the clipboard after a short delay, and block screenshots on the secret screens (Android `FLAG_SECURE`, iOS secure text field / capture detection). |
 | PHYS-002~Mobile | Robust authentication | **B** | `Vault` secure backend: a per-entry key in the Secure Enclave / Keystore behind biometrics or device passcode (`Vault:capabilities`, `Vault:create {Backend:"secure"}`); passwords use Argon2id. Wrong passwords on a password entry back off: 3 free tries, then 1 s doubling to 5 min, per entry, in memory, reset on success; inside the wait the attempt fails at once with the retry time (`rust/src/vault/session.rs`, `unseal_throttled`; test `unlock_backs_off_after_wrong_passwords`). | Prefer the secure backend; reject weak PINs; show the retry time; throttle any password prompt that doesn't go through a vault entry (a plain `Password` share). |
@@ -161,9 +161,9 @@ time, so nothing is signed without the user unlocking a share.
 | 3.3 | Password policy favouring length | **A** | `password_policy` on every new password; see PHYS-002~Browser. | Show `Password:check` feedback. |
 | 3.4 | Auto-lock on inactivity (≤ 15 min) | **B** | See PHYS-006. | Inactivity timer. |
 | 4.1 | First-interaction warning in Connect | **B** | `ConnectRequest.alreadyConnectedIds` (empty = not connected now); `Web3/Connection GET {Host}` for history. | Show a "first time connecting to this site" notice. |
-| 4.2 | Disclose read access + signature requests | **C** | See THRE-004. | Connect dialog copy. |
-| 4.3 | Unknown vs official dApp | **D** | See THRE-001, [G6](#g6-dapp-origin-checks-trusted-homograph-phishing). | – |
-| 4.4 | Block known phishing dApps | **D** | See THRE-003, [G6](#g6-dapp-origin-checks-trusted-homograph-phishing). | – |
+| 4.2 | Disclose read access + signature requests | **B** | See THRE-004. | Show `disclosure`. |
+| 4.3 | Unknown vs official dApp | **B** | See THRE-001. | Show `originClassification`. |
+| 4.4 | Block known phishing dApps | **B** | See THRE-003: refused by the core once a list is loaded. | Load and refresh the list. |
 | 4.5 | Unknown vs well-known address | **B** | See THRE-005 (`Recipient:check`). `Contracts:lookup` labels curated contracts. | Show contract labels and the contact name. |
 | 4.6 | Block known scam addresses | **B** | See THRE-002: `Recipient:setDenylist`, `denylisted`, `recipient_denylisted` (block). libwallet ships no list. | Load a denylist; refuse the send. |
 | 4.7 | First-time address warning | **B** | See THRE-005: `firstTime`, `recipient_first_time`. | Show the warning. |
@@ -180,12 +180,12 @@ time, so nothing is signed without the user unlocking a share.
 | 4.18 | Block mnemonic screenshots (mobile) | **C** | – | `FLAG_SECURE` / iOS capture protection. |
 | 4.19 | Mnemonic obfuscated by default | **C** | – | Blur until tapped. |
 | 4.20 | Show truncated data in full | **B** | Amounts are exact (`{v,e,f}` objects and base-unit strings); addresses are full strings. | Offer "show full" for every shortened address or rounded amount. |
-| 4.21 | Homograph / lookalike dApp URL | **D** | The mixed-script check exists for ENS names (`names.rs:90`) but not for dApp origins. See [G6](#g6-dapp-origin-checks-trusted-homograph-phishing). | Until G6: decode punycode (`xn--`) and warn on mixed scripts in the connect dialog. |
+| 4.21 | Homograph / lookalike dApp URL | **B** | The connect request's `originUnicode` decodes `xn--` labels, and `originWarnings` flags `punycode`, `mixed_script` (Latin / Greek / Cyrillic in one label, `names::label_mixes_scripts`), `confusable_script` (a whole label of non-Latin lookalike letters, e.g. Cyrillic `аррӏе`) and `lookalike` (same skeleton as, one edit from, or embedding a trusted origin) (`analyze_with`, `origin.rs:737`). Test `punycode_and_homograph_warnings` (`origin.rs:890`). | Show both `origin` and `originUnicode` when they differ, and every `originWarnings` entry. |
 | 5.1 | Cross-chain replay protection | **A** | Every EVM signature is chain-bound (EIP-155 or type 2); chain id 0 is refused (`evm.rs:138`). Type 2 is used when EIP-1559 fees are requested (`simulate.rs:370`). | – |
 | 5.2 | Refuse EIP-712 with foreign chainId | **A** | See PERM-003. | – |
 | 5.3 | Warn on bad EIP-55 checksum | **A** | Refused, not just warned about, on every EVM signing path and before a dApp prompt. See VERI-001. | Show the error; offer `Address:validate` in the send form. |
 | 5.4 | Warn on address without checksum | **B** | An all-lowercase or all-uppercase EVM recipient gets a `recipient_no_checksum` warning (severity `info`) in `Transaction:simulate` / `Transaction:validate` `warnings`, in a dApp `transaction_sign` request's `value.warnings`, and in `Address:validate`'s `warning`; the KeyTool preview adds `noChecksum`. | Show the warning on the confirm screen. |
-| 6.1 | Inject only into secure contexts | **D** | `provider.js` installs on `http://` pages and `Web3:request` accepts any scheme. See [G7](#g7-secure-context-gating). | Until G7: don't inject on non-HTTPS pages (localhost excepted). |
+| 6.1 | Inject only into secure contexts | **A** | `provider.js` does not install when `window.isSecureContext` is false (`provider.js:46`), and `Web3:request` refuses `http://` origins other than `localhost`, `*.localhost`, `127.0.0.0/8` and `::1` with EIP-1193 4100 (`insecure_refusal`, `origin.rs:712`). A host can opt in for LAN development with `Web3:setConfig {AllowInsecureOrigins: true}`, which also relaxes the provider. Tests `insecure_origins_are_refused_unless_opted_in` (`web3.rs:1476`), `insecure_origins_need_opt_in` (`origin.rs:1101`). | Leave `AllowInsecureOrigins` off in release builds. |
 | 6.2 | Validate message origin | **B** | The WebView analog: `Web3:request` requires the frame origin and has no default (`web3.rs:70-74`, test `origin_is_required`, `web3.rs:1040`); `provider.js` refuses cross-origin sub-frames (`provider.js:27-34`). Correctness depends on the host passing the real per-frame origin. | Take `origin` from the per-frame message API, never the top-level URL. |
 | 6.3 | Treat page messages as untrusted | **A** | Every parameter is validated in Rust before any prompt: hex, typed-data parse + hash, EIP-3085 fields, RPC URL gate for `wallet_addEthereumChain` (`web3.rs:436-487`). | – |
 | 6.4 | No authorization in the page world | **A** | `provider.js` only forwards; every permission decision is in `web3.rs`, keyed by the host-supplied origin. | – |
@@ -206,10 +206,14 @@ libwallet request to use. "Dart" refers to `LibwalletClient`.
 
 1. **Connect dialog** (`ConnectRequest`, from `Web3:request`
    `eth_requestAccounts` / `wallet_requestPermissions`):
-   - show `req.host` in full: scheme, every subdomain, port; never truncate
-     (THRE-006, WSC 4.14);
-   - explain that the site will see the chosen addresses, their balances and
-     history, and may ask for signatures and transactions (THRE-004, WSC 4.2);
+   - show `req.origin` in full: scheme, every subdomain, port; never truncate
+     (THRE-006, WSC 4.14); when `req.originUnicode` differs, show both;
+   - show `req.originClassification`: badge `trusted` with `knownName`, mark
+     `unknown` as unverified, warn loudly on `lookalike` naming `lookalikeOf`,
+     and show every `originWarnings` entry (THRE-001, WSC 4.3, 4.21);
+   - show `req.disclosure.text`: the site will see the chosen addresses,
+     their balances and history, and may ask for signatures and transactions
+     (THRE-004, WSC 4.2);
    - if `req.alreadyConnectedIds` is empty and `Web3/Connection GET {Host}`
      has no row, say this is the first connection to the site (WSC 4.1);
    - let the user pick accounts from `req.availableAccounts`, then
@@ -231,6 +235,10 @@ libwallet request to use. "Dart" refers to `LibwalletClient`.
    and an unverified `claimedPeer` (PERM-007, THRE-006).
 4. **Frame origin**: pass the requesting frame's origin to `Web3:request`
    from the WebView's per-frame message API (WSC 6.2).
+   **Phishing list**: load MetaMask's `eth-phishing-detect` config (or your
+   own) with `Web3:setPhishingList` at start-up and refresh it; call
+   `Web3:checkOrigin` before loading a page and show an interstitial for
+   `phishing` (THRE-003, WSC 4.4).
 5. **Injection timing**: inject `Web3:injectionScript` at document start where
    the WebView supports it (WSC 1.4).
 6. **Remote content**: don't auto-load WalletConnect icons or NFT media
@@ -322,30 +330,6 @@ Files: `rust/src/handlers/web3.rs` (value builders), new
 `rust/src/handlers/web3_enrich.rs`.
 
 
-### G6. dApp origin checks: trusted, homograph, phishing
-
-At connect time, add `originWarnings` and `originTrusted` / `knownName` to
-the `connect` request:
-
-- punycode labels decoded;
-- mixed-script labels flagged (reuse `names::label_mixes_scripts`);
-- lookalikes of curated trusted domains flagged.
-
-Also add a host-updatable phishing list
-(`Web3:setPhishingList`, MetaMask `eth-phishing-detect` config format: allow,
-block, fuzzy). A listed origin is refused before any prompt, and a
-`web3_blocked` event is emitted. Ship a small embedded list of trusted
-dApp origins. THRE-001, THRE-003, WSC 4.3, 4.4, 4.21.
-Files: new `rust/src/origin.rs` and `rust/src/origin_data/`, the
-`build_connect_value` hook and an early refusal in `web3.rs::request`.
-
-### G7. Secure-context gating
-
-`provider.js` should not install when `!window.isSecureContext`, and
-`Web3:request` should refuse `http://` origins other than loopback unless
-the host opted in. WSC 6.1. Files: `rust/src/web3/provider.js`, `web3.rs`
-(`host_key` / `request` entry).
-
 
 ### G11. Provider events: chainChanged and disconnect
 
@@ -359,14 +343,6 @@ Files: `rust/src/handlers/request.rs` (`approve_chain_switch`),
 `rust/src/handlers/network.rs` (`set_current`), `web3.rs`
 (`connection_route`, revoke arm).
 
-
-### G14. Explorer URL validation
-
-`wallet_addEthereumChain` stores the dApp's `blockExplorerUrls[0]` unchecked
-(`web3.rs:468`, `request.rs:279`), and explorer links are built from it.
-Require `https://` and refuse internal hosts, as is already done for RPC
-URLs. Files: `rust/src/models/network.rs` (validator), `web3.rs`,
-`request.rs` (`approve_add_network`).
 
 ### G15. Third-party crypto audit
 
@@ -496,9 +472,10 @@ What to expect from libwallet itself:
   core whatever the app does.
 - PERM-001 is refused by the core; VERI-004 depends on the app showing
   `typedDataSummary`.
-- THRE-001/003 will show gap G6 unless the app covers them. THRE-002/005
-  pass only if the app shows the `Recipient:check` / `Transaction:simulate`
-  recipient warnings and loads a denylist.
+- THRE-001/003 pass only if the app shows the origin classification and
+  loads a phishing list. THRE-002/005 pass only if the app shows the
+  `Recipient:check` / `Transaction:simulate` recipient warnings and loads a
+  denylist.
 
 ### A reproducible harness (not built yet)
 
