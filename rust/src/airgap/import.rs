@@ -586,6 +586,12 @@ pub struct Imported {
     pub accounts: Vec<crate::models::account::Account>,
     /// Keys that were not imported, with the reason.
     pub skipped: Vec<DiscoveredKey>,
+    /// Accounts the wallet already held for keys of this export (a re-import
+    /// into the same `Wallet`): left as they are, not created again. Matched
+    /// by the key itself (public key, chain code, path, script), not by the
+    /// address string, so an account whose address was shown in another
+    /// chain's format is still recognised.
+    pub existing: Vec<crate::models::account::Account>,
 }
 
 /// Persist an export as a signer wallet with one account per usable key.
@@ -624,9 +630,12 @@ pub fn import(env: &Env, export: &Export, opts: &ImportOptions) -> Result<Import
         "catcard" => "CatCard",
         _ => "Air-gapped signer",
     };
-    // Existing accounts of the wallet being extended: (kind, address) pairs to
-    // skip, and how many accounts each chain already has (for index / naming).
+    // Existing accounts of the wallet being extended: their key identities
+    // (see [`key_identity`]) and (kind, address) pairs to skip, and how many
+    // accounts each chain already has (for index / naming).
     let mut existing: std::collections::HashSet<(String, String)> = Default::default();
+    let mut existing_ids: std::collections::HashMap<String, Account> = Default::default();
+    let mut already: Vec<Account> = Vec::new();
     let mut index_for: std::collections::HashMap<String, i64> = Default::default();
     let (wallet, signer) = match opts.wallet.as_deref().filter(|w| !w.is_empty()) {
         Some(wid) => {
@@ -637,7 +646,9 @@ pub fn import(env: &Env, export: &Export, opts: &ImportOptions) -> Result<Import
             for a in crate::models::account::list(env)?.into_iter().filter(|a| a.wallet == wid) {
                 let idx = index_for.entry(a.kind.clone()).or_insert(0);
                 *idx = (*idx).max(a.index + 1);
-                existing.insert((a.kind, a.address));
+                let script = account_key_info(env, &a.id)?.map(|i| i.script).unwrap_or_default();
+                existing_ids.insert(key_identity(&a.kind, &a.pubkey, &a.chaincode, &a.path, &script), a.clone());
+                existing.insert((a.kind.clone(), a.address.clone()));
             }
             let signer = wallet_signer(env, wid)?.unwrap_or_default();
             (wallet, signer)
@@ -677,20 +688,22 @@ pub fn import(env: &Env, export: &Export, opts: &ImportOptions) -> Result<Import
 
     let mut accounts = Vec::new();
     let mut push = |env: &Env, chain: &str, curve: &str, path: String, pubkey: &[u8], chaincode: Option<&[u8]>, address: String, script: &str, k: &DiscoveredKey, label: Option<&str>| -> Result<()> {
+        // Already in the wallet: the same key (whatever format its address
+        // was stored in), or the same address.
+        let id = key_identity(chain, &b64url(pubkey), &chaincode.map(b64url).unwrap_or_default(), &path, script);
+        if let Some(a) = existing_ids.get(&id) {
+            if !already.iter().any(|x| x.id == a.id) {
+                already.push(a.clone());
+            }
+            return Ok(());
+        }
         if !existing.insert((chain.to_owned(), address.clone())) {
-            return Ok(()); // already in the wallet
+            return Ok(());
         }
         let idx = index_for.entry(chain.to_owned()).or_insert(0);
         let index = *idx;
         *idx += 1;
-        // A Bitcoin-family address's URI names its own chain (BIP-21 style:
-        // `litecoin:`, `dogecoin:`); a cashaddr carries its `bitcoincash:`.
-        let uri = match (chain, k.coin_type.and_then(crate::models::account::bitcoin_chain_of_coin)) {
-            ("bitcoin", Some(("bitcoin-cash", _))) if address.contains(':') => address.clone(),
-            ("bitcoin", Some(("bitcoin-cash", _))) => format!("bitcoincash:{address}"),
-            ("bitcoin", Some((id @ ("litecoin" | "dogecoin" | "monacoin" | "zcash"), _))) => format!("{id}:{address}"),
-            _ => format!("{chain}:{address}"),
-        };
+        let uri = account_uri(chain, k.coin_type, &address);
         let a = Account {
             id: Xuid::new("acct").to_string(),
             wallet: wallet.id.clone(),
@@ -755,7 +768,161 @@ pub fn import(env: &Env, export: &Export, opts: &ImportOptions) -> Result<Import
             env.set_current("account", &first.id)?;
         }
     }
-    Ok(Imported { wallet, accounts, skipped })
+    Ok(Imported { wallet, accounts, skipped, existing: already })
+}
+
+/// What two signer accounts are the same key by, whatever chain format their
+/// display address is in: the kind, public key, chain code (an xpub's), the
+/// origin path (normalised: `h` and `'` alike) — whose coin type names the
+/// chain — and the script.
+fn key_identity(kind: &str, pubkey_b64: &str, chaincode_b64: &str, path: &str, script: &str) -> String {
+    let path = KeyPath::parse(path).map(|p| p.to_string()).unwrap_or_else(|_| path.to_owned());
+    let script = crate::bitcoin::canonical_script(script);
+    format!("{kind}|{pubkey_b64}|{chaincode_b64}|{path}|{script}")
+}
+
+/// The URI of an account's display address. A Bitcoin-family address's URI
+/// names its own chain (BIP-21 style: `litecoin:`, `dogecoin:`); a cashaddr
+/// carries its `bitcoincash:`.
+pub(crate) fn account_uri(kind: &str, coin: Option<u32>, address: &str) -> String {
+    match (kind, coin.and_then(crate::models::account::bitcoin_chain_of_coin)) {
+        ("bitcoin", Some(("bitcoin-cash", _))) if address.contains(':') => address.to_owned(),
+        ("bitcoin", Some(("bitcoin-cash", _))) => format!("bitcoincash:{address}"),
+        ("bitcoin", Some((id @ ("litecoin" | "dogecoin" | "monacoin" | "zcash"), _))) => format!("{id}:{address}"),
+        _ => format!("{kind}:{address}"),
+    }
+}
+
+/// KvConfig key of [`migrate_chain_display`]'s report.
+pub const CHAIN_DISPLAY_MIGRATION: &str = "migrate:account-chain-display";
+
+/// One account [`migrate_chain_display`] re-encoded (the values it had are
+/// kept here) or left alone.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct DisplayMigration {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub chain: String,
+    /// The stored address and URI before.
+    pub address: String,
+    pub uri: String,
+    /// Re-encoded: the address and URI now stored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_address: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_uri: Option<String>,
+    /// Left alone: why.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// The report kept under [`CHAIN_DISPLAY_MIGRATION`]: every account ever
+/// re-encoded (with its old address and URI), and those that currently can't
+/// be.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct DisplayMigrationReport {
+    #[serde(default)]
+    pub migrated: Vec<DisplayMigration>,
+    #[serde(default)]
+    pub skipped: Vec<DisplayMigration>,
+}
+
+/// The script an account's stored address was encoded with: the signer's
+/// recorded script, else the one whose m/0/0 address (on any Bitcoin-family
+/// network) is the stored address.
+fn stored_script(env: &Env, a: &crate::models::account::Account, child: &[u8; 33]) -> Option<String> {
+    if let Some(info) = account_key_info(env, &a.id).ok().flatten().filter(|i| !i.script.is_empty()) {
+        return Some(info.script);
+    }
+    ["p2wpkh", "p2sh:p2wpkh", "p2pkh", "p2tr"]
+        .into_iter()
+        .find(|script| BITCOIN_NETWORKS.iter().any(|n| crate::bitcoin::address_for(child, script, n).is_ok_and(|x| x == a.address)))
+        .map(str::to_owned)
+}
+
+/// The display address and URI `a` should have on its own chain, or why it
+/// is left alone. `Ok(None)`: not a chain-pinned account, or already right.
+fn chain_display(env: &Env, a: &crate::models::account::Account) -> std::result::Result<Option<(&'static str, String, String)>, (&'static str, String)> {
+    let Some((chain, _)) = a.bitcoin_chain(env) else { return Ok(None) };
+    if chain == "bitcoin" {
+        return Ok(None); // Bitcoin's format is what older versions stored
+    }
+    let coin = crate::models::account::path_coin_type(&a.path);
+    let (root, cc) = crate::bitcoin::account_keys(a).map_err(|e| (chain, e.to_string()))?;
+    let child = crate::hdderive::derive_pub(&root, &cc, &[0, 0]).map_err(|e| (chain, e.to_string()))?;
+    let script = stored_script(env, a, &child).ok_or((chain, "the stored address is not this key's first receive address in any known format".to_string()))?;
+    let address = bitcoin_display_address(coin, &root, &cc, &script).map_err(|e| (chain, e))?;
+    let uri = account_uri("bitcoin", coin, &address);
+    if address == a.address && uri == a.uri {
+        return Ok(None);
+    }
+    // Only an address of this very key and script is re-encoded: anything
+    // else is not ours to rewrite.
+    let same_key = address == a.address || BITCOIN_NETWORKS.iter().any(|n| crate::bitcoin::address_for(&child, &script, n).is_ok_and(|x| x == a.address));
+    if !same_key {
+        return Err((chain, format!("the stored address is not this key's {script} first receive address")));
+    }
+    Ok(Some((chain, address, uri)))
+}
+
+/// Re-encode the stored display address and URI of each Bitcoin-family
+/// account pinned to one chain (a signer's Litecoin/Dogecoin/BCH… account,
+/// by the coin type of its path) into that chain's format. Accounts
+/// imported before display addresses were per chain kept a Bitcoin-format
+/// `bc1…`/`1…` address and a `bitcoin:` URI.
+///
+/// Only `Address` and `URI` change: the Id, key, chain code, path and the
+/// signer's key record — everything signing reads — are untouched. Safe to
+/// run any number of times (an account already in its chain's format is left
+/// as it is); an account whose address can't be re-encoded (no address of
+/// its script on its chain, or a stored address that is not its key's) is
+/// left untouched and reported. The report — with every re-encoded account's
+/// old address and URI, so nothing is lost — is kept under
+/// [`CHAIN_DISPLAY_MIGRATION`].
+pub fn migrate_chain_display(env: &Env) -> Result<DisplayMigrationReport> {
+    use crate::models::account::Account;
+    let prev: DisplayMigrationReport = env.config_get(CHAIN_DISPLAY_MIGRATION)?.and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    let mut report = DisplayMigrationReport { migrated: prev.migrated.clone(), skipped: Vec::new() };
+    let mut changed = false;
+    for a in crate::models::account::list(env)?.into_iter().filter(|a: &Account| a.kind == "bitcoin") {
+        let entry = |chain: &str| DisplayMigration { id: a.id.clone(), chain: chain.to_owned(), address: a.address.clone(), uri: a.uri.clone(), ..Default::default() };
+        match chain_display(env, &a) {
+            Ok(None) => {}
+            Ok(Some((chain, address, uri))) => {
+                // Only the row as read: a concurrent change wins.
+                let n = env.exec(
+                    r#"UPDATE "Account" SET "Address"=?1, "URI"=?2 WHERE "Id"=?3 AND "Address"=?4 AND "URI"=?5"#,
+                    vec![
+                        crate::SqlValue::Text(address.clone()),
+                        crate::SqlValue::Text(uri.clone()),
+                        crate::SqlValue::Text(a.id.clone()),
+                        crate::SqlValue::Text(a.address.clone()),
+                        crate::SqlValue::Text(a.uri.clone()),
+                    ],
+                )?;
+                if n > 0 {
+                    report.migrated.push(DisplayMigration { new_address: Some(address), new_uri: Some(uri), ..entry(chain) });
+                    changed = true;
+                }
+            }
+            Err((chain, reason)) => report.skipped.push(DisplayMigration { reason: Some(reason), ..entry(chain) }),
+        }
+    }
+    for s in report.skipped.iter().filter(|s| !prev.skipped.contains(s)) {
+        // A new account left alone: said once (and kept in the report).
+        log_migration(&format!("account {} ({}): display address {} left as it is: {}", s.id, s.chain, s.address, s.reason.as_deref().unwrap_or("")));
+    }
+    if changed || report.skipped != prev.skipped {
+        env.config_set(CHAIN_DISPLAY_MIGRATION, &serde_json::to_vec(&report).map_err(|e| Error::Env(e.to_string()))?)?;
+    }
+    Ok(report)
+}
+
+fn log_migration(msg: &str) {
+    #[cfg(not(target_arch = "wasm32"))]
+    eprintln!("libwallet: {msg}");
+    #[cfg(target_arch = "wasm32")]
+    let _ = msg;
 }
 
 /// Bitcoin-family address networks a bitcoin key's address may be encoded for.
@@ -1092,5 +1259,174 @@ mod tests {
         let imported = import(&env, &Export { format: "catcard".into(), keys: good, ..Default::default() }, &ImportOptions { protocol: Some("catcard".into()), ..Default::default() }).unwrap();
         assert_eq!(imported.accounts.len(), 4);
         assert_eq!(imported.accounts[0].address, eth_addr);
+    }
+
+    // ── per-chain display addresses: migration and re-import ────────────────
+
+    const MNEMONIC: &str = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+
+    /// A signer's account key at `path` (from the test mnemonic), its
+    /// address given in `network`'s format.
+    fn signer_key(path: &str, script: &str, network: &str) -> DiscoveredKey {
+        let seed = crate::bip39::mnemonic_to_seed(MNEMONIC, "");
+        let (_, cc) = crate::hdderive::derive_secp_privkey_and_chaincode(&seed, path).unwrap();
+        let pk: [u8; 33] = crate::hdderive::derive_pubkey_for_path(&seed, "secp256k1", path).unwrap().try_into().unwrap();
+        let child = crate::hdderive::derive_pub(&pk, &cc, &[0, 0]).unwrap();
+        DiscoveredKey {
+            chain: "bitcoin".into(),
+            curve: "secp256k1".into(),
+            coin_type: crate::models::account::path_coin_type(path),
+            path: path.into(),
+            master_fingerprint: Some("73c5da0a".into()),
+            pubkey: super::super::hex(&pk),
+            chain_code: Some(super::super::hex(&cc)),
+            script: script.into(),
+            address: crate::bitcoin::address_for(&child, script, network).unwrap(),
+            name: None,
+            note: None,
+            reason: None,
+        }
+    }
+
+    fn first_address(k: &DiscoveredKey, network: &str) -> String {
+        let pk: [u8; 33] = super::super::unhex(&k.pubkey).unwrap().try_into().unwrap();
+        let cc = super::super::unhex(k.chain_code.as_deref().unwrap()).unwrap();
+        crate::bitcoin::address_for(&crate::hdderive::derive_pub(&pk, &cc, &[0, 0]).unwrap(), &k.script, network).unwrap()
+    }
+
+    fn ledger_import(env: &Env, keys: Vec<DiscoveredKey>, wallet: Option<&str>) -> Imported {
+        let export = Export { format: "ledger".into(), keys, ..Default::default() };
+        import(env, &export, &ImportOptions { protocol: Some("ledger".into()), wallet: wallet.map(str::to_owned), ..Default::default() }).unwrap()
+    }
+
+    /// Rewrite a row as a version before per-chain display addresses stored
+    /// it: the key's m/0/0 in Bitcoin's format, under a `bitcoin:` URI.
+    fn make_old_format(env: &Env, id: &str, address: &str) {
+        let n = env
+            .exec(
+                r#"UPDATE "Account" SET "Address"=?1, "URI"=?2 WHERE "Id"=?3"#,
+                vec![crate::SqlValue::Text(address.into()), crate::SqlValue::Text(format!("bitcoin:{address}")), crate::SqlValue::Text(id.into())],
+            )
+            .unwrap();
+        assert_eq!(n, 1);
+    }
+
+    #[test]
+    fn old_bitcoin_format_rows_of_chain_pinned_accounts_are_re_encoded() {
+        let env = env();
+        let ltc = signer_key("m/84'/2'/0'", "p2wpkh", "litecoin");
+        let ltc49 = signer_key("m/49'/2'/0'", "p2sh:p2wpkh", "litecoin");
+        let doge = signer_key("m/44'/3'/0'", "p2pkh", "dogecoin");
+        let btc = signer_key("m/84'/0'/0'", "p2wpkh", "bitcoin");
+        let imported = ledger_import(&env, vec![ltc.clone(), ltc49.clone(), doge.clone(), btc.clone()], None);
+        assert_eq!(imported.accounts.len(), 4);
+        let id = |n: usize| imported.accounts[n].id.clone();
+        let before: Vec<_> = imported.accounts.clone();
+        assert!(before[0].address.starts_with("ltc1") && before[0].uri.starts_with("litecoin:"), "{:?}", before[0]);
+
+        // The fixture: rows as older versions stored them.
+        for (n, k) in [(0, &ltc), (1, &ltc49), (2, &doge)] {
+            make_old_format(&env, &id(n), &first_address(k, "bitcoin"));
+        }
+        let old = crate::models::account::fetch(&env, &id(0)).unwrap().unwrap();
+        assert!(old.address.starts_with("bc1q") && old.uri.starts_with("bitcoin:bc1q"), "{old:?}");
+        // A Dogecoin account at a P2WPKH script (no Dogecoin address): kept.
+        let doge_wpkh = signer_key("m/84'/3'/0'", "p2wpkh", "bitcoin");
+        let odd = ledger_import(&env, vec![signer_key("m/84'/0'/1'", "p2wpkh", "bitcoin")], Some(&imported.wallet.id)).accounts.remove(0);
+        // ... made into one by hand: its key record says coin type 3, p2wpkh.
+        env.exec(
+            r#"UPDATE "Account" SET "Path"=?1, "Pubkey"=?2, "Chaincode"=?3 WHERE "Id"=?4"#,
+            vec![
+                crate::SqlValue::Text(doge_wpkh.path.clone()),
+                crate::SqlValue::Text(b64url(&super::super::unhex(&doge_wpkh.pubkey).unwrap())),
+                crate::SqlValue::Text(b64url(&super::super::unhex(doge_wpkh.chain_code.as_deref().unwrap()).unwrap())),
+                crate::SqlValue::Text(odd.id.clone()),
+            ],
+        )
+        .unwrap();
+        make_old_format(&env, &odd.id, &doge_wpkh.address);
+        // A Litecoin row whose address is another key's: not rewritten.
+        let other = signer_key("m/84'/2'/1'", "p2wpkh", "litecoin");
+        let stray = ledger_import(&env, vec![other], Some(&imported.wallet.id)).accounts.remove(0);
+        make_old_format(&env, &stray.id, &first_address(&ltc, "bitcoin"));
+
+        let report = migrate_chain_display(&env).unwrap();
+        let now = |id: &str| crate::models::account::fetch(&env, id).unwrap().unwrap();
+        for (n, k, network, scheme) in [(0, &ltc, "litecoin", "litecoin:"), (1, &ltc49, "litecoin", "litecoin:"), (2, &doge, "dogecoin", "dogecoin:")] {
+            let a = now(&id(n));
+            assert_eq!(a.address, first_address(k, network));
+            assert_eq!(a.uri, format!("{scheme}{}", a.address));
+            // Nothing else changed: the same row as imported.
+            assert_eq!(a, before[n], "account {n}");
+        }
+        assert!(now(&id(0)).address.starts_with("ltc1") && now(&id(1)).address.starts_with('M') && now(&id(2)).address.starts_with('D'));
+        assert_eq!(now(&id(3)), before[3], "a Bitcoin account is left alone");
+        assert_eq!(now(&odd.id).address, doge_wpkh.address, "no Dogecoin P2WPKH address: left as it was");
+        assert_eq!(now(&stray.id).address, first_address(&ltc, "bitcoin"), "another key's address is not rewritten");
+        assert_eq!(report.migrated.len(), 3);
+        assert_eq!(report.migrated[0].address, first_address(&ltc, "bitcoin"), "the old address is kept in the report");
+        assert_eq!(report.migrated[0].uri, format!("bitcoin:{}", first_address(&ltc, "bitcoin")));
+        let mut skipped: Vec<&str> = report.skipped.iter().map(|s| s.id.as_str()).collect();
+        skipped.sort();
+        let mut want = vec![odd.id.as_str(), stray.id.as_str()];
+        want.sort();
+        assert_eq!(skipped, want, "{:?}", report.skipped);
+        let stored: DisplayMigrationReport = serde_json::from_slice(&env.config_get(CHAIN_DISPLAY_MIGRATION).unwrap().unwrap()).unwrap();
+        assert_eq!(stored, report);
+
+        // Idempotent: a second run changes nothing.
+        let rows = crate::models::account::list(&env).unwrap();
+        assert_eq!(migrate_chain_display(&env).unwrap(), report);
+        assert_eq!(crate::models::account::list(&env).unwrap(), rows);
+    }
+
+    #[test]
+    fn init_models_runs_the_migration() {
+        let env = Env::init_memory().unwrap();
+        crate::handlers::init_models(&env).unwrap();
+        let ltc = signer_key("m/84'/2'/0'", "p2wpkh", "litecoin");
+        let a = ledger_import(&env, vec![ltc.clone()], None).accounts.remove(0);
+        make_old_format(&env, &a.id, &first_address(&ltc, "bitcoin"));
+        crate::handlers::init_models(&env).unwrap();
+        assert_eq!(crate::models::account::fetch(&env, &a.id).unwrap().unwrap(), a);
+    }
+
+    #[test]
+    fn a_re_import_is_recognised_by_its_key_not_its_address() {
+        let env = env();
+        let ltc = signer_key("m/84'/2'/0'", "p2wpkh", "litecoin");
+        let first = ledger_import(&env, vec![ltc.clone()], None);
+        let wallet = first.wallet.id.clone();
+        let a = first.accounts[0].clone();
+        assert!(first.existing.is_empty());
+        let count = || crate::models::account::list(&env).unwrap().into_iter().filter(|x| x.wallet == wallet).count();
+
+        // The same key again (its address given in Bitcoin's or Litecoin's
+        // format, its path with `h`): the existing account, nothing new.
+        let h_path = DiscoveredKey { path: "m/84h/2h/0h".into(), address: first_address(&ltc, "bitcoin"), ..ltc.clone() };
+        for k in [ltc.clone(), h_path] {
+            let again = ledger_import(&env, vec![k], Some(&wallet));
+            assert!(again.accounts.is_empty(), "{:?}", again.accounts);
+            assert_eq!(again.existing, vec![a.clone()]);
+            assert_eq!(count(), 1);
+        }
+        // Before the migration (an old Bitcoin-format row): still recognised.
+        make_old_format(&env, &a.id, &first_address(&ltc, "bitcoin"));
+        let again = ledger_import(&env, vec![ltc.clone()], Some(&wallet));
+        assert!(again.accounts.is_empty());
+        assert_eq!(again.existing.len(), 1);
+        assert_eq!(again.existing[0].id, a.id);
+        assert_eq!(count(), 1);
+        // ... and after it.
+        migrate_chain_display(&env).unwrap();
+        let again = ledger_import(&env, vec![ltc.clone()], Some(&wallet));
+        assert!(again.accounts.is_empty());
+        assert_eq!(again.existing, vec![a.clone()]);
+        // Another script or account of the same signer is a new account.
+        let more = ledger_import(&env, vec![ltc.clone(), signer_key("m/84'/2'/1'", "p2wpkh", "litecoin")], Some(&wallet));
+        assert_eq!(more.accounts.len(), 1);
+        assert_eq!(more.accounts[0].path, "m/84'/2'/1'");
+        assert_eq!(more.existing, vec![a]);
+        assert_eq!(count(), 2);
     }
 }

@@ -90,6 +90,13 @@ pub fn init_models(env: &Env) -> crate::Result<()> {
     crate::models::request::init(env)?;
     crate::models::connected_site::init(env)?;
     crate::vault::init(env)?;
+    // Data migrations: never fatal (the data stays as it was).
+    if let Err(e) = crate::airgap::import::migrate_chain_display(env) {
+        #[cfg(not(target_arch = "wasm32"))]
+        eprintln!("libwallet: account display-address migration: {e}");
+        #[cfg(target_arch = "wasm32")]
+        let _ = e;
+    }
     Ok(())
 }
 
