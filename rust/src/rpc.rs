@@ -86,13 +86,18 @@ async fn call_async_within(url: &str, method: &str, params: Value, max_time: Dur
 /// Send an `aio` request, supplying rsurl's Tokio runtime on native; on wasm the
 /// browser event loop *is* the runtime, so `request` takes no argument. This
 /// tiny shim is the ONLY target-specific line — [`call_async`] above is shared.
+///
+/// rsurl's request future is large (~35 KiB in a debug build); boxed here, it
+/// lives on the heap instead of inside every caller's future, so an async
+/// function awaiting several RPC calls (KeyTool Fill, simulate) stays small
+/// and a debug build does not overflow a thread's stack polling it.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) async fn aio_send(req: &rsurl::aio::Request) -> std::result::Result<rsurl::aio::Response, rsurl::Error> {
-    rsurl::aio::request(&rsurl::aio::TokioRuntime, req).await
+    Box::pin(rsurl::aio::request(&rsurl::aio::TokioRuntime, req)).await
 }
 #[cfg(target_arch = "wasm32")]
 pub(crate) async fn aio_send(req: &rsurl::aio::Request) -> std::result::Result<rsurl::aio::Response, rsurl::Error> {
-    rsurl::aio::request(req).await
+    Box::pin(rsurl::aio::request(req)).await
 }
 
 /// Native balance (in wei) of `address` at the latest block, as a decimal

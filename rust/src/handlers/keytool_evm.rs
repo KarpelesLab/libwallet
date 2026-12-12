@@ -747,6 +747,35 @@ mod tests {
         ok("close", json!({ "Session": s }));
     }
 
+    /// Guard: a whole `KeyTool:evmSign` with `Fill` (fees, nonces of an
+    /// EIP-7702 authorization, estimate, signing) polled on a 512 KiB stack
+    /// (a quarter of a test thread's): see
+    /// `txbuild::evm::online::tests::fill_stays_small_on_a_small_stack`.
+    #[test]
+    fn fill_and_sign_run_on_a_small_stack() {
+        use crate::txbuild::evm::online::tests::{mock, on_small_stack};
+        let (s, id, _) = session_with("4646464646464646464646464646464646464646464646464646464646464646");
+        let (url, _) = mock(vec![
+            ("eth_chainId", json!("0x1")),
+            ("eth_getTransactionCount", json!("0x9")),
+            ("eth_gasPrice", json!("0x3b9aca00")),
+            ("eth_feeHistory", json!({"baseFeePerGas": ["0x3b9aca00"], "reward": [["0x5"]]})),
+            ("eth_estimateGas", json!("0x7530")),
+            ("eth_getBalance", json!("0xde0b6b3a7640000")),
+        ]);
+        let tx = json!({ "key": id, "chainId": 1, "to": "0x3535353535353535353535353535353535353535",
+                         "authorizationList": [{ "chainId": 1, "address": "0x69e6bd1c4082403fc7917a61f6216552fc1a541d", "key": id }] });
+        let params = json!({ "Session": s, "Tx": tx, "Fill": true, "Rpc": url, "ConfirmDelegation": true });
+        let out = on_small_stack(512, move || {
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            rt.block_on(crate::handlers::keytool::route("evmSign", &params)).map_err(|e| e.message)
+        })
+        .unwrap();
+        assert_eq!(out["Signed"]["type"], "eip7702");
+        assert_eq!(out["Tx"]["authorizationList"][0]["nonce"], 10);
+        ok("close", json!({ "Session": s }));
+    }
+
     #[test]
     fn fill_completes_a_delegation_and_a_blob_transaction() {
         use crate::txbuild::evm::online::tests::mock;

@@ -219,6 +219,10 @@ pub(crate) async fn fill(keys: &dyn KeySource, spec: &EvmTxSpec, rpc: &str) -> R
 /// [`fill`] for the sender `from` (the key's EIP-55 address), without a
 /// [`KeySource`]: for callers that must not hold their key store across the
 /// network calls (the KeyTool session lock).
+///
+/// Each stage is its own boxed future, so this one stays a few hundred bytes
+/// whatever the stages await (`fill_stays_small_on_a_small_stack` guards it:
+/// a debug build polls futures on the thread's stack).
 pub(crate) async fn fill_from(from: &str, spec: &EvmTxSpec, rpc: &str) -> Result<FilledSpec, String> {
     let mut spec = spec.clone();
     let mut filled = Vec::new();
@@ -228,9 +232,19 @@ pub(crate) async fn fill_from(from: &str, spec: &EvmTxSpec, rpc: &str) -> Result
             return Err(format!("key {:?} is {from}, not the expected sender {f}", spec.key));
         }
     }
-    check_chain(rpc, spec.chain_id.0).await?;
+    Box::pin(check_chain(rpc, spec.chain_id.0)).await?;
+    Box::pin(fill_nonce_and_decimals(rpc, &from, &mut spec, &mut filled)).await?;
+    Box::pin(fill_fees(rpc, &mut spec, &mut filled)).await?;
+    Box::pin(fill_authorization_nonces(rpc, &from, &mut spec, &mut filled)).await?;
+    Box::pin(fill_gas(rpc, &from, &mut spec, &mut filled)).await?;
+    let bal = Box::pin(balance(rpc, &from)).await?;
+    Ok(FilledSpec { spec, from, balance: Quantity(bal), filled })
+}
+
+/// [`fill_from`]: the pending nonce, and the decimals of an ERC-20 call's token.
+async fn fill_nonce_and_decimals(rpc: &str, from: &str, spec: &mut EvmTxSpec, filled: &mut Vec<&'static str>) -> Result<(), String> {
     if spec.nonce.is_none() {
-        spec.nonce = Some(Int(pending_nonce(rpc, &from).await?));
+        spec.nonce = Some(Int(pending_nonce(rpc, from).await?));
         filled.push("nonce");
     }
     if let Some(CallSpec::Erc20Transfer { decimals, amount, .. } | CallSpec::Erc20Approve { decimals, amount, .. }) = &mut spec.call {
@@ -240,6 +254,12 @@ pub(crate) async fn fill_from(from: &str, spec: &EvmTxSpec, rpc: &str) -> Result
             filled.push("decimals");
         }
     }
+    Ok(())
+}
+
+/// [`fill_from`]: the fees (EIP-1559 where the chain has a base fee, unless
+/// the spec says legacy/eip2930) and a blob transaction's blob fee.
+async fn fill_fees(rpc: &str, spec: &mut EvmTxSpec, filled: &mut Vec<&'static str>) -> Result<(), String> {
     let have_fees = spec.gas_price.is_some() || spec.max_fee_per_gas.is_some() || spec.max_priority_fee_per_gas.is_some();
     let complete_1559 = spec.max_fee_per_gas.is_some() && spec.max_priority_fee_per_gas.is_some();
     let legacy_kind = spec.kind().is_some_and(|k| !k.dynamic_fee());
@@ -281,45 +301,56 @@ pub(crate) async fn fill_from(from: &str, spec: &EvmTxSpec, rpc: &str) -> Result
     }
     if spec.kind() == Some(TxKind::Eip4844) && spec.max_fee_per_blob_gas.is_none() {
         // twice the current blob base fee: room for several full blocks
-        let base = quantity(&Box::pin(call(rpc, "eth_blobBaseFee", json!([]))).await?, "eth_blobBaseFee")?;
+        let base = quantity(&call(rpc, "eth_blobBaseFee", json!([])).await?, "eth_blobBaseFee")?;
         let max = base.checked_mul(U256::from(2u8)).ok_or("fee overflow")?.max(U256::ONE);
         spec.max_fee_per_blob_gas = Some(Quantity(max));
         filled.push("maxFeePerBlobGas");
     }
+    Ok(())
+}
+
+/// [`fill_from`]: the nonce of each EIP-7702 authorization still to be
+/// signed (the sender's own counts the transaction's first).
+async fn fill_authorization_nonces(rpc: &str, from: &str, spec: &mut EvmTxSpec, filled: &mut Vec<&'static str>) -> Result<(), String> {
     let tx_nonce = spec.nonce.map(|n| n.0).unwrap_or_default();
     let mut auth_nonces = false;
     for a in spec.authorization_list.iter_mut().filter(|a| !a.is_signed() && a.nonce.is_none()) {
         let Some(authority) = a.authority.clone() else { continue };
-        a.nonce = Some(Int(if authority.eq_ignore_ascii_case(&from) {
+        a.nonce = Some(Int(if authority.eq_ignore_ascii_case(from) {
             // the sender's nonce is counted before the list is
             tx_nonce.checked_add(1).ok_or("nonce out of range")?
         } else {
-            Box::pin(pending_nonce(rpc, &authority)).await?
+            pending_nonce(rpc, &authority).await?
         }));
         auth_nonces = true;
     }
     if auth_nonces {
         filled.push("authorizationList.nonce");
     }
-    if spec.gas.is_none() {
-        // A call into an account whose delegation is not signed yet would
-        // be estimated against the account without its code.
-        let to = spec.to.as_deref().unwrap_or("");
-        if spec.authorization_list.iter().any(|a| !a.is_signed() && a.authority.as_deref().is_some_and(|x| x.eq_ignore_ascii_case(to))) {
-            return Err("gas: the transaction calls an account whose delegation is still to be signed, which the node cannot estimate: set the gas limit".into());
-        }
-        // build with a placeholder limit to estimate the real one
-        let mut probe = spec.clone();
-        probe.gas = Some(Int(super::MIN_GAS));
-        probe.from = Some(from.clone());
-        let tx = probe.build_unsigned_authorizations()?;
-        let est = estimate_gas(rpc, &from, &tx).await?;
-        let plain = tx.data.is_empty() && tx.to != "0x";
-        spec.gas = Some(Int(with_margin(est, plain)));
-        filled.push("gas");
+    Ok(())
+}
+
+/// [`fill_from`]: the gas limit, the node's estimate plus a margin.
+async fn fill_gas(rpc: &str, from: &str, spec: &mut EvmTxSpec, filled: &mut Vec<&'static str>) -> Result<(), String> {
+    if spec.gas.is_some() {
+        return Ok(());
     }
-    let bal = balance(rpc, &from).await?;
-    Ok(FilledSpec { spec, from, balance: Quantity(bal), filled })
+    // A call into an account whose delegation is not signed yet would
+    // be estimated against the account without its code.
+    let to = spec.to.as_deref().unwrap_or("");
+    if spec.authorization_list.iter().any(|a| !a.is_signed() && a.authority.as_deref().is_some_and(|x| x.eq_ignore_ascii_case(to))) {
+        return Err("gas: the transaction calls an account whose delegation is still to be signed, which the node cannot estimate: set the gas limit".into());
+    }
+    // build with a placeholder limit to estimate the real one
+    let mut probe = spec.clone();
+    probe.gas = Some(Int(super::MIN_GAS));
+    probe.from = Some(from.to_owned());
+    let tx = probe.build_unsigned_authorizations()?;
+    let est = estimate_gas(rpc, from, &tx).await?;
+    let plain = tx.data.is_empty() && tx.to != "0x";
+    spec.gas = Some(Int(with_margin(est, plain)));
+    filled.push("gas");
+    Ok(())
 }
 
 /// A transaction as `eth_sendRawTransaction` takes it: a blob transaction
@@ -507,6 +538,56 @@ pub(crate) mod tests {
         let p = super::super::preview_raw(&signed.raw, &super::super::PreviewOptions { balance: Some(f.balance), ..Default::default() }).unwrap();
         assert!(p.warnings.iter().any(|w| w.code == "insufficientBalance"));
         assert!(p.warnings.iter().any(|w| w.code == "unknownChain") || ethrpc_rs::chains::get(31337).is_some());
+    }
+
+    /// Run `f` to completion on a fresh thread with a `kib` KiB stack and its
+    /// own current-thread runtime, so the future is polled on that stack.
+    pub(crate) fn on_small_stack<T: Send + 'static>(kib: usize, f: impl FnOnce() -> T + Send + 'static) -> T {
+        std::thread::Builder::new().name("small-stack".into()).stack_size(kib * 1024).spawn(f).unwrap().join().expect("the small-stack thread panicked (stack overflow aborts instead)")
+    }
+
+    /// Guard: Fill awaits many RPC calls. With rsurl's request future
+    /// (~35 KiB in a debug build) inlined into every caller's, `fill_from`'s
+    /// was ~37 KiB and polling it needed over 1 MiB of stack in a debug build
+    /// (test threads have 2 MiB; it overflowed once EIP-7702/4844 added
+    /// awaits). Boxed in `rpc::aio_send` and split into boxed stages, it now
+    /// needs about 350 KiB, most of it one rsurl request's own polling
+    /// (~300 KiB alone, outside this crate). Every stage runs here on a
+    /// 512 KiB stack, and the top future must stay small.
+    #[test]
+    fn fill_stays_small_on_a_small_stack() {
+        let spec: EvmTxSpec = serde_json::from_value(json!({ "key": "k", "chainId": 1 })).unwrap();
+        let size = std::mem::size_of_val(&fill_from("0x", &spec, "http://x"));
+        assert!(size < 8 * 1024, "fill_from's future is {size} bytes: box the stage that grew it");
+
+        let (url, _) = mock(vec![
+            ("eth_chainId", json!("0x1")),
+            ("eth_getTransactionCount", json!("0x9")),
+            ("eth_call", json!("0x0000000000000000000000000000000000000000000000000000000000000006")),
+            ("eth_gasPrice", json!("0x3b9aca00")),
+            ("eth_feeHistory", json!({"baseFeePerGas": ["0x3b9aca00"], "reward": [["0x5"]]})),
+            ("eth_estimateGas", json!("0xc350")),
+            ("eth_getBalance", json!("0xde0b6b3a7640000")),
+            ("eth_blobBaseFee", json!("0x10")),
+        ]);
+        let filled = on_small_stack(512, move || {
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            let erc20: EvmTxSpec = serde_json::from_value(json!({
+                "key": "k", "chainId": 1, "to": "0xdAC17F958D2ee523a2206206994597C13D831ec7",
+                "accessList": [{ "address": "0xdAC17F958D2ee523a2206206994597C13D831ec7", "storageKeys": [] }],
+                "call": {"kind": "erc20Transfer", "to": "0x3535353535353535353535353535353535353535", "amount": "1.5"}
+            }))
+            .unwrap();
+            let blob: EvmTxSpec = serde_json::from_value(json!({
+                "key": "k", "chainId": 1, "to": "0x3535353535353535353535353535353535353535",
+                "blobVersionedHashes": ["0x012a14620978049bf8f016dc98f214d0361f37422aa3fa5fe3b32ddb587f782c"]
+            }))
+            .unwrap();
+            [erc20, blob].map(|s| rt.block_on(fill(&keys(), &s, &url)).map(|f| f.filled))
+        });
+        let [erc20, blob] = filled;
+        assert_eq!(erc20.unwrap(), ["nonce", "decimals", "maxFeePerGas", "maxPriorityFeePerGas", "gas"]);
+        assert!(blob.unwrap().contains(&"maxFeePerBlobGas"));
     }
 
     #[tokio::test]
