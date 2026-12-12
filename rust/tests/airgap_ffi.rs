@@ -917,3 +917,36 @@ fn bitcoin_explicit_inputs_and_outputs() {
     assert_eq!(r["result"], "error", "{r}");
     LibwalletDestroy(h);
 }
+
+/// The change floor of the air-gapped signer's `{To, Amount}` shape, per
+/// chain: a change of at most `bitcoin::change_floor` (Bitcoin 546, Litecoin
+/// 5460, Dogecoin 0.01 DOGE) is left to the fee, one satoshi more is made
+/// an output. One 100k (Dogecoin 10M) P2WPKH input at 1 sat/vB, so the
+/// planned fee is 11 + 2 × 31 + 68 = 141.
+fn change_floor_psbt(chain: &str, to: &str, input: u64, change: u64) -> (usize, String) {
+    let h = new_env();
+    let imported = import_device(h);
+    let btc = account_of(&imported, "bitcoin")["Id"].as_str().unwrap().to_owned();
+    let req = sign_request(h, &btc, serde_json::json!({ "Transaction": {
+        "ChainId": chain, "To": to, "Amount": input - 141 - change, "FeeRate": 1,
+        "UTXOs": [{ "txo": format!("{}:1", "11".repeat(32)), "amount_sats": input, "path": "m/0/0" }],
+    } }));
+    let psbt_b64 = req["payload"]["psbt"].as_str().unwrap().to_owned();
+    let psbt = base64::engine::general_purpose::STANDARD.decode(&psbt_b64).unwrap();
+    let outs = outscript::psbt::Psbt::parse(&psbt).unwrap().unsigned_tx().output_count();
+    assert_eq!(req["payload"]["summary"]["outputs"], outs as u64, "{req}");
+    LibwalletDestroy(h);
+    (outs, psbt_b64)
+}
+
+/// Bitcoin, byte for byte as when the floor was a constant 546.
+#[test]
+fn bitcoin_change_floor_is_unchanged() {
+    let to = "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4";
+    let (outs, dropped) = change_floor_psbt("bitcoin", to, 100_000, 546);
+    assert_eq!(outs, 1);
+    let (outs, kept) = change_floor_psbt("bitcoin", to, 100_000, 547);
+    assert_eq!(outs, 2);
+    assert_eq!(dropped, "cHNidP8BAFICAAAAARERERERERERERERERERERERERERERERERERERERERERAQAAAAD9////AfGDAQAAAAAAFgAUdR526BmRltRUlBxF0bOjI/FDO9YAAAAAAAEBH6CGAQAAAAAAFgAUwM681sPTyox13F7GLr5VMw75EOIiBgMw1U/Q3UIKbl+NNiT180gsrjUPedXwdTv1vu+cLZGvPBhzxdoKVAAAgAAAAIAAAACAAAAAAAAAAAAAAA==");
+    assert_eq!(kept, "cHNidP8BAHECAAAAARERERERERERERERERERERERERERERERERERERERERERAQAAAAD9////AvCDAQAAAAAAFgAUdR526BmRltRUlBxF0bOjI/FDO9YjAgAAAAAAABYAFD40mF3Kb93J+zaZQOTH2OKHP1KcAAAAAAABAR+ghgEAAAAAABYAFMDOvNbD08qMddxexi6+VTMO+RDiIgYDMNVP0N1CCm5fjTYk9fNILK41D3nV8HU79b7vnC2RrzwYc8XaClQAAIAAAACAAAAAgAAAAAAAAAAAAAAiAgMCUySIjkKauOPbrx94AmSLnNAem0GEhcX6TBubVwDhphhzxdoKVAAAgAAAAIAAAACAAQAAAAAAAAAA");
+}
