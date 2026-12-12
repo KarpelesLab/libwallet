@@ -486,6 +486,23 @@ async function walletScenario(page, check, origin) {
   check(await page.ev(`return /No checksum/.test($('#modalBox').textContent)`), 'all-lowercase address: no-checksum warning');
   await closeConfirm();
 
+  // Bitcoin: a malformed address never reaches an enabled Sign button.
+  await page.ev(`$('.tabs button[data-tab="send"]').click(); set($('#sendChain'), 'bitcoin'); set($('#sendTo'), 'bc1q-not-an-address'); set($('#sendAmount'), '0.0001'); $('#sendErr').textContent = ''; $('#sendSubmit').click(); return 1`);
+  const btcBad = await page.until(`if ($('#sendErr').textContent) return { err: $('#sendErr').textContent };
+    const b = $('#confirmBroadcast'); if (!b) return null; await new Promise(r => setTimeout(r, 400));
+    return { sheet: true, disabled: $('#confirmBroadcast').disabled, text: $('#confirmRecipient').textContent.trim() }`, 'bitcoin malformed address');
+  check(btcBad.err || btcBad.disabled, 'bitcoin: malformed address refused before signing', btcBad);
+  if (btcBad.sheet) await closeConfirm();
+  // …while real ones (P2WPKH, P2TR, P2PKH) do.
+  for (const a of ['bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq', 'bc1p5d7rjq7g6rdk2yhzks9smlaqtedr4dekq08ge8ztwac72sfr9rusxg3297', '1BvBMSEYstWetqTFn5Au4m4GFg7xJaNVN2']) {
+    await page.ev(`set($('#sendTo'), '${a}'); $('#sendErr').textContent = ''; $('#sendSubmit').click(); return 1`);
+    const r = await page.until(`if ($('#sendErr').textContent) return { err: $('#sendErr').textContent };
+      const b = $('#confirmBroadcast'); return b && ($('#confirmRecipient').textContent.trim() || !b.disabled) ? { disabled: b.disabled } : null`, 'bitcoin confirm');
+    check(!r.err && !r.disabled, `bitcoin: ${a.slice(0, 6)}… reaches an enabled Sign`, r);
+    if (!r.err) await closeConfirm();
+  }
+  await page.ev(`set($('#sendChain'), 'evm'); return 1`);
+
   // ── Reveal: blurred until held or shown ──
   await page.ev(`$('.tabs button[data-tab="accounts"]').click(); $('#revealPhrase').click(); return 1`);
   await page.until(`return $('#revealPw')`, 'reveal password prompt');
@@ -780,6 +797,27 @@ async function keytoolScenario(page, check, origin) {
   check(sol.send === false, 'fully signed: Send enabled (it still needs going online)');
   const feePayerFirst = await page.ev(`const kv = [...$$('#txSolana .kt-kv > *, #txSolana dt, #txSolana dd')].map(e => e.textContent); return $('#txSolana').innerText.match(/Fee payer\\s*\\n?\\s*(\\S+)/)?.[1]`);
   check(feePayerFirst === sol3, 'fee payer is the separate key', feePayerFirst);
+
+  // Someone else pays: partly signed, Send disabled, the missing signer named.
+  const other = solAddr('55'.repeat(32));
+  await page.ev(`const f = $('#txSolana'); set(byLabel(f, 'Fee payer'), 'other'); set(byLabel(f, 'Fee payer address'), '${other}');
+    btn(f, 'Build and sign').click(); return 1`);
+  const part = await page.until(`const f = $('#txSolana'); const r = f.querySelector('.kt-result');
+    return r && /Missing signers/.test(r.innerText) ? { text: r.innerText, send: btn(f, 'Send (online)')?.disabled } : null`, 'partly signed');
+  check(part.text.includes(other) && part.send === true, 'other fee payer: partly signed, Send disabled, missing signer named', part.text.slice(0, 300));
+
+  // At phone width the signed results fit (long base64 and hashes wrap).
+  await page.send('Emulation.setDeviceMetricsOverride', { width: 375, height: 800, deviceScaleFactor: 1, mobile: true });
+  const wide = [];
+  for (const tab of ['txtab-evm', 'txtab-solana']) {
+    await page.ev(`$('#${tab}').click(); return 1`);
+    await sleep(300);
+    wide.push(...await page.ev(`const W = document.documentElement.clientWidth;
+      return [...$$('#panel-tx *')].filter(e => e.getClientRects().length && e.getBoundingClientRect().right > W + 0.5)
+        .slice(0, 5).map(e => '${tab} ' + e.tagName + '.' + e.className + ' ' + Math.round(e.getBoundingClientRect().right));`));
+  }
+  check(wide.length === 0, 'signed EVM and Solana results fit a 375 px screen', wide);
+  await page.send('Emulation.clearDeviceMetricsOverride');
 
   // Go online: the confirmation names the hosts; Cancel keeps the page offline.
   await page.ev(`$('#netToggle').click(); return 1`);
