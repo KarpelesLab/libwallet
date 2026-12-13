@@ -235,6 +235,7 @@ export 'src/api/network_api.dart' show NetworkApi;
 export 'src/api/account_api.dart'
     show
         AccountApi,
+        AccountSendReceipt,
         NextAddress,
         HdAddress,
         AddressListing,

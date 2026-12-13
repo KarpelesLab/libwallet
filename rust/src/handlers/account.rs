@@ -796,9 +796,7 @@ pub async fn utxos_impl(env: &Env, params: &Value) -> ApiResult {
     utxos_reply(env, &account, &net.chain_id, &all)
 }
 
-/// `Account:signAndSendTransaction` — sign the EVM transaction, then broadcast
-/// it via the node RPC (eth_sendRawTransaction) and return the tx hash. The RPC
-/// endpoint is taken from the `RPC` param (network-resolution lands with wltnet).
+/// `Account:signAndSendTransaction` on native also records the receipt.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn sign_and_send_transaction(env: &Env, params: &Value) -> ApiResult {
     let account_id = params
@@ -970,26 +968,28 @@ pub async fn sign_and_send_impl(env: &Env, params: &Value) -> ApiResult {
     let account = crate::models::account::fetch(env, account_id)
         .map_err(ApiError::internal)?
         .ok_or_else(|| ApiError::new(404, "account not found"))?;
-    // A hardware wallet's account: the device signs, then the node gets it.
-    if let Some(protocol) = super::signer::hardware_protocol(env, &account) {
-        return super::signer::sign_transaction(env, &account, &protocol, params, true).await;
-    }
-    if account.kind == "bitcoin" {
+    let mut receipt = if let Some(protocol) = super::signer::hardware_protocol(env, &account) {
+        super::signer::sign_transaction(env, &account, &protocol, params, true).await?
+    } else if account.kind == "bitcoin" {
         // The chain the transaction is for (its `ChainId`, else the
         // network's), and that chain's node.
         let chain = params.get("Transaction").and_then(|t| t.get("ChainId")).and_then(Value::as_str);
         let net = bitcoin_net(env, params, &account, chain)?;
         let url = super::bitcoin_rpc_for(params, &net)?;
-        return bitcoin_send_async(env, &account, &url, &net.chain_id, params).await;
+        bitcoin_send_async(env, &account, &url, &net.chain_id, params).await?
+    } else {
+        let url = resolve_rpc(env, params, &account.kind)?;
+        match account.kind.as_str() {
+            "ethereum" => evm_send_async(env, &account, &url, params).await?,
+            "solana" => solana_send_async(env, &account, &url, params).await?,
+            "tron" => tron_send_async(env, &account, &url, params).await?,
+            other => return Err(ApiError::new(400, format!("signAndSend (async) not supported for {other}"))),
+        }
+    };
+    if receipt.get("raw").is_some() {
+        receipt["rawEncoding"] = serde_json::json!(if account.kind == "solana" { "base58" } else { "hex" });
     }
-    let url = resolve_rpc(env, params, &account.kind)?;
-
-    match account.kind.as_str() {
-        "ethereum" => evm_send_async(env, &account, &url, params).await,
-        "solana" => solana_send_async(env, &account, &url, params).await,
-        "tron" => tron_send_async(env, &account, &url, params).await,
-        other => Err(ApiError::new(400, format!("signAndSend (async) not supported for {other}"))),
-    }
+    Ok(receipt)
 }
 
 /// Decode an `0x`-hex quantity into a u64 (JSON-RPC returns hex strings).
@@ -2292,8 +2292,8 @@ mod balance_tests {
         });
         let params = serde_json::json!({"Id":a.id, "Keys":keys, "RPC":url, "Transaction":tx});
         let receipt = super::super::transaction::sign_and_send(&env, &params).unwrap();
-        assert_eq!(receipt["rawEncoding"], "hex");
         for out in [receipt, sign_and_send_transaction(&env, &params).unwrap()] {
+            assert_eq!(out["rawEncoding"], "hex");
             assert_eq!(out["hash"], "0xabc123");
             assert!(out["persistenceWarning"].is_string(), "{out}");
             assert_eq!(raw_tx(&out).nonce, 0);

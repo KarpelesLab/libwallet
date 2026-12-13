@@ -3,7 +3,7 @@ import 'dart:async';
 import '../events/events.dart';
 import 'response.dart';
 
-/// Abstract transport layer for communicating with the Go library.
+/// Abstract transport layer for communicating with the Rust library.
 ///
 /// The only implementation is [FfiTransport] — direct FFI calls via
 /// `dart:ffi` + `NativeCallable.listener`. The interface is kept

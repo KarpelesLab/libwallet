@@ -319,8 +319,20 @@ class AccountApi {
   }
 
   /// Sign a Solana transaction and broadcast it on the current network.
-  /// Returns the broadcast signature (base58).
+  /// Returns the broadcast signature (base58). Use
+  /// [signAndSendTransactionWithReceipt] for local history warnings.
   Future<String> signAndSendTransaction(
+    String id, {
+    required Uint8List transaction,
+    required List<Map<String, dynamic>> keys,
+  }) async =>
+      (await signAndSendTransactionWithReceipt(id,
+              transaction: transaction, keys: keys))
+          .id;
+
+  /// Sign and broadcast a serialized Solana transaction once and return
+  /// the signature, signed wire data and any local history warning.
+  Future<AccountSendReceipt> signAndSendTransactionWithReceipt(
     String id, {
     required Uint8List transaction,
     required List<Map<String, dynamic>> keys,
@@ -330,7 +342,7 @@ class AccountApi {
       'Transaction': base64.encode(transaction),
       'Keys': keys,
     });
-    return (data as Map)['signature'] as String;
+    return AccountSendReceipt._fromJson(data as Map, 'signature');
   }
 
   /// List all HD addresses (receive + change) that have seen any activity,
@@ -445,11 +457,23 @@ class AccountApi {
   }
 
   /// Signs and broadcasts a transaction made by [prepareTransaction],
-  /// exactly as prepared. Returns the transaction id.
+  /// exactly as prepared. Returns the transaction id. Use
+  /// [signAndSendPreparedWithReceipt] for local history warnings.
   ///
   /// The prepared transaction states its fee; if its inputs or outputs
   /// were changed since, the request is refused and nothing is signed.
   Future<String> signAndSendPrepared(
+    String id, {
+    required PreparedBitcoinTransaction prepared,
+    required List<Map<String, dynamic>> keys,
+    String? network,
+  }) async =>
+      (await signAndSendPreparedWithReceipt(id,
+              prepared: prepared, keys: keys, network: network))
+          .id;
+
+  /// Broadcast the reviewed Bitcoin-family plan and retain the full receipt.
+  Future<AccountSendReceipt> signAndSendPreparedWithReceipt(
     String id, {
     required PreparedBitcoinTransaction prepared,
     required List<Map<String, dynamic>> keys,
@@ -462,8 +486,26 @@ class AccountApi {
     if (network != null) params['Network'] = network;
     final data = await _conn.request(
         'Account/$id:signAndSendTransaction', 'POST', params);
-    return (data as Map)['txid'] as String;
+    return AccountSendReceipt._fromJson(data as Map, 'txid');
   }
+}
+
+/// A successful account-level broadcast. Keep [id] even if local history
+/// storage failed. Sending the payment again could duplicate it.
+class AccountSendReceipt {
+  /// The Solana signature or Bitcoin-family transaction ID.
+  final String id;
+  final String? persistenceWarning;
+  final String? raw;
+
+  /// Base58 for Solana, hex for Bitcoin-family transactions.
+  final String? rawEncoding;
+
+  AccountSendReceipt._fromJson(Map data, String idKey)
+      : id = data[idKey] as String,
+        persistenceWarning = data['persistenceWarning'] as String?,
+        raw = data['raw'] as String?,
+        rawEncoding = data['rawEncoding'] as String?;
 }
 
 /// One output to pay in [AccountApi.prepareTransaction].

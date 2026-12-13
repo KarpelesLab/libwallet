@@ -78,7 +78,7 @@ For SPL token sends, preview the gross token amount, the optional Token-2022 `tr
 
 Use `client.transactions.validateDetailed(tx)` for warnings and the chain-specific validation result. A successful EVM validation checks the request shape. Use simulation to obtain fees.
 
-After a send, keep the returned hash. A non-null `persistenceWarning` means the node accepted the transaction but the local record could not be saved after a retry. Check the hash on that network and refresh history. Repeating the send could make a second payment.
+After a send, keep the returned hash. A non-null `persistenceWarning` means the node accepted the transaction but the local record could not be saved after a retry. Check the hash on that network and refresh history. Repeating the send could make a second payment. For account-level sends use `signAndSendPreparedWithReceipt` (Bitcoin family) or `signAndSendTransactionWithReceipt` (serialized Solana) to see this warning alongside the transaction ID.
 
 `Transaction.rawBytes` decodes the tagged `rawEncoding` on send responses and stored rows. EVM send responses use hex and stored rows use base64. When paging `client.transactions.list`, pass the last row's `cursor` unchanged as `before` and keep the same sender and network filters. Pages default to 50 and are capped at 200. Using a rounded timestamp can skip tied rows.
 
