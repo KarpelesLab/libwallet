@@ -1,3 +1,8 @@
+## 0.5.19
+
+- Fix publication by moving the native asset helper to `lib/src/`. The package now keeps only `build.dart` in the hook directory.
+- Includes all changes listed under 0.5.18. That release shipped native binaries on GitHub, but pub.dev rejected the Dart archive.
+
 ## 0.5.18
 
 - **History pagination changes.** `transactions.list` applies the sender and network filters and returns 50 rows by default, up to 200 per request. Use the last row's `cursor` as `before` to continue. Backfill resumes incomplete pages and includes imported Bitcoin keys.
