@@ -158,6 +158,7 @@ fn validate_solana(env: &Env, params: &Value, tx: &Value, typ: &str) -> ApiResul
         "amount": crate::Amount::new_raw(BigInt::from(built.amount), built.decimals),
         "fee": crate::Amount::new_raw(BigInt::from(built.fee_lamports), 9),
         "recentBlockhash": built.blockhash,
+        "rawEncoding": "base64",
         "raw": base64::engine::general_purpose::STANDARD.encode(built.unsigned_tx()),
     }))
 }
@@ -343,7 +344,7 @@ pub fn sign_and_send(env: &Env, params: &Value) -> ApiResult {
 
     // Persist the broadcast transaction and return it.
     let fee_wei = &value_fee(gas, &max_fee);
-    let mut record = crate::models::transaction::Transaction {
+    let record = crate::models::transaction::Transaction {
         id: xuid::Xuid::new("tx").to_string(),
         kind: typ.to_string(),
         asset: tx.get("asset").and_then(Value::as_str).unwrap_or("").to_string(),
@@ -372,9 +373,28 @@ pub fn sign_and_send(env: &Env, params: &Value) -> ApiResult {
         fiat_currency: String::new(),
         fiat_quote: None,
     };
-    crate::models::transaction::persist(env, &record).map_err(ApiError::internal)?;
-    record.raw = format!("0x{raw_hex}"); // return 0x-hex raw to the host
-    Ok(serde_json::to_value(&record).unwrap())
+    Ok(broadcast_receipt(env, &record, Some(format!("0x{raw_hex}"))))
+}
+
+/// The node has accepted the transaction. Retry only the idempotent local
+/// history write. Never lose the receipt or ask the caller to broadcast again.
+pub(super) fn record_after_broadcast<E>(mut receipt: Value, mut write: impl FnMut(&Value) -> Result<(), E>) -> Value {
+    if write(&receipt).is_err() && write(&receipt).is_err() {
+        // Do not include the database error: it can contain local paths or SQL.
+        receipt["persistenceWarning"] = json!("Broadcast succeeded, but local history could not be saved. Keep the transaction ID and do not resend.");
+    }
+    receipt
+}
+
+fn broadcast_receipt(env: &Env, record: &crate::models::transaction::Transaction, hex_raw: Option<String>) -> Value {
+    let mut out = serde_json::to_value(record).unwrap_or_else(|_| json!({"hash": record.hash, "network": record.network}));
+    if let Some(raw) = hex_raw {
+        out["raw"] = Value::String(raw);
+        out["rawEncoding"] = json!("hex");
+    } else if out.get("raw").is_some() {
+        out["rawEncoding"] = json!("base64");
+    }
+    record_after_broadcast(out, |_| crate::models::transaction::persist(env, record))
 }
 
 /// Why an access list is refused for a hardware wallet's account: its
@@ -497,8 +517,7 @@ fn sign_and_send_hardware(
         fiat_currency: String::new(),
         fiat_quote: None,
     };
-    crate::models::transaction::persist(env, &record).map_err(ApiError::internal)?;
-    Ok(serde_json::to_value(&record).unwrap())
+    Ok(broadcast_receipt(env, &record, None))
 }
 
 /// Solana `Transaction:signAndSend` (Go `signAndSendSolana`): build the unsigned
@@ -565,8 +584,7 @@ fn sign_and_send_solana(
         fiat_currency: String::new(),
         fiat_quote: None,
     };
-    crate::models::transaction::persist(env, &record).map_err(ApiError::internal)?;
-    Ok(serde_json::to_value(&record).unwrap())
+    Ok(broadcast_receipt(env, &record, None))
 }
 
 /// Bitcoin `Transaction:signAndSend` (Go `buildBitcoinTx` + `broadcastBitcoinTx`,
@@ -645,8 +663,7 @@ fn sign_and_send_bitcoin(
         fiat_currency: String::new(),
         fiat_quote: None,
     };
-    crate::models::transaction::persist(env, &record).map_err(ApiError::internal)?;
-    Ok(serde_json::to_value(&record).unwrap())
+    Ok(broadcast_receipt(env, &record, None))
 }
 
 /// The transfer a Tron `Transaction:signAndSend` describes, and its amount:
@@ -756,8 +773,7 @@ fn sign_and_send_tron(
         fiat_currency: String::new(),
         fiat_quote: None,
     };
-    crate::models::transaction::persist(env, &record).map_err(ApiError::internal)?;
-    Ok(serde_json::to_value(&record).unwrap())
+    Ok(broadcast_receipt(env, &record, None))
 }
 
 /// The unlock credentials (id, key) from the request `Keys` descriptors, keeping
@@ -817,6 +833,26 @@ fn rpc_hex_u64(rpc: &str, method: &str, params: Value) -> Result<u64, ApiError> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retries_only_the_history_write() {
+        let mut attempts = 0;
+        let receipt = json!({"hash":"0xabc"});
+        let saved = record_after_broadcast(receipt.clone(), |_| {
+            attempts += 1;
+            if attempts == 1 { Err(()) } else { Ok(()) }
+        });
+        assert_eq!(attempts, 2);
+        assert_eq!(saved, receipt);
+        let failed = record_after_broadcast(receipt, |_| {
+            attempts += 1;
+            Err("private database error")
+        });
+        assert_eq!(attempts, 4);
+        assert_eq!(failed["hash"], "0xabc");
+        assert!(failed["persistenceWarning"].is_string());
+        assert!(!failed.to_string().contains("private database error"));
+    }
 
     // Audit M5: one derivation of (to, value, data) for signing and simulation.
     #[test]

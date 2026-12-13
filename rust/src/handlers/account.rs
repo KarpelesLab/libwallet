@@ -801,10 +801,7 @@ pub fn sign_and_send_transaction(env: &Env, params: &Value) -> ApiResult {
     match account.kind.as_str() {
         "ethereum" | "solana" | "bitcoin" | "tron" => {
             let out = crate::rt::block_on(sign_and_send_impl(env, params))?;
-            // The transaction is on its way: failing to record it must not turn
-            // the reply into an error, or the caller would send it again.
-            let _ = record_send(env, &account, params, &out);
-            Ok(out)
+            Ok(super::transaction::record_after_broadcast(out, |receipt| record_send(env, &account, params, receipt)))
         }
         other => Err(ApiError::new(400, format!("signAndSend not supported for {other}"))),
     }
@@ -837,7 +834,7 @@ fn record_send(env: &Env, account: &crate::models::account::Account, params: &Va
         "bitcoin" => bitcoin_net(env, params, account, params.get("Transaction").and_then(|t| t.get("ChainId")).and_then(Value::as_str)).ok(),
         _ => super::network_for_kind(env, params, if kind == "ethereum" { "evm" } else { kind }).ok(),
     };
-    let network = net.as_ref().map(|n| n.id.clone()).unwrap_or_default();
+    let network = net.as_ref().map(|n| if n.id.is_empty() { n.key_prefix() } else { n.id.clone() }).unwrap_or_default();
     let known = env
         .query(
             r#"SELECT "Id" FROM "Transaction" WHERE "Hash" = ?1 AND "Network" = ?2 LIMIT 1"#,
@@ -2275,6 +2272,26 @@ mod balance_tests {
         }
     }
 
+    #[test]
+    fn successful_broadcast_survives_missing_history_table() {
+        // evm_env does not initialize the Transaction table. Both sends
+        // reach the mock node successfully and fail only at the local write.
+        let (env, _, a, keys) = evm_env();
+        let url = mock_rpc_dispatch(&[("eth_sendRawTransaction", r#""0xabc123""#)]);
+        let tx = serde_json::json!({
+            "type":"evm", "from":a.address, "network":"evm.1", "nonce":0, "gas":21000,
+            "gasPrice":"1", "value":"1", "to":"0x000000000000000000000000000000000000dead"
+        });
+        let params = serde_json::json!({"Id":a.id, "Keys":keys, "RPC":url, "Transaction":tx});
+        let receipt = super::super::transaction::sign_and_send(&env, &params).unwrap();
+        assert_eq!(receipt["rawEncoding"], "hex");
+        for out in [receipt, sign_and_send_transaction(&env, &params).unwrap()] {
+            assert_eq!(out["hash"], "0xabc123");
+            assert!(out["persistenceWarning"].is_string(), "{out}");
+            assert_eq!(raw_tx(&out).nonce, 0);
+        }
+    }
+
     // A send through Account:signAndSendTransaction stores a Transaction row,
     // as Transaction:signAndSend does, once per hash: it shows in the history
     // and counts as a past send for Recipient:check.
@@ -2310,7 +2327,7 @@ mod balance_tests {
         assert_eq!(row.data, "0x");
         // The network a send resolves to (here the current one, the
         // ephemeral Ethereum mainnet when none is selected).
-        assert_eq!(row.network, super::super::network_for_kind(&env, &serde_json::json!({}), "evm").unwrap().id);
+        assert_eq!(row.network, "evm.1");
         assert!(!row.created.is_empty());
         // The signed transaction (as broadcast) is kept like any other row;
         // nothing of the unlock keys is.
