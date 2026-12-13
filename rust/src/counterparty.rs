@@ -1,12 +1,10 @@
 //! Counterparty asset-transfer composition (`create_send`) for the Mpurse
 //! (Monacoin) web3 provider.
 //!
-//! NOT WIRED UP: `mpurse_sendAsset` refuses with 4200 before calling this (see
-//! `handlers::web3::mpurse_send_asset`), as Go's build answered "not
-//! implemented". The unsigned transaction a Counterparty server returns
-//! carries the asset, quantity and recipient in an ARC4-obfuscated OP_RETURN
-//! the wallet does not decode, so it could not show the user what they would
-//! be signing. The helper stays as a public building block.
+//! These are standalone native helpers. `mpurse_sendAsset` returns 4200
+//! before contacting a server or asking for a signature. Reading one
+//! enhanced-send payload cannot establish which inputs are spent, who
+//! receives change, the actual fee or the asset's divisibility.
 //!
 //! CAVEAT: the endpoint and its exact request/response contract are NOT
 //! exercised against a live Counterparty node anywhere in this repo. `create_send`
@@ -17,6 +15,9 @@
 use serde_json::{json, Value};
 
 use crate::{Error, Result};
+
+mod enhanced;
+pub use enhanced::{EnhancedSend, decode_enhanced_send};
 
 /// Default Monacoin Counterparty (Monaparty) compose endpoint used when the
 /// caller does not pass an explicit `CounterpartyRPC` override. Documented, not

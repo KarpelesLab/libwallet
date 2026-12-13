@@ -497,14 +497,13 @@ for a wallet before that may report "no wallet" until it is reloaded.
   (connect, disconnect, signMessage, signTransaction,
   signAndSendTransaction). dApps that depend on advanced features
   (e.g. `solana:signIn`) will need additions — open an issue.
-- **mpurse_signRawTransaction is strict.** Every input must belong to
-  the connected account. Counterparty / monacoin asset txs the dApp
-  composes work out of the box; arbitrary multi-party co-sign flows don't.
-- **mpurse_sendAsset is refused (4200).** The wallet does not compose
-  Counterparty transactions: the asset, quantity and recipient a
-  Counterparty server writes are hidden in an obfuscated OP_RETURN the
-  prompt could not show. Compose the send in the dApp and use
-  `signRawTransaction`. No prompt is raised.
+- **mpurse_signRawTransaction** requires every input to belong to
+  the connected HD account. Raw signing does not check the asset,
+  quantity or recipient of a Monaparty message.
+- **mpurse_sendAsset** validates the display amount and memo. A valid
+  request from a connected origin receives error 4200 before any server
+  call or approval prompt. The native Rust helpers for offline inspection
+  are separate from this provider. See [Mpurse support](https://github.com/KarpelesLab/libwallet/blob/master/docs/mpurse.md).
 
 ## End-to-end minimal example
 

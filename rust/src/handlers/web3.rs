@@ -265,22 +265,9 @@ fn mpurse_sign_raw_tx(env: &Env, host: &str, q_params: &[Value]) -> ApiResult {
 /// `mpurse_sendAsset` params `[{to, asset, amount, memoType, memoValue}]` —
 /// validated, and the origin must have a connected account, but the method is
 /// then refused with EIP-1193 4200 before any prompt is raised or any server
-/// is contacted. The dApp composes the Counterparty transaction itself and
-/// asks for it through `mpurse_signRawTransaction`, as with Go's build (which
-/// answered "not implemented").
-///
-/// An earlier version composed the send through a Counterparty server's
-/// `create_send` (`crate::counterparty`) and raised a `transaction_sign`
-/// prompt whose approve step had no arm for it, so approving always failed.
-/// It is not wired up because:
-/// - the asset, quantity and (for an enhanced send) recipient live in an
-///   ARC4-obfuscated OP_RETURN that the remote server writes; the wallet
-///   cannot decode it against the Monaparty protocol here, so the prompt could
-///   not show the user what they are signing, and a wrong or hostile server
-///   would be signed for blind;
-/// - Mpurse dApps pass `amount` in display units, while `create_send` takes
-///   base units scaled by the asset's divisibility (another server lookup);
-/// - the default Monaparty endpoint was never exercised against a live node.
+/// is contacted. The standalone enhanced-send decoder reads the message
+/// only. This route still lacks verified asset metadata, a validated node
+/// contract and checks on the inputs, outputs and fee. See docs/mpurse.md.
 fn mpurse_send_asset(env: &Env, host: &str, q_params: &[Value]) -> ApiResult {
     let [Value::Object(obj)] = q_params else {
         return Err(ApiError::new(400, "mpurse_sendAsset requires one object param {to, asset, amount, memoType, memoValue}"));
@@ -326,8 +313,8 @@ fn mpurse_send_asset(env: &Env, host: &str, q_params: &[Value]) -> ApiResult {
 
     Err(ApiError::new(
         4200,
-        "mpurse_sendAsset is not supported: the wallet cannot verify a Counterparty transaction composed by a remote server. \
-         Compose the transaction in the dApp and sign it with mpurse_signRawTransaction.",
+        "mpurse_sendAsset is not supported. The wallet cannot verify a server-composed asset transfer. \
+         mpurse_signRawTransaction does not verify Monaparty asset details.",
     ))
 }
 
