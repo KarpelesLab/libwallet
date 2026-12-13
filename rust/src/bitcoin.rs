@@ -425,21 +425,23 @@ pub fn max_sendable_sats(rpc: &str, xpub: &str, fee_rate: u64) -> Result<(u64, u
 
 /// [`max_sendable_sats`] of the coins `utxos`.
 pub fn max_sendable_of(utxos: Vec<DiscoveredUtxo>, fee_rate: u64) -> Result<(u64, u64, u64, Vec<String>)> {
-    max_sendable_on("bitcoin", utxos, fee_rate)
+    max_sendable_on("bitcoin", "", utxos, fee_rate)
 }
 
-/// The same one-output spend as `Spend::Max`, without requiring a recipient.
-pub(crate) fn max_sendable_on(chain_id: &str, utxos: Vec<DiscoveredUtxo>, fee_rate: u64) -> Result<(u64, u64, u64, Vec<String>)> {
-    let (total, fee, max) = max_spend(chain_id, &utxos, fee_rate, 0)?;
+/// The same one-output spend as `Spend::Max`. Without a recipient the
+/// estimate assumes a payment to the chain's default address type.
+pub(crate) fn max_sendable_on(chain_id: &str, to: &str, utxos: Vec<DiscoveredUtxo>, fee_rate: u64) -> Result<(u64, u64, u64, Vec<String>)> {
+    let output_bytes = if to.is_empty() { script_output_size(hd_address_kind(chain_id)?.0) } else { recipient_size(chain_id, to)? };
+    let (total, fee, max) = max_spend(chain_id, &utxos, fee_rate, output_bytes)?;
     Ok((total, fee, max, utxos.into_iter().map(|u| u.txo).collect()))
 }
 
-fn max_spend(chain_id: &str, utxos: &[DiscoveredUtxo], fee_rate: u64, memo_size: u64) -> Result<(u64, u64, u64)> {
+fn max_spend(chain_id: &str, utxos: &[DiscoveredUtxo], fee_rate: u64, output_bytes: u64) -> Result<(u64, u64, u64)> {
     let total = utxos
         .iter()
         .try_fold(0u64, |acc, u| acc.checked_add(u.amount_sats))
         .ok_or_else(|| Error::Env("utxo total overflows".into()))?;
-    let fee = transfer_fee(chain_id, utxos, 1, fee_rate, memo_size)?;
+    let fee = transfer_fee(chain_id, utxos, output_bytes, fee_rate)?;
     let max = total.checked_sub(fee).filter(|a| *a > change_floor(chain_id)).unwrap_or(0);
     Ok((total, fee, max))
 }
@@ -506,29 +508,36 @@ impl DiscoveredUtxo {
     }
 }
 
-/// Estimated vsize of a tx with `ins` inputs and `outs` outputs (Go
-/// `estimateMixedTxVSize`): 11 overhead + 31/output + per-input vsize.
-pub(crate) fn estimate_vsize(ins: &[DiscoveredUtxo], outs: u64) -> u64 {
-    ins.iter().fold(outs.saturating_mul(31).saturating_add(11), |acc, u| acc.saturating_add(u.vsize()))
+/// Serialized output sizes for change and for estimates without a recipient.
+fn script_output_size(kind: &str) -> u64 {
+    match kind {
+        "p2pkh" => 34,
+        "p2sh:p2wpkh" | "p2sh-p2wpkh" => 32,
+        "p2tr" | "p2wsh" => 43,
+        _ => 31, // P2WPKH
+    }
 }
 
-/// The fee (satoshi) for a tx of `ins` and `outs` outputs at `fee_rate` sat/vB.
-/// The rate is caller-supplied (ultimately a node's estimate), so a product
-/// that does not fit is an error rather than a wrapped, tiny fee.
-pub(crate) fn fee_sats(ins: &[DiscoveredUtxo], outs: u64, fee_rate: u64) -> Result<u64> {
-    estimate_vsize(ins, outs)
-        .checked_mul(fee_rate)
-        .ok_or_else(|| Error::Env(format!("fee overflows at {fee_rate} sat/vB")))
+/// Validate a recipient on the chosen chain and measure its output. Standard
+/// address scripts take one length byte, following the eight-byte value.
+fn recipient_size(chain_id: &str, address: &str) -> Result<u64> {
+    let mut tx = BtcTx::default();
+    add_chain_output(&mut tx, chain_id, address, 0)?;
+    Ok(9 + tx.outputs[0].script.len() as u64)
+}
+
+fn estimate_vsize(ins: &[DiscoveredUtxo], output_bytes: u64) -> u64 {
+    ins.iter().fold(output_bytes.saturating_add(11), |acc, u| acc.saturating_add(u.vsize()))
 }
 
 /// ZIP-317 counts logical actions on Zcash. Other chains charge per vbyte.
-fn transfer_fee(chain_id: &str, ins: &[DiscoveredUtxo], outs: u64, fee_rate: u64, memo_size: u64) -> Result<u64> {
+fn transfer_fee(chain_id: &str, ins: &[DiscoveredUtxo], output_bytes: u64, fee_rate: u64) -> Result<u64> {
     if chain_id == crate::zcash::CHAIN_ID {
-        let output_bytes = outs.saturating_mul(crate::zcash::P2PKH_OUTPUT_BYTES).saturating_add(memo_size);
         return Ok(crate::zcash::zip317_fee(ins.len() as u64, output_bytes));
     }
-    let memo_fee = memo_size.checked_mul(fee_rate).ok_or_else(|| Error::Env("fee overflows".into()))?;
-    fee_sats(ins, outs, fee_rate)?.checked_add(memo_fee).ok_or_else(|| Error::Env("fee overflows".into()))
+    estimate_vsize(ins, output_bytes)
+        .checked_mul(fee_rate)
+        .ok_or_else(|| Error::Env(format!("fee overflows at {fee_rate} sat/vB")))
 }
 
 /// The next change (m/1) index (Go `nextChangeIndex`): highest used m/1 index +1.
@@ -1064,7 +1073,6 @@ pub fn plan_transfer_with(
 ) -> Result<TransferPlan> {
     let memo = options.memo.as_deref().filter(|m| !m.is_empty());
     let memo_size = memo_vsize(memo)?;
-    let fee_for = |ins: &[DiscoveredUtxo], outs: u64| transfer_fee(chain_id, ins, outs, fee_rate, memo_size);
     if acct.kind != "bitcoin" {
         return Err(Error::Env("account is not bitcoin".into()));
     }
@@ -1122,10 +1130,12 @@ pub fn plan_transfer_with(
             .ok_or_else(|| Error::Env("utxo total overflows".into()))
     };
 
+    let mut output_bytes = memo_size;
     let (selected, mut outputs): (Vec<DiscoveredUtxo>, Vec<PlannedOutput>) = match spend {
         Spend::Max(to) => {
+            output_bytes += recipient_size(chain_id, to)?;
             let selected = utxos_of(&pool);
-            let (_, _, amount) = max_spend(chain_id, &selected, fee_rate, memo_size)?;
+            let (_, _, amount) = max_spend(chain_id, &selected, fee_rate, output_bytes)?;
             if amount == 0 {
                 return Err(Error::Env("the balance does not cover the network fee and minimum output".into()));
             }
@@ -1139,20 +1149,32 @@ pub fn plan_transfer_with(
                 .iter()
                 .try_fold(0u64, |sum, (_, amount)| sum.checked_add(*amount))
                 .ok_or_else(|| Error::Env("output total overflows".into()))?;
-            let n = outs.len() as u64;
+            for (address, _) in outs {
+                output_bytes += recipient_size(chain_id, address)?;
+            }
             let (selected, total) = if pinned {
                 let selected = utxos_of(&pool);
                 let total = total_of(&selected)?;
                 (selected, total)
             } else {
-                select_utxos_with(&utxos_of(&pool), want, |ins| fee_for(ins, n + 1))?
+                // A spend can fit exactly without a change output.
+                select_utxos_with(&utxos_of(&pool), want, |ins| transfer_fee(chain_id, ins, output_bytes, fee_rate))?
             };
             let mut outputs: Vec<PlannedOutput> =
                 outs.iter().map(|(address, amount)| PlannedOutput { address: address.clone(), amount: *amount, path: None }).collect();
             // With a change output if what is left is worth one; else the
             // remainder goes to the fee, which must still cover the rate.
-            let with_change = fee_for(&selected, n + 1)?;
+            let change_script = if options.change_to_sender {
+                selected.first().map(|u| u.script.as_str()).unwrap_or(own_script)
+            } else {
+                own_script
+            };
+            let change_bytes = script_output_size(change_script);
+            let with_change = transfer_fee(chain_id, &selected, output_bytes + change_bytes, fee_rate)?;
             let change = want.checked_add(with_change).and_then(|need| total.checked_sub(need)).filter(|c| *c > floor);
+            if change.is_some() {
+                output_bytes += change_bytes;
+            }
             match change {
                 Some(amount) if options.change_to_sender => {
                     // Back to the first input's own address.
@@ -1175,7 +1197,7 @@ pub fn plan_transfer_with(
                     outputs.push(PlannedOutput { address, amount, path: Some(format!("m/1/{index}")) });
                 }
                 None => {
-                    let fee = fee_for(&selected, n)?;
+                    let fee = transfer_fee(chain_id, &selected, output_bytes, fee_rate)?;
                     if want.checked_add(fee).is_none_or(|need| total < need) {
                         return Err(Error::Env(format!("insufficient funds: {total} < {want} + fee {fee}")));
                     }
@@ -1185,18 +1207,13 @@ pub fn plan_transfer_with(
         }
     };
 
-    // Every output must be an address of this chain.
-    let mut scratch = BtcTx::default();
-    for o in &outputs {
-        add_chain_output(&mut scratch, chain_id, &o.address, o.amount)?;
-    }
     let total_in = total_of(&selected)?;
     let total_out = outputs
         .iter()
         .try_fold(0u64, |sum, o| sum.checked_add(o.amount))
         .ok_or_else(|| Error::Env("output total overflows".into()))?;
     let fee = total_in.checked_sub(total_out).ok_or_else(|| Error::Env(format!("insufficient funds: {total_in} < {total_out}")))?;
-    let vsize = estimate_vsize(&selected, outputs.len() as u64) + memo_size;
+    let vsize = estimate_vsize(&selected, output_bytes);
     // Keep the caller's order for pinned inputs, the selection's otherwise.
     let inputs = selected
         .iter()
@@ -2678,10 +2695,10 @@ mod tests {
     #[test]
     fn fee_and_amount_arithmetic_does_not_wrap() {
         let utxo = |sats: u64| DiscoveredUtxo { txo: format!("{}:0", "11".repeat(32)), amount_sats: sats, height: 1, path: "m/0/0".into(), script: "p2wpkh".into() };
-        let select_utxos = |all: &[DiscoveredUtxo], want, rate| select_utxos_with(all, want, |ins| fee_sats(ins, 2, rate));
+        let select_utxos = |all: &[DiscoveredUtxo], want, rate| select_utxos_with(all, want, |ins| transfer_fee("bitcoin", ins, 62, rate));
         // A fee rate whose product with the vsize wraps u64 to something small.
-        assert!(fee_sats(&[utxo(1)], 2, u64::MAX / 2).is_err());
-        assert_eq!(fee_sats(&[utxo(1)], 2, 5).unwrap(), (11 + 62 + 68) * 5);
+        assert!(transfer_fee("bitcoin", &[utxo(1)], 62, u64::MAX / 2).is_err());
+        assert_eq!(transfer_fee("bitcoin", &[utxo(1)], 62, 5).unwrap(), (11 + 62 + 68) * 5);
         assert!(select_utxos(&[utxo(100_000)], 1_000, u64::MAX / 2).is_err());
         // want + fee wrapping past zero must not look affordable.
         assert!(select_utxos(&[utxo(100_000)], u64::MAX - 10, 5).is_err());
@@ -2742,8 +2759,9 @@ mod tests {
         let (account_pub, account_cc) = account_keys(&a).unwrap();
         let (first, _) = crate::hdderive::derive_pub_tweak(&account_pub, &account_cc, &[0, 0]).unwrap();
         assert_eq!(plan.inputs[0].address, hd_address(&first, "bitcoin").unwrap(), "the address at m/0/0");
-        let fee = (11 + 62 + 68) * 5;
-        assert_eq!((plan.fee, plan.vsize, plan.fee_rate), (fee, 141, 5));
+        // The account address is P2PKH (34 bytes), change is P2WPKH (31).
+        let fee = (11 + 34 + 31 + 68) * 5;
+        assert_eq!((plan.fee, plan.vsize, plan.fee_rate), (fee, 144, 5));
         assert_eq!((plan.amount(), plan.change(), plan.total_in()), (50_000, 100_000 - 50_000 - fee, 100_000));
         // The change goes to the next unused m/1 index.
         assert_eq!(plan.outputs[1].path.as_deref(), Some("m/1/3"));
@@ -2797,7 +2815,7 @@ mod tests {
         let plan = plan_transfer(&a, "bitcoin", None, &spend, 5, &all, &pinned).unwrap();
         assert_eq!(refs(&plan), vec![all[2].txo.clone(), all[0].txo.clone()]);
         assert_eq!(plan.total_in(), 45_000);
-        assert_eq!(plan.fee, (11 + 62 + 2 * 68) * 5);
+        assert_eq!(plan.fee, (11 + 34 + 31 + 2 * 68) * 5);
         assert_eq!(plan.change(), 45_000 - 30_000 - plan.fee);
 
         // Pinned coins that don't cover the amount: refused, nothing added.
@@ -2833,8 +2851,8 @@ mod tests {
 
         // The memo's output (value, script length, OP_RETURN, push, text) is paid for.
         let memo_size = 9 + 2 + memo.len() as u64;
-        assert_eq!(plan.fee, (11 + 62 + 68 + memo_size) * 4);
-        assert_eq!(plan.vsize, 11 + 62 + 68 + memo_size);
+        assert_eq!(plan.fee, (11 + 34 + 31 + 68 + memo_size) * 4);
+        assert_eq!(plan.vsize, 11 + 34 + 31 + 68 + memo_size);
         // The change returns to the address the first input came from.
         assert_eq!(plan.inputs[0].utxo.path, "m/0/5");
         assert_eq!(plan.outputs[1].address, plan.inputs[0].address);
@@ -2863,7 +2881,34 @@ mod tests {
         assert!(parse_planned(&a, &edited, None).is_err());
         // No memo: the plan is what it was before.
         let plain = plan_transfer(&a, "bitcoin", None, &spend, 4, &all, &CoinControl::default()).unwrap();
-        assert_eq!((plain.fee, plain.memo.is_none(), plain.to_json().get("Memo").is_none()), ((11 + 62 + 68) * 4, true, true));
+        assert_eq!((plain.fee, plain.memo.is_none(), plain.to_json().get("Memo").is_none()), ((11 + 34 + 31 + 68) * 4, true, true));
+    }
+
+    #[test]
+    fn bitcoin_maximum_prices_the_actual_recipient_script() {
+        use serde_json::json;
+
+        let (env, a, _) = plan_account();
+        crate::models::network::init(&env).unwrap();
+        let coin = coin(1, 100_000, "m/0/0", 9);
+        let assets = json!({"assets":[{"asset":"NATIVE","txo":[
+            {"txo":coin.txo, "amt":"0.00100000", "path":"m/0/0"}
+        ]}]});
+        for (kind, bytes) in [("p2wpkh", 31u64), ("p2pkh", 34), ("p2sh:p2wpkh", 32), ("p2tr", 43)] {
+            let to = address_for(&any_pubkey(), kind, "bitcoin").unwrap();
+            let quote = crate::handlers::account::max_sendable(&env, &json!({
+                "Id":a.id, "Network":"bitcoin.bitcoin", "RPC":mock_rpc(&assets.to_string()), "FeeRate":3, "To":to
+            })).unwrap();
+            let fee = (11 + 68 + bytes) * 3;
+            let amount = coin.amount_sats - fee;
+            assert_eq!(quote["fee"]["v"], fee.to_string(), "{kind}");
+            assert_eq!(quote["max"]["v"], amount.to_string());
+            for spend in [Spend::Max(to.clone()), Spend::Outputs(vec![(to, amount)])] {
+                let plan = plan_transfer(&a, "bitcoin", None, &spend, 3, std::slice::from_ref(&coin), &CoinControl::default()).unwrap();
+                assert_eq!((plan.fee, plan.amount(), plan.change()), (fee, amount, 0));
+                assert_eq!(plan.vsize, 11 + 68 + bytes);
+            }
+        }
     }
 
     #[test]
@@ -2910,19 +2955,19 @@ mod tests {
 
         // Max: every coin, one output, no change.
         let plan = plan_transfer(&a, "bitcoin", None, &Spend::Max(a.address.clone()), 5, &all, &CoinControl::default()).unwrap();
-        let fee = (11 + 31 + 2 * 68) * 5;
+        let fee = (11 + 34 + 2 * 68) * 5;
         assert_eq!((plan.inputs.len(), plan.outputs.len(), plan.fee), (2, 1, fee));
         assert_eq!((plan.amount(), plan.change()), (140_000 - fee, 0));
         // Max of chosen coins only.
         let one = CoinControl { inputs: vec![all[0].txo.clone()], ..Default::default() };
         let plan = plan_transfer(&a, "bitcoin", None, &Spend::Max(a.address.clone()), 5, &all, &one).unwrap();
-        assert_eq!(plan.amount(), 40_000 - (11 + 31 + 68) * 5);
+        assert_eq!(plan.amount(), 40_000 - (11 + 34 + 68) * 5);
         // Coins worth less than their own fee.
         let poor = vec![coin(4, 600, "m/0/1", 3)];
         assert!(plan_transfer(&a, "bitcoin", None, &Spend::Max(a.address.clone()), 5, &poor, &CoinControl::default()).unwrap_err().to_string().contains("does not cover"));
 
         // A change of dust is left to the fee instead of being an output.
-        let with_change = (11 + 62 + 68) * 5;
+        let with_change = (11 + 34 + 31 + 68) * 5;
         let want = 40_000 - with_change - 500;
         let plan = plan_transfer(&a, "bitcoin", None, &Spend::Outputs(vec![(a.address.clone(), want)]), 5, &all, &one).unwrap();
         assert_eq!(plan.outputs.len(), 1);
@@ -2970,7 +3015,7 @@ mod tests {
             let mut c = coin(1, 50_000_000, "m/0/0", 9);
             c.script = kind.into();
             let all = vec![c];
-            let with_change = fee_sats(&all, 2, 5).unwrap();
+            let with_change = transfer_fee(chain, &all, 2 * script_output_size(kind), 5).unwrap();
             for (left, change) in [(dropped, false), (kept, true)] {
                 let want = 50_000_000 - with_change - left;
                 let plan = plan_transfer(&a, chain, None, &Spend::Outputs(vec![(to.clone(), want)]), 5, &all, &CoinControl::default()).unwrap();

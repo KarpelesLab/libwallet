@@ -1024,12 +1024,12 @@ const DOGE_ACCOUNT: &str = "m/44'/3'/0'";
 
 /// The planned fee of one input of `script` and two outputs at 1 sat/vB.
 fn one_input_fee(script: &str) -> u64 {
-    11 + 2 * 31
-        + match script {
-            "p2wpkh" => 68,
-            "p2sh:p2wpkh" => 91,
-            _ => 148,
-        }
+    // The LTC fixture pays a P2WPKH recipient with wrapped change.
+    match script {
+        "p2wpkh" => 11 + 68 + 31 + 31,
+        "p2sh:p2wpkh" => 11 + 91 + 31 + 32,
+        _ => 11 + 148 + 34 + 34,
+    }
 }
 
 /// The air-gapped signer's `{To, Amount}` request on `chain`, signed with the
@@ -1050,8 +1050,8 @@ fn change_floor_request(chain: &str, account: &str, script: &str, to: &str, inpu
 /// The change floor of the air-gapped signer's `{To, Amount}` shape, per
 /// chain: a change of at most `bitcoin::change_floor` (Bitcoin 546, Litecoin
 /// 5460, Dogecoin 0.01 DOGE) is left to the fee, one satoshi more is made
-/// an output. One 100k (Dogecoin 10M) P2WPKH input at 1 sat/vB, so the
-/// planned fee is 11 + 2 × 31 + 68 = 141. Returns the output count and the
+/// an output. One 100k (Dogecoin 10M) input at 1 sat/vB. The script
+/// types determine the fee. Returns the output count and the
 /// PSBT; checks the summary says what the PSBT does.
 fn change_floor_psbt(chain: &str, to: &str, input: u64, change: u64) -> (usize, String) {
     let (account, script) = match chain {

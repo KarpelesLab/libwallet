@@ -1599,7 +1599,8 @@ pub fn max_sendable(env: &Env, params: &Value) -> ApiResult {
             for u in all.iter_mut().filter(|u| u.script.is_empty()) {
                 u.script = script.as_deref().unwrap_or(default).to_owned();
             }
-            let (total, fee, max, utxos) = crate::bitcoin::max_sendable_on(&net.chain_id, all, fee_rate).map_err(ApiError::internal)?;
+            let (total, fee, max, utxos) = crate::bitcoin::max_sendable_on(&net.chain_id, to, all, fee_rate)
+                .map_err(|e| ApiError::new(400, e.to_string()))?;
             let amt = |v: u64| crate::Amount::new_raw(BigInt::from(v), 8);
             Ok(serde_json::json!({
                 "chain": "bitcoin",
@@ -2735,7 +2736,7 @@ mod balance_tests {
             }),
         )
         .unwrap();
-        let fee = (11 + 62 + 68) * 2;
+        let fee = (11 + 34 + 31 + 68) * 2;
         assert_eq!((p["Amount"].as_u64(), p["Fee"].as_u64(), p["Change"].as_u64(), p["Total"].as_u64()), (Some(30_000), Some(fee), Some(50_000 - 30_000 - fee), Some(50_000)));
         let tx = &p["Transaction"];
         assert_eq!(tx["UTXOs"][0]["txo"], small);

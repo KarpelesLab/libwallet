@@ -1,6 +1,6 @@
 # Bitcoin-family sends: preview and coin control
 
-For BTC, BCH, LTC and DOGE accounts, a send can be planned first, shown to
+For BTC, BCH, LTC, DOGE, MONA and transparent ZEC, a send can be planned first, shown to
 the user, and then signed exactly as shown. The same requests work in the
 native library and in the WASM build.
 
@@ -37,13 +37,18 @@ when it is a Bitcoin-family one (the browser falls back to Bitcoin).
 | `Outputs` | Instead of `To`/`Amount`: `[{address, amount}, …]` to pay several recipients. |
 | `FeeRate` | sat/vB. Without it, the node's estimate for `Priority`. |
 | `Priority` | `low` (144 blocks), `medium` (6, the default) or `high` (2). |
-| `ChainId` | `bitcoin`, `litecoin`, `dogecoin`, `bitcoin-cash`, `zcash`. Defaults to the network's. |
+| `ChainId` | `bitcoin`, `litecoin`, `dogecoin`, `bitcoin-cash`, `monacoin`, `zcash`. Defaults to the network's. |
 | `Inputs` | Coin control: spend exactly these `"<txid>:<vout>"` outputs, all of them and no other. |
 | `Exclude` | Coin control: never spend these. |
 | `ConfirmedOnly` | Coin control: leave unconfirmed outputs alone. |
 | `Memo` | Text for an `OP_RETURN` output (80 bytes at most), placed last and paid for in the fee. The prepared transaction carries it. |
 | `ChangeToSender` | `true`: the change returns to the first input's address instead of a new change address. |
-| `UTXOs` | The account's outputs, as `Account:utxos` lists them, in place of asking the node. With a `FeeRate` the plan is then made offline. |
+| `UTXOs` | The account's outputs, as `Account:utxos` lists them, in place of asking the node. With a `FeeRate` the plan is then made offline, except for Zcash. |
+
+Zcash uses ZIP-317 fees in zatoshi. The planner ignores `Priority` and
+`FeeRate` and still queries the node for the consensus branch and expiry
+height. A single 100,000-zatoshi input paying one recipient without a memo
+has a 10,000-zatoshi fee and a maximum send of 90,000 zatoshi.
 
 Without `Inputs`, outputs are selected largest first until the amount and the
 fee are covered. What is left comes back to the account's next unused change
@@ -119,8 +124,20 @@ prepare again.
 
 `Account:signAndSendTransaction` with `Transaction: {To, Amount, FeeRate?,
 ChainId?}` still builds, signs and broadcasts in one call. It accepts the same
-`Inputs`, `Exclude` and `ConfirmedOnly`. `Transaction:signAndSend` honours a
-`bitcoin_transfer`'s `utxos` (and `excludeUtxos`) the same way.
+`Inputs`, `Exclude` and `ConfirmedOnly`. `Transaction:simulate` and
+`Transaction:signAndSend` use `utxos`, `excludeUtxos` and `confirmedOnly`
+for the same choices. An unconfirmed pinned input conflicts with
+`confirmedOnly: true` and the request fails. Malformed references also
+fail. Use a 64-character hexadecimal transaction ID followed by a colon
+and the output index.
+
+For a native `Transaction:maxSendable` quote, supply `from`, `asset` and
+`to`. The recipient's script determines the output size. Without `to`,
+the estimate assumes the chain's default address format. Pass the result's
+`max`, `bitcoinUtxos` and `bitcoinFeeRate` as the transfer's `amount`,
+`utxos` and `bitcoinFeeRate` respectively. Zcash returns a zero rate.
+For a memo or a subset of coins, use `Account:prepareTransaction` with
+`"Amount": "max"` and the desired options.
 
 ## Single-key accounts (an imported private key)
 
@@ -148,9 +165,10 @@ no HD derivation.
   output must be one of the key's own addresses. A P2PKH input needs its
   previous transaction (`PrevTxs`) like any legacy input: the node's, or the
   host's when it supplies the coins.
-- An HD `path` (`m/0/3`) on one of its coins is refused, and so are the
-  calls that only make sense below a chain code: `Account:xpub`, transaction
-  history, and signing a raw transaction (`mpurse_signRawTransaction`).
+- History backfill checks each supported address of the key on the selected
+  chain and counts each confirmed transaction ID once.
+- An HD `path` (`m/0/3`) on one of its coins is refused, as are
+  `Account:xpub` and raw signing with `mpurse_signRawTransaction`.
 - `Account:addressFormats`, `nextAddress` and `allAddresses` report the key's
   own addresses (path `m`).
 - Coins at the **uncompressed** P2PKH address of an uncompressed WIF stay out
@@ -168,7 +186,10 @@ behaviour; delete it and create it again to reach the key's own coins.
 `Account:prepareTransaction` works for a hardware wallet's account too, with
 the change address in the account's own script type. The prepared
 `Transaction` is the explicit `{UTXOs, Outputs}` form the Ledger, CatCard and
-air-gapped paths already take; the device then shows and signs it.
+air-gapped paths take. One-shot sends through these devices apply the same
+coin control as the preview. After preparation, pass the resulting
+`Transaction` unchanged. Adding coin-control options to explicit outputs
+at signing time is rejected.
 
 A Ledger or a CatCard signs Bitcoin only. An air-gapped signer
 (`Airgap:signRequest`) also signs Litecoin, Dogecoin and Bitcoin Cash, each
