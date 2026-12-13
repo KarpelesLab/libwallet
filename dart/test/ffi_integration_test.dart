@@ -948,7 +948,7 @@ void main() {
             'asset': 'XMP',
           },
         ],
-        contains("'amount' must be a non-negative integer quantity"),
+        contains("'amount' must be a positive display amount"),
       );
     });
 

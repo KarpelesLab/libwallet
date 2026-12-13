@@ -282,15 +282,37 @@ fn mpurse_sign_raw_tx(env: &Env, host: &str, q_params: &[Value]) -> ApiResult {
 ///   base units scaled by the asset's divisibility (another server lookup);
 /// - the default Monaparty endpoint was never exercised against a live node.
 fn mpurse_send_asset(env: &Env, host: &str, q_params: &[Value]) -> ApiResult {
-    let obj = q_params.first().and_then(Value::as_object).ok_or_else(|| {
-        ApiError::new(400, "mpurse_sendAsset requires one object param {to, asset, amount, memoType, memoValue}")
-    })?;
-    obj.get("to").and_then(Value::as_str).filter(|s| !s.is_empty())
+    let [Value::Object(obj)] = q_params else {
+        return Err(ApiError::new(400, "mpurse_sendAsset requires one object param {to, asset, amount, memoType, memoValue}"));
+    };
+    obj.get("to").and_then(Value::as_str).filter(|s| !s.trim().is_empty())
         .ok_or_else(|| ApiError::new(400, "mpurse_sendAsset: 'to' is required"))?;
-    obj.get("asset").and_then(Value::as_str).filter(|s| !s.is_empty())
+    let asset = obj.get("asset").and_then(Value::as_str).filter(|s| !s.trim().is_empty())
         .ok_or_else(|| ApiError::new(400, "mpurse_sendAsset: 'asset' is required"))?;
-    obj.get("amount").and_then(as_u64_quantity)
-        .ok_or_else(|| ApiError::new(400, "mpurse_sendAsset: 'amount' must be a non-negative integer quantity"))?;
+    // Only check display syntax here. The provider does not fetch metadata or
+    // use a JS floating-point value as a quantity for transaction composition.
+    let bad_amount = || ApiError::new(400, "mpurse_sendAsset: 'amount' must be a positive display amount with at most eight decimal places");
+    let amount = match obj.get("amount") {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Number(n)) if n.is_f64() => n.as_f64().ok_or_else(bad_amount)?.to_string(),
+        Some(Value::Number(n)) => n.to_string(),
+        _ => return Err(bad_amount()),
+    };
+    if crate::counterparty::display_quantity(&amount, true).is_err()
+        && (matches!(asset, "MONA" | "XMP") || crate::counterparty::display_quantity(&amount, false).is_err())
+    {
+        return Err(bad_amount());
+    }
+    let memo = obj.get("memoValue").map_or(Some(""), Value::as_str);
+    let valid_memo = match (obj.get("memoType").map_or(Some("no"), Value::as_str), memo) {
+        (Some("no"), Some("")) => true,
+        (Some("plain"), Some(text)) => (1..=34).contains(&text.len()),
+        (Some("hex"), Some(hex)) => (2..=68).contains(&hex.len()) && hex.len() % 2 == 0 && hex.bytes().all(|b| b.is_ascii_hexdigit()),
+        _ => false,
+    };
+    if !valid_memo {
+        return Err(ApiError::new(400, "mpurse_sendAsset: use 'no' without a memo, or 'plain' or 'hex' with 1 to 34 bytes"));
+    }
 
     // Same per-origin rule as the other mpurse methods: only an origin with a
     // connected account gets past here.
@@ -307,15 +329,6 @@ fn mpurse_send_asset(env: &Env, host: &str, q_params: &[Value]) -> ApiResult {
         "mpurse_sendAsset is not supported: the wallet cannot verify a Counterparty transaction composed by a remote server. \
          Compose the transaction in the dApp and sign it with mpurse_signRawTransaction.",
     ))
-}
-
-/// Parse a Counterparty `amount` (integer quantity in base units) from either a
-/// JSON number or a decimal string. Rejects negatives / non-integers / overflow.
-fn as_u64_quantity(v: &Value) -> Option<u64> {
-    if let Some(n) = v.as_u64() {
-        return Some(n);
-    }
-    v.as_str().and_then(|s| s.trim().parse::<u64>().ok())
 }
 
 /// `mpurse_signMessage` params [message] — raise a `message_sign` approval; the

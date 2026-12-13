@@ -331,9 +331,25 @@ fn mpurse_send_asset_refused_before_prompt() {
     assert!(unconnected["error"].as_str().unwrap_or_default().contains("no account connected"), "{unconnected}");
 
     // Malformed params are still refused by the parameter checks.
-    let bad = call(site, r#"[{"to":"x","asset":"XCP","amount":"1.5"}]"#);
+    let bad = call(site, r#"[{"to":"x","asset":"XMP","amount":"1.000000001"}]"#);
     assert_eq!(bad["result"], "error", "{bad}");
     assert!(bad["error"].as_str().unwrap_or_default().contains("'amount'"), "{bad}");
+
+    // A valid decimal display amount still gets the unsupported-method
+    // answer. No metadata lookup, prompt or composition request is made.
+    for amount in ["114.114", r#""114.114""#, "1e-8"] {
+        let args = format!(r#"[{{"to":"MLinW5mA2Rnu7EjDQpnsrh6Z8APMBH6rAt","asset":"XMP","amount":{amount},"memoType":"plain","memoValue":"test"}}]"#);
+        let reply = call(site, &args);
+        assert_eq!(reply["code"], 4200, "{reply}");
+    }
+    for params in [
+        r#"[{"to":"x","asset":"XMP","amount":0}]"#,
+        r#"[{"to":"x","asset":"XMP","amount":1,"memoType":"hex","memoValue":"123"}]"#,
+        r#"[{"to":"x","asset":"XMP","amount":1,"memoType":"plain","memoValue":"12345678901234567890123456789012345"}]"#,
+        r#"[{"to":"x","asset":"XMP","amount":1},{"asset":"other"}]"#,
+    ] {
+        assert_eq!(call(site, params)["code"], 400, "{params}");
+    }
 
     // No prompt was raised and no server was contacted.
     std::thread::sleep(Duration::from_millis(200));
