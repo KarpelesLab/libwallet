@@ -72,6 +72,8 @@ An `Amount` carries an integer significand and a decimal exponent. For example, 
 
 Use `client.transactions.simulate` for a fee preview. A Web3 approval exposes the requested EVM value in wei at exponent zero, plus any requested fee caps. Keep large wire quantities as decimal strings. For account-level SOL transfers, supply a positive integer `value` in lamports. Use a decimal string when the number may exceed JavaScript's safe integer range.
 
+For SPL token sends, preview the gross token amount, the optional Token-2022 `transferFee`, the net `recipientAmount` and the separate SOL network fee. A positive token fee needs explicit approval. Pass the reviewed `transferFee` with the fixed transfer amount and the simulated compute budget. If the fee has changed, preview again. See the [Dart request example](lib/src/api/transaction_api.dart). Recovery sweeps and the KeyTool still refuse fee-bearing mints.
+
 ### Validation, receipts and history
 
 Use `client.transactions.validateDetailed(tx)` for warnings and the chain-specific validation result. A successful EVM validation checks the request shape. Use simulation to obtain fees.

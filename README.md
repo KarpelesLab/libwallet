@@ -2,29 +2,21 @@
 
 [![pub package](https://img.shields.io/pub/v/libwallet.svg)](https://pub.dev/packages/libwallet)
 
-A comprehensive cryptocurrency wallet library written in Rust, providing a modular framework for building secure cryptocurrency wallets with multi-chain support.
+libwallet is a Rust wallet library with a [Dart/Flutter client](dart/) and a [browser wallet](web/). The native library exposes a JSON request API over a C ABI and an event callback. The browser uses a subset of the same handlers through WebAssembly. See [endpoint availability](docs/endpoints.md).
 
-The core concept is to use TSS (Threshold Signature Scheme) for crypto signatures in order to store keys in multiple locations and enable recovery without compromise on security.
+## Networks and signing
 
-## Overview
+| Network | Software accounts | External transaction signers |
+| --- | --- | --- |
+| Ethereum and EVM chains | Native and ERC-20 transfers, contract calls, NFTs, Web3 approvals | Ledger, air-gapped, CatCard |
+| Bitcoin | Address discovery, fee estimation, coin selection, preparation, signing and broadcast | Ledger, air-gapped, CatCard |
+| Litecoin, Bitcoin Cash and Dogecoin | Bitcoin-family planning, signing and broadcast | Air-gapped with the corresponding coin account |
+| Monacoin and transparent Zcash | Bitcoin-family planning, signing and broadcast, including ZIP-317 fees for Zcash | Use software accounts |
+| Solana | SOL, SPL token transfers, NFTs and serialized transactions | Ledger, air-gapped, CatCard |
+| Tron | TRX and TRC-20 transfers | Ledger and air-gapped |
+| Monero | Imported seed, view key export and [cold signing with a view-only wallet](docs/monero.md) | No general account send route |
 
-libwallet offers a complete set of tools for managing cryptocurrency wallets, supporting multiple networks, assets, and account types. The library implements secure key management, transaction signing, asset tracking, and blockchain interaction through a well-defined API structure.
-
-The backend is a single Rust crate (in [rust/](rust/)) compiled to a C-ABI native library (`cdylib`/`staticlib`). Clients drive it through one JSON request/response FFI entry point plus an event callback. The first-class client is the Dart/Flutter package under [dart/](dart/).
-
-A number of features are still under development and this library is expected to evolve further.
-
-## Supported Networks
-
-| Network | Type | Curve | Features |
-|---------|------|-------|----------|
-| Ethereum & EVM chains | evm | secp256k1 (ECDSA) | Balance, transfers, NFTs, Web3 |
-| Bitcoin, Litecoin, Dogecoin, etc. | bitcoin | secp256k1 (ECDSA) | Balance, address derivation |
-| Solana | solana | ed25519 (EdDSA) | Balance, SOL transfers, SPL tokens, NFTs |
-| Tron | tron | secp256k1 (ECDSA) | Balance, TRX transfers, TRC-20 tokens |
-| Monero | monero | ed25519 (CLSAG) | Imported seeds only (not MPC): Ledger/Trezor-compatible keys, view key export, cold signing with a view-only wallet ([docs](docs/monero.md)) |
-
-EVM chains include Ethereum, Polygon, BNB Chain, and any EVM-compatible network. Bitcoin-type chains include Bitcoin, Bitcoin Cash, Litecoin, Dogecoin, Monacoin, Namecoin, Electra Protocol, and Zcash (transparent addresses).
+EVM, Bitcoin-family and Tron accounts use secp256k1. Solana uses Ed25519. Namecoin and Electra Protocol have network metadata only in this wallet's HD transaction planner. See the [Bitcoin coin control guide](docs/bitcoin-coin-control.md), [signer capabilities](docs/ledger.md) and [CatCard guide](docs/catcard.md) for input formats, coin support and device-specific limits.
 
 ## Features
 
@@ -40,7 +32,8 @@ EVM chains include Ethereum, Polygon, BNB Chain, and any EVM-compatible network.
 ## Requirements
 
 - Rust 1.95+ (stable) toolchain
-- Access to blockchain RPC endpoints
+- Linux builds need libudev headers and pkg-config for Ledger USB support (`sudo apt install libudev-dev pkg-config` on Debian or Ubuntu).
+- Access to blockchain RPC endpoints for online operations
 - Platform cross-compile tooling for iOS/Android builds (optional): `rustup` targets, plus `cargo-ndk` + the Android NDK for Android
 
 ## Building
@@ -54,10 +47,10 @@ make dart-native # build + stage the lib for the local Dart client
 Or directly with cargo:
 
 ```bash
-cd rust && cargo build --release && cargo test
+cd rust && cargo build --release --locked && cargo test --locked
 ```
 
-The build produces `liblibwallet.{so,dylib,a}` under `rust/target/`. It exports the C entry points `LibwalletInit`, `LibwalletRequest`, `LibwalletSetEventCallback`, `LibwalletDestroy`, and `LibwalletFree`.
+Release builds produce `liblibwallet.so`, `liblibwallet.dylib`, `libwallet.dll` or `liblibwallet.a` in the Cargo release directory. The library exports the C entry points `LibwalletInit`, `LibwalletRequest`, `LibwalletSetEventCallback`, `LibwalletDestroy`, and `LibwalletFree`.
 
 ## Mobile Platform Support
 
@@ -82,7 +75,7 @@ The Rust crate under [rust/](rust/) is organized as:
 
 ## Database
 
-All data is stored in a single **SQLite** database (`sql.db`), including configuration, cached data with automatic expiration, and all wallet/account/transaction state.
+Native wallet records, configuration, cache and transaction history live in SQLite (`sql.db`). Device-bound keys may depend on platform storage outside the database. See [secret storage](docs/secret-storage.md) before designing backup or migration.
 
 ## Dart / Flutter
 
@@ -96,8 +89,16 @@ dependencies:
 ```dart
 import 'package:libwallet/libwallet.dart';
 
-final client = LibwalletClient.initialize('/path/to/data');
-final wallets = await client.wallets.list();
+Future<int> walletCount(String dataDir) async {
+  final client = LibwalletClient.initialize(dataDir);
+  try {
+    await client.ready;
+    final wallets = await client.wallets.list();
+    return wallets.length;
+  } finally {
+    client.dispose();
+  }
+}
 ```
 
 The Dart package's build hook downloads the matching native binary from the GitHub Release for the target platform at install time — no Rust toolchain needed for consumers.
@@ -108,7 +109,16 @@ The Dart package's build hook downloads the matching native binary from the GitH
 
 ## Key handling
 
-Every wallet is a 2-of-3 committee: a device share in the Secure Enclave / Keystore, a password share, and a share on Tibane's servers. [docs/key-handling.md](docs/key-handling.md) is the reference for implementors: layout, backups, and what to check and reshare after a restore. Where secrets are stored on each platform is covered in [docs/secret-storage.md](docs/secret-storage.md).
+The [standard threshold wallet](docs/key-handling.md) uses a device share, a password share and a remote share. Any two can sign. Different wallet types require different recovery material.
+
+| Wallet type | Recovery requirements |
+| --- | --- |
+| Standard 2-of-3 MPC | Keep the wallet backup, password and access to the remote share. A device-bound share cannot be opened on a replacement device. Restore with the two available shares and reshare to the new device. For custom committees retain enough independent shares to meet `Threshold + 1`. |
+| Imported mnemonic | Keep the original phrase, any BIP-39 passphrase, chain and derivation paths. Re-import with the same settings to recreate addresses. |
+| Imported private key | Keep an independent backup of the original key and the network and address format. This account has no HD chain code. |
+| External signer | Keep the device or its own recovery material and the account paths. Imported public data lets the host track accounts. Signing requires the signer. |
+
+See [secret storage](docs/secret-storage.md) for the scope of each platform's vault.
 
 ## Wallet recovery
 
@@ -116,7 +126,7 @@ Every wallet is a 2-of-3 committee: a device share in the Secure Enclave / Keyst
 
 ## Browser (WASM)
 
-The WASM build runs the same `libwallet_request` handlers in the browser. To sign Solana swaps and SPL transfers, see [docs/solana-signing.md](docs/solana-signing.md).
+Use the [endpoint matrix](docs/endpoints.md) to select the browser request paths. Browser Max previews the spendable amount and the fee before confirmation. To sign Solana swaps and SPL transfers, see [docs/solana-signing.md](docs/solana-signing.md).
 
 The web wallet also has a no-login page for [recovering a Bitfi wallet](web/recover/bitfi.html) from its salt and secret phrase. Nothing is saved: closing the window forgets them.
 
@@ -124,22 +134,12 @@ The web wallet also has a no-login page for [recovering a Bitfi wallet](web/reco
 
 Releases are fully automated. A single `v{X}.{Y}.{Z}` tag triggers both the native library release (with per-platform binaries) and the Dart package publish.
 
-**To cut a new release:**
+1. Choose a version `X.Y.Z`. Run `(cd dart && dart run tools/bump_version.dart X.Y.Z)` to update the pubspec and Dart constant. Update `dart/CHANGELOG.md`.
+2. Set the package version in `rust/Cargo.toml`. Run `(cd rust && cargo check && cargo test --locked)`. Review the corresponding package entry in `rust/Cargo.lock` and include the lockfile in the release commit.
+3. Run `(cd dart && dart run tools/bump_version.dart --check)`. Commit the five files and push the release commit to master. Check the native, Flutter and Pages workflows.
+4. Tag that commit with `git tag vX.Y.Z` and push only the release tag with `git push origin vX.Y.Z`.
 
-1. Update the Dart package version in `dart/pubspec.yaml` (must match the tag)
-2. Update `dart/CHANGELOG.md`
-3. Commit and push: `git commit -am "bump to 0.5.1" && git push`
-4. Tag and push: `git tag v0.5.1 && git push --tags`
-
-**What happens automatically:**
-
-- **Build workflow** (`.github/workflows/build.yml`) compiles the per-platform C-FFI libraries from the Rust crate (Android arm64/arm/x64, iOS device + simulator, macOS arm64/x64, Linux x64) and creates a GitHub Release with all binaries as assets.
-- **Publish Dart workflow** (`.github/workflows/publish-dart.yml`) then:
-  - Verifies the tag version matches `dart/pubspec.yaml`
-  - Waits for the GitHub Release binaries to be uploaded
-  - Publishes the Dart package to pub.dev via OIDC (no credentials stored)
-
-The Dart package version and native library version are always locked together — consumers always get matching binaries.
+[Build](.github/workflows/build.yml) uses the checked-in Cargo lockfile for Android arm64, arm and x64, iOS device and simulator, macOS arm64 and x64, Linux x64 and Windows x64. [Publish Dart](.github/workflows/publish-dart.yml) verifies the Dart version, waits for the release assets, records their SHA-256 digests in the package and publishes to pub.dev through OIDC. A push to master alone does not create a package release.
 
 ## License
 

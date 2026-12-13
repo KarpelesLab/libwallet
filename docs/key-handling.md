@@ -1,6 +1,8 @@
 # Key handling: the standard 2-of-3 wallet
 
-This guide is the reference layout for libwallet wallets. Every host (iOS,
+This guide covers the standard threshold wallet. For imported seeds, individual
+private keys and external signers, see the [recovery table](../README.md#key-handling).
+Every host implementing the standard layout (iOS,
 Android, desktop, browser) should follow it so that wallets behave the same
 everywhere, backups made by one app restore in another, and nobody ends up with
 a wallet that can't sign.
@@ -16,7 +18,7 @@ Related guides:
 
 ## The layout
 
-A wallet is a threshold (MPC) committee of **3 shares with `Threshold: 1`**.
+The standard wallet uses a threshold (MPC) committee of **3 shares with `Threshold: 1`**.
 
 > **About the numbers:** libwallet's `Threshold` is the TSS threshold *t*. A
 > signature needs **t + 1** shares. `Threshold: 1` with 3 shares therefore
