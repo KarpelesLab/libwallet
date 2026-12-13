@@ -17,7 +17,7 @@
 // AppArmor restriction). Never the default.
 //
 // Everything is offline: every request that isn't to the local server is
-// failed through the Fetch domain (and WebSockets through Network blocking),
+// failed or answered locally through Fetch (WebSockets blocked by Network),
 // and the URLs are reported. Each scenario runs in its own browser context,
 // so localStorage starts empty.
 //
@@ -273,7 +273,12 @@ class Page {
             this.blocked.push({ url, stubbed: true });
             return this.send('Fetch.fulfillRequest', {
               requestId: p.requestId, responseCode: r.status || 200,
-              responseHeaders: [{ name: 'Content-Type', value: r.type || 'application/json' }, { name: 'Access-Control-Allow-Origin', value: '*' }],
+              responseHeaders: [
+                { name: 'Content-Type', value: r.type || 'application/json' },
+                { name: 'Access-Control-Allow-Origin', value: '*' },
+                { name: 'Access-Control-Allow-Methods', value: 'POST, OPTIONS' },
+                { name: 'Access-Control-Allow-Headers', value: 'Content-Type' },
+              ],
               body: Buffer.from(r.body || '').toString('base64'),
             });
           }
@@ -392,6 +397,67 @@ async function runScenario(cdp, origin, name, body, { allowBlocked = () => false
 
 // ── Scenario: the wallet, from private-key onboarding to auto-lock ──────────
 
+// Keep the real wasm planner and signer in the loop. The test node answers
+// only these methods, including intercepting the signed test transactions.
+function sendNode(page) {
+  const calls = [];
+  const results = {
+    eth_getBalance: '0x' + (10n ** 18n + 1n).toString(16),
+    eth_gasPrice: '0x77359400', eth_maxPriorityFeePerGas: '0x3b9aca00',
+    eth_call: '0x', eth_estimateGas: '0x5208', eth_getCode: '0x',
+    eth_getTransactionCount: '0x77777777', eth_sendRawTransaction: '0x' + '11'.repeat(32),
+    estimatesmartfee: { feerate: '0.00002000' }, sendrawtransaction: '22'.repeat(32),
+    getBalance: { value: 1000000000 }, getMinimumBalanceForRentExemption: 890880,
+    getAccountInfo: { value: null }, getLatestBlockhash: { value: { blockhash: b58(Buffer.alloc(32, 7)) } },
+    simulateTransaction: { value: { err: null } }, sendTransaction: b58(Buffer.alloc(64, 9)),
+  };
+  page.stubs.push(req => {
+    if (!req.url.startsWith('https://rpc.modchain.net/')) return;
+    if (req.method === 'OPTIONS') return {};
+    if (!req.postData) return;
+    const { method, params, id } = JSON.parse(req.postData);
+    calls.push({ method, params });
+    let result = results[method];
+    if (method === 'modchain_assets') {
+      const txo = params[0].startsWith('bc1q') ? [{ txo: 'ab'.repeat(32) + ':0', amt: '0.01', height: 5 }] : [];
+      result = { assets: [{ asset: 'NATIVE', txo }] };
+    }
+    const answer = result === undefined ? { error: { code: -32601, message: 'method unavailable' } } : { result };
+    return { body: JSON.stringify({ jsonrpc: '2.0', id, ...answer }) };
+  });
+  return { calls, results };
+}
+
+async function fillMax(page) {
+  await page.ev(`$('#sendMax').click(); return 1`);
+  return page.until(`return !$('#sendMax').disabled && {
+    amount: $('#sendAmount').value, note: $('#feeNote').textContent, error: $('#sendErr').textContent,
+  }`, 'Max quote');
+}
+
+async function signMax(page, check, node, { amount, symbol, fee, total, method }) {
+  const quote = await fillMax(page);
+  if (quote.error) throw new Error(`${symbol} Max: ${quote.error}`);
+  check(quote.amount === amount && quote.note.includes(fee + ' ' + symbol), `${symbol} Max fills the spendable amount and shows the fee`, quote);
+  const start = node.calls.length;
+  await page.ev(`$('#sendSubmit').click(); return 1`);
+  const rows = await page.until(`if ($('#sendErr').textContent) return { error: $('#sendErr').textContent };
+    if (!$('#confirmBroadcast') || $('#confirmBroadcast').disabled) return null;
+    return Object.fromEntries($$('#modalBox .kv').map(r => [r.querySelector('.k').textContent, r.querySelector('.v').textContent]));`, 'Max review');
+  if (rows.error) throw new Error(rows.error);
+  check(rows.Amount === amount + ' ' + symbol && (rows['Maximum fee'] ?? rows['Network fee']) === fee + ' ' + symbol
+    && (rows['Maximum total'] ?? rows.Total) === total + ' ' + symbol, `${symbol} review shows the exact amount, fee and total`, rows);
+  await page.ev(`$('#confirmBroadcast').click(); return 1`);
+  const reply = await page.until(`return $('#confirmErr')?.textContent || (!$('#modalScrim.open') && 'ok')`, 'test broadcast');
+  if (reply !== 'ok') throw new Error(`${symbol} test broadcast: ${reply}`);
+  const calls = node.calls.slice(start);
+  const sent = calls.filter(c => c.method === method);
+  check(sent.length === 1 && !calls.some(c => ['eth_estimateGas', 'eth_gasPrice', 'eth_maxPriorityFeePerGas',
+    'estimatesmartfee', 'modchain_assets', 'simulateTransaction'].includes(c.method)),
+    `${symbol} signs once without repricing the reviewed plan`, calls.map(c => c.method));
+  return sent[0].params[0];
+}
+
 async function walletScenario(page, check, origin) {
   await page.goto(origin + '/');
   await page.until(`return $('#screen-onboarding.active')`, 'onboarding screen');
@@ -471,13 +537,14 @@ async function walletScenario(page, check, origin) {
   check(true, 'right password after the delay unlocks; same EVM address');
 
   // ── Send confirm: Recipient:check ──
+  const node = sendNode(page);
   const own = HEX_KEY_EVM.toLowerCase();
   const body = own.slice(2);
   const bump = c => ((parseInt(c, 16) + 1) % 16).toString(16);
   const lookalike = '0x' + body.slice(0, 6) + [...body.slice(6, 34)].map(bump).join('') + body.slice(34);
   const openConfirm = async to => {
     await page.ev(`$('.tabs button[data-tab="send"]').click(); set($('#sendChain'), 'evm'); set($('#sendTo'), '${to}'); set($('#sendAmount'), '0.001'); $('#sendSubmit').click(); return 1`);
-    await page.until(`return $('#modalScrim.open') && $('#confirmBroadcast')`, 'confirm sheet');
+    await page.until(`if ($('#sendErr').textContent) throw new Error($('#sendErr').textContent); return $('#modalScrim.open') && $('#confirmBroadcast')`, 'confirm sheet');
     await page.until(`return $('#confirmRecipient').textContent.trim() || !$('#confirmBroadcast').disabled`, 'recipient check');
   };
   const closeConfirm = () => page.ev(`$('#modalBox [data-close]').click(); return 1`);
@@ -523,6 +590,23 @@ async function walletScenario(page, check, origin) {
   check(await page.ev(`return /No checksum/.test($('#modalBox').textContent)`), 'all-lowercase address: no-checksum warning');
   await closeConfirm();
 
+  await fillMax(page);
+  await page.ev(`set($('#sendTo'), '${own}'); return 1`);
+  check(await page.ev(`return !$('#sendAmount').value && !$('#feeNote').textContent.includes(' ETH')`), 'changing recipient clears the Max quote');
+  const balance = node.results.eth_getBalance;
+  node.results.eth_getBalance = '0x1';
+  const insufficient = await fillMax(page);
+  check(!insufficient.amount && /fee/i.test(insufficient.error), 'Max refuses a balance below the fee', insufficient);
+  node.results.eth_getBalance = balance;
+  await page.ev(`set($('#sendTo'), '${fresh}'); return 1`);
+  const eth = await signMax(page, check, node, {
+    amount: '0.999958000000000001', symbol: 'ETH', fee: '0.000042', total: '1.000000000000000001', method: 'eth_sendRawTransaction',
+  });
+  const [chainId, , tip, cap, gas, to, value] = rlp(Buffer.from(eth.slice(4), 'hex')).v;
+  check(eth.startsWith('0x02') && chainId[0] === 1 && '0x' + to.toString('hex') === fresh
+    && tip.readUInt32BE() === 1000000000 && cap.readUInt32BE() === 2000000000 && gas.readUInt16BE() === 21000
+    && value.readBigUInt64BE() === 999958000000000001n, 'Ethereum signs the reviewed wei amount, gas and fee caps');
+
   // Bitcoin: a malformed address never reaches an enabled Sign button.
   await page.ev(`$('.tabs button[data-tab="send"]').click(); set($('#sendChain'), 'bitcoin'); set($('#sendTo'), 'bc1q-not-an-address'); set($('#sendAmount'), '0.0001'); $('#sendErr').textContent = ''; $('#sendSubmit').click(); return 1`);
   const btcBad = await page.until(`if ($('#sendErr').textContent) return { err: $('#sendErr').textContent };
@@ -538,6 +622,13 @@ async function walletScenario(page, check, origin) {
     check(!r.err && !r.disabled, `bitcoin: ${a.slice(0, 6)}… reaches an enabled Sign`, r);
     if (!r.err) await closeConfirm();
   }
+  await page.ev(`set($('#sendTo'), 'bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq'); return 1`);
+  const btc = Buffer.from(await signMax(page, check, node, {
+    amount: '0.0099978', symbol: 'BTC', fee: '0.0000022', total: '0.01', method: 'sendrawtransaction',
+  }), 'hex');
+  // One SegWit input with empty scriptSig, followed by the single output.
+  check(btc[6] === 1 && btc.subarray(7, 39).equals(Buffer.alloc(32, 0xab)) && btc[48] === 1
+    && btc.readBigUInt64LE(49) === 999780n, 'Bitcoin signs the reviewed coin and output, leaving the 220 sat fee');
   await page.ev(`set($('#sendChain'), 'evm'); return 1`);
 
   // ── Reveal: blurred until held or shown ──
@@ -767,10 +858,19 @@ async function solkeyScenario(page, check, origin) {
   await page.ev(`$('.tabs button[data-tab="send"]').click(); return 1`);
   const send = await page.ev(`return { value: $('#sendChain').value, disabled: [...$('#sendChain').options].filter(o => o.disabled).map(o => o.value), from: $('#sendFromAddr').title }`);
   check(send.value === 'solana' && send.disabled.join() === 'evm,bitcoin' && send.from === want, 'Send offers Solana only, from the key', send);
+  const node = sendNode(page);
   await page.ev(`set($('#sendTo'), '${solAddr('6d'.repeat(32))}'); set($('#sendAmount'), '0.001'); $('#sendSubmit').click(); return 1`);
   await page.until(`return $('#modalScrim.open') && $('#confirmBroadcast') && ($('#confirmRecipient').textContent.trim() || !$('#confirmBroadcast').disabled)`, 'confirm sheet');
   check(await page.ev(`return /First-time recipient/.test($('#confirmRecipient').textContent) && !$('#confirmBroadcast').disabled`), 'Solana send reaches the confirm sheet');
-  await page.ev(`$('#modalBox [data-close]').click(); $('.tabs button[data-tab="accounts"]').click(); $('#revealPhrase').click(); return 1`);
+  await page.ev(`$('#modalBox [data-close]').click(); return 1`);
+  const sol = await signMax(page, check, node, {
+    amount: '0.99821324', symbol: 'SOL', fee: '0.000005', total: '0.99821824', method: 'sendTransaction',
+  });
+  // The native transfer's final eight bytes are the lamport amount.
+  const wire = [...sol].reduce((n, c) => n * 58n + BigInt(B58.indexOf(c)), 0n);
+  check(Buffer.from(wire.toString(16).slice(-16), 'hex').readBigUInt64LE() === 998213240n,
+    'Solana signs the reviewed lamports after fee and both rent reserves');
+  await page.ev(`$('.tabs button[data-tab="accounts"]').click(); $('#revealPhrase').click(); return 1`);
   await page.until(`return $('#revealPw')`, 'reveal prompt');
   await page.ev(`set($('#revealPw'), ${JSON.stringify(VAULT_PW)}); $('#revealGo').click(); return 1`);
   await page.until(`return $('#revealSecret')`, 'revealed key', 60000);

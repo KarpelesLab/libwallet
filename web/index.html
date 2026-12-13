@@ -453,10 +453,9 @@
                   <input class="input mono" id="sendAmount" inputmode="decimal" autocomplete="off" placeholder="0.0" />
                   <button class="max" type="button" id="sendMax">MAX</button>
                 </div>
-                <div class="fee-note" id="feeNote" style="margin-top:8px"></div>
+                <div class="fee-note" id="feeNote" role="status" style="margin-top:8px"></div>
               </div>
-              <div class="err-inline" id="sendErr"></div>
-              <div class="err-inline hidden" id="sendMpcNotice">Committee send for Solana/Bitcoin is coming; EVM works now.</div>
+              <div class="err-inline" id="sendErr" role="alert"></div>
               <button class="btn primary block" type="button" id="sendSubmit">Review &amp; send</button>
             </div>
           </div>

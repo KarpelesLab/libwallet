@@ -49,9 +49,9 @@ const UNLOCK_BASE_DELAY_MS = 1000;            // then 1 s, 2 s, 4 s … doubling
 const UNLOCK_MAX_DELAY_MS = 5 * 60 * 1000;    // up to 5 minutes
 const CLIPBOARD_CLEAR_MS = 60 * 1000;         // a copied phrase / key is wiped after this
 
-// Network config (RPC endpoints, chain ids, block explorers) lives entirely in
-// libwallet's Network model — nothing is baked into the client. Explorer bases
-// are loaded from the model at unlock (loadChainMeta → chainExplorers).
+// The dashboard's mainnets. RPC endpoints and explorer bases come from
+// libwallet's Network model (loadChainMeta → chainExplorers).
+const NETWORK  = { evm: 'evm.1', bitcoin: 'bitcoin.bitcoin', solana: 'solana.mainnet' };
 const DECIMALS = { evm: 18, bitcoin: 8, solana: 9 };
 const SYMBOL   = { evm: 'ETH', bitcoin: 'BTC', solana: 'SOL' };
 
@@ -70,7 +70,7 @@ const session = {
   hw:        null,   // { device } when the dashboard is backed by a hardware wallet
   privkey:   null,   // { curve, format, source, compressed, script } for a private-key vault (no secret)
   addresses: null,   // { evm, bitcoin, solana }
-  balances:  {}      // chain → formatted string
+  accounts:  null,   // chain → {id, address, ...}
 };
 
 let wasm = null;         // the loaded module namespace
@@ -440,6 +440,7 @@ function enterWalletDashboard() {
 function lock() {
   // A hardware-wallet session has nothing to lock: disconnect it.
   if (session.hw) return hwDisconnect();
+  clearSendForm();
   // Nothing secret stays on screen or on the clipboard: a revealed phrase or
   // key (modal), the passphrase preview's unwrapped vault, a copied secret.
   closeModal();
@@ -456,7 +457,6 @@ function lock() {
     session.addresses = null;
     session.accounts = null;
     session.wcKey = null;
-    session.balances = {};
     dropBackendUnlockMaterial();
     if (localStorage.getItem(BK_MPC_LS)) {
       prepareMpcUnlock();
@@ -472,7 +472,6 @@ function lock() {
   session.addresses = null;
   session.accounts = null;
   session.wcKey = null;
-  session.balances = {};
   dropBackendUnlockMaterial();
   applyVaultKindUi();
   showScreen('unlock');
@@ -635,6 +634,7 @@ function passwordReasons(verdict) {
 }
 
 function removeWallet() {
+  clearSendForm();
   localStorage.removeItem(STORAGE.vault);
   localStorage.removeItem(STORAGE.vaultKind);
   localStorage.removeItem(STORAGE.vaultBackup);
@@ -742,11 +742,12 @@ async function fetchChainBalance(chain) {
   const acct = session.accounts[chain];
   if (!acct) { setBalance(chain, 'unavailable'); return; }
   try {
-    const r = await backendRequest('Account:balance', 'POST', { Id: acct.id });
+    const r = await backendRequest('Account:balance', 'POST', { Id: acct.id, Network: NETWORK[chain] });
     const raw = BigInt(r.balance ?? r.Balance ?? '0');
-    session.balances[chain] = raw;
-    setBalance(chain, formatUnits(raw, DECIMALS[chain], 6));
-  } catch { setBalance(chain, 'unavailable'); }
+    if (session.accounts?.[chain] === acct) setBalance(chain, formatUnits(raw, DECIMALS[chain], 6));
+  } catch {
+    if (session.accounts?.[chain] === acct) setBalance(chain, 'unavailable');
+  }
 }
 
 // Import a BIP-39 mnemonic as 1-of-1 model wallets — secp256k1 (EVM + Bitcoin)
@@ -1294,6 +1295,8 @@ async function keyContinue() {
 // ============================================================================
 
 let currentSendChain = 'evm';
+let maxPlan = null;
+let sendRevision = 0;
 
 // A private-key wallet has accounts on some chains only: disable the others in
 // the Send chooser (and move off a disabled choice). Other sessions keep every
@@ -1312,46 +1315,70 @@ function onSendChainChange() {
   $('#sendFromAddr').textContent = short(addr, 12, 10);
   $('#sendFromAddr').title = addr;
   $('#amountLabel').textContent = `Amount (${SYMBOL[currentSendChain]})`;
+  clearSendForm();
+}
+
+function clearSendForm() {
+  $('#sendTo').value = '';
+  $('#sendAmount').value = '';
+  invalidateSend();
+}
+
+function setSendBusy(busy) {
+  $('#sendMax').disabled = $('#sendSubmit').disabled = busy;
+  $('#sendSubmit').textContent = busy ? 'Preparing…' : 'Review & send';
+}
+
+// A Max quote belongs to this account, chain and recipient. Edits also
+// retire in-flight requests so a late response cannot overwrite new input.
+function invalidateSend(editingAmount = false) {
+  sendRevision++;
+  if (maxPlan && !editingAmount) $('#sendAmount').value = '';
+  maxPlan = null;
+  setSendBusy(false);
   $('#sendErr').textContent = '';
-  $('#feeNote').textContent = currentSendChain === 'bitcoin'
-    ? 'Fee is estimated by the network\'s node and paid from your balance on top of the amount; change returns to your own address.'
-    : 'Network fee is estimated live and added on top of the amount.';
-  updateSendAvailability();
+  $('#feeNote').textContent = currentSendChain === 'solana'
+    ? 'Enter a recipient first. Max leaves room for the network fee and rent reserves.'
+    : 'Enter a recipient first. Max subtracts the network fee from your available balance.';
 }
 
-function fillMax() {
-  const bal = session.balances[currentSendChain];
-  if (bal == null) { toast('error', 'Balance unknown', 'Refresh balances first.'); return; }
-  // Leave headroom for fees; a precise max is computed at send time.
-  $('#sendAmount').value = formatUnits(bal, DECIMALS[currentSendChain], DECIMALS[currentSendChain]);
-}
-
-async function onSendSubmit() {
+async function prepareSendForm(max) {
+  const chain = currentSendChain;
   const to = $('#sendTo').value.trim();
-  const amount = $('#sendAmount').value.trim();
+  if (max) {
+    invalidateSend();
+    $('#sendAmount').value = '';
+  }
   const err = $('#sendErr');
   err.textContent = '';
-  if (!to) { err.textContent = 'Enter a recipient address.'; return; }
-  if (!amount || Number(amount) <= 0) { err.textContent = 'Enter an amount greater than zero.'; return; }
+  if (!to) { err.textContent = 'Enter a recipient address.'; $('#sendTo').focus(); return; }
+  const amount = $('#sendAmount').value.trim();
+  if (!max && !amount) { err.textContent = 'Enter an amount greater than zero.'; return; }
 
-  const btn = $('#sendSubmit');
-  btn.disabled = true; btn.textContent = 'Preparing…';
+  if (maxPlan && (maxPlan.to !== to || maxPlan.chain !== chain || maxPlan.amount !== amount)) {
+    invalidateSend();
+    err.textContent = 'The payment changed. Enter an amount or select Max again.';
+    return;
+  }
+  const revision = ++sendRevision;
+  setSendBusy(true);
   try {
-    const prepared = await prepareSend(currentSendChain, to, amount);
-    confirmSend(prepared);
+    const plan = maxPlan || await prepareSend(chain, to, max ? null : amount);
+    if (revision !== sendRevision) return;
+    if (max) {
+      maxPlan = plan;
+      $('#sendAmount').value = plan.amount;
+      $('#feeNote').textContent = plan.feeNote;
+    } else {
+      confirmSend(plan);
+    }
   } catch (e) {
-    err.textContent = e.message || String(e);
+    if (revision === sendRevision) err.textContent = e.message || String(e);
   } finally {
-    btn.disabled = false; btn.textContent = 'Review & send';
+    if (revision === sendRevision) setSendBusy(false);
   }
 }
 
-// --- EVM prepare -----------------------------------------------------------
-
-// The unlock Keys for a wallet's account: the committee shares for an MPC wallet
-// (derived via biometric/password), or the single seed key for a walletcore
-// mnemonic wallet (session.wcKey unlocks its one sealed share). This is the ONLY
-// difference between the two wallet types on the send path.
 // EVM: the core's Address:validate, the EIP-55 rule every EVM signer applies.
 // A mixed-case address with a wrong checksum (a mistyped or altered character)
 // is refused here; an all-lowercase/uppercase one carries no checksum and comes
@@ -1381,8 +1408,7 @@ async function validateSendAddress(chain, to) {
 // Load per-chain block-explorer bases from the Network model (no explorer URLs
 // baked into the client). Call once the wasm session is open.
 async function loadChainMeta() {
-  const ids = { evm: 'evm.1', solana: 'solana.mainnet', bitcoin: 'bitcoin.bitcoin' };
-  for (const [chain, id] of Object.entries(ids)) {
+  for (const [chain, id] of Object.entries(NETWORK)) {
     try {
       const n = await backendRequest('Network', 'GET', { Id: id });
       chainExplorers[chain] = (n.ResolvedBlockExplorer || '').replace(/\/+$/, '');
@@ -1402,54 +1428,103 @@ async function signingKeys(wallet) {
     .map(k => ({ Type: 'Password', Id: k.Id, Key: session.wcKey }));
 }
 
-// Send: libwallet builds, signs, and broadcasts via Account:signAndSendTransaction
-// — the browser only supplies recipient + amount and the wallet's unlock Keys. No
-// client-side chain RPC: nonce/gas/EIP-1559 fees (EVM), blockhash (Solana), and
-// UTXO discovery (Bitcoin) all happen in Rust. Agnostic to committee vs.
-// walletcore. Preview is a best-effort Transaction:simulate.
-async function prepareSend(chain, to, amount) {
-  const addrCheck = await validateSendAddress(chain, to);
+// Rust does all chain I/O. A null requested amount asks its planner for Max.
+// Keep the reviewed inputs and outputs (including any change) for both the
+// software and device paths. Bitcoin amounts in this API are JSON numbers.
+async function planBitcoin(acct, to, requested) {
+  const plan = await backendRequest('Account:prepareTransaction', 'POST', {
+    Id: acct.id, Network: NETWORK.bitcoin,
+    Transaction: { To: to, Amount: requested?.toString() ?? 'max' },
+  });
+  const tx = plan.Transaction;
+  const payees = tx.Outputs.filter(o => !o.change);
+  if (!Number.isSafeInteger(plan.Total) || !Number.isSafeInteger(plan.Amount) || !Number.isSafeInteger(plan.Fee)
+      || !tx.UTXOs.length || tx.Fee !== plan.Fee || payees.length !== 1
+      || payees[0].address !== to || payees[0].amount !== plan.Amount) {
+    throw new Error('Could not verify the Bitcoin payment and fee.');
+  }
+  return { tx, base: BigInt(plan.Amount), fee: BigInt(plan.Fee) };
+}
+
+// The native EVM preview reports the transfer in ETH and the fee cap in
+// wei. Solana reports both in lamports. The account signer sends a plain
+// SOL transfer, so preview it without a priority fee.
+async function planTransfer(chain, acct, to, requested) {
+  const decimals = DECIMALS[chain];
+  const evm = chain === 'evm';
+  const sim = await backendRequest('Transaction:simulate', 'POST', {
+    Network: NETWORK[chain],
+    Transaction: {
+      type: 'transfer', from: acct.id, to, asset: 'NATIVE',
+      amount: { v: requested?.toString() ?? 'MAX', e: decimals },
+      ...(evm ? { format: 'eip1559' } : { priorityLevel: 'none' }),
+    },
+  });
+  if (sim.willRevert) throw new Error(sim.revertReason || 'The transfer would fail.');
+  const digits = v => typeof v === 'string' && /^\d+$/.test(v);
+  if (sim.willRevert !== false || sim.chain !== chain || sim.decodedMethod !== 'native_transfer'
+      || sim.decodedArgs?.to !== to || typeof sim.decodedArgs.amount !== 'string'
+      || sim.fee?.e !== decimals || !digits(sim.fee.v)) {
+    throw new Error('Could not verify the payment and network fee.');
+  }
+  const base = toBaseUnits(sim.decodedArgs.amount, evm ? decimals : 0);
+  const fee = BigInt(sim.fee.v);
+  const tx = { to, value: base.toString() };
+  if (evm) {
+    const { gasLimit: gas, gasPrice: maxFeePerGas, maxPriorityFeePerGas } = sim;
+    if (!Number.isSafeInteger(gas) || gas < 21000 || !digits(maxFeePerGas) || !digits(maxPriorityFeePerGas)
+        || BigInt(maxPriorityFeePerGas) > BigInt(maxFeePerGas) || fee !== BigInt(gas) * BigInt(maxFeePerGas)) {
+      throw new Error('Could not verify the gas limit and fee cap.');
+    }
+    Object.assign(tx, { gas, maxFeePerGas, maxPriorityFeePerGas });
+  }
+  return { tx, base, fee, warnings: sim.warnings };
+}
+
+async function prepareSend(chain, to, input) {
   const acct = session.accounts?.[chain];
   if (!acct) throw new Error(session.hw ? `Add a ${CHAIN_META[chain].name} account from your device first (Hardware tab).` : `No account for ${chain}.`);
-  const base = toBaseUnits(amount, DECIMALS[chain]);
-  const mpcTx = chain === 'bitcoin'
-    ? { To: to, Amount: Number(base) }
-    : { to, value: base.toString() };
-
+  const decimals = DECIMALS[chain];
+  const requested = input === null ? null : toBaseUnits(input, decimals);
+  if (requested === 0n) throw new Error('Enter an amount greater than zero.');
+  const addrCheck = await validateSendAddress(chain, to);
+  const { tx, base, fee, warnings } = chain === 'bitcoin'
+    ? await planBitcoin(acct, to, requested)
+    : await planTransfer(chain, acct, to, requested);
+  if (base <= 0n || fee <= 0n || (requested !== null && requested !== base)) {
+    throw new Error('Could not verify the payment and network fee.');
+  }
+  const amount = formatUnits(base, decimals, decimals);
+  const display = n => `${formatUnits(n, decimals, decimals)} ${SYMBOL[chain]}`;
+  const feeLabel = chain === 'evm' ? 'Maximum fee' : 'Network fee';
   const rows = [
     ['Network', CHAIN_META[chain].name],
-    ['Amount', `${amount} ${SYMBOL[chain]}`],
+    ['Amount', display(base)],
     ['To', to], // in full: the row wraps it (WSC 4.20)
-    ['Network fee', 'computed at send'],
+    [feeLabel, display(fee)],
+    [chain === 'evm' ? 'Maximum total' : 'Total', display(base + fee)],
   ];
+  if (chain === 'evm') rows.push(['Gas limit', String(tx.gas)]);
   if (addrCheck?.warning) rows.push(['⚠ Address', 'No checksum (all lower/upper case): a typo cannot be detected. Double-check it.']);
-  // Best-effort preview (revert check + gas estimate). EVM simulates from the
-  // call; Solana/Bitcoin need a built tx so their preview is skipped here.
-  if (chain === 'evm') {
-    try {
-      const sim = await backendRequest('Transaction:simulate', 'POST', {
-        Id: acct.id,
-        Transaction: { type: 'evm', to, from: acct.address, value: base.toString() },
-      });
-      if (sim.willRevert) rows.push(['⚠ Warning', sim.revertReason || 'transaction may revert']);
-      if (sim.gasEstimate) rows.push(['Gas estimate', String(sim.gasEstimate)]);
-    } catch { /* preview is best-effort */ }
+  for (const w of warnings || []) {
+    if (w.code === 'recipient_is_contract' || w.code === 'recipient_new_account') rows.push(['⚠ Recipient', w.message]);
   }
 
+  const request = { Id: acct.id, Network: NETWORK[chain], Transaction: tx };
   return {
     chain, to, amount, rows, hw: !!session.hw,
+    feeNote: `${feeLabel} ${display(fee)}.` + (chain === 'solana' ? ' Max also leaves rent reserves.' : ''),
     broadcast: async () => {
+      if (session.accounts?.[chain] !== acct) throw new Error('The account changed. Review the payment again.');
       if (session.hw) {
-        const id = await hwSignAndSend(acct, to, base);
+        const id = await hwSignAndSend(acct, request);
         return { id, url: explorerUrl(chain, id) };
       }
       // Runs in the confirm-modal click so any committee biometric inside
       // signingKeys has transient activation.
       const wallet = chain === 'solana' ? backend.walletEd : backend.wallet;
       const keys = await signingKeys(wallet);
-      const r = await backendRequest('Account:signAndSendTransaction', 'POST', {
-        Id: acct.id, Transaction: mpcTx, Keys: keys,
-      });
+      const r = await backendRequest('Account:signAndSendTransaction', 'POST', { ...request, Keys: keys });
       const id = r.hash ?? r.txid ?? r.signature ?? r.Hash ?? r.Txid ?? r.Signature;
       return { id, url: explorerUrl(chain, id) };
     },
@@ -1481,10 +1556,11 @@ function confirmSend(p) {
   const recipientBox = (color, title, body) =>
     `<div class="panel" style="padding:12px 16px;border:2px solid ${color};color:var(--text)">
        <div style="font-weight:700;color:${color}">${title}</div><div style="margin-top:4px">${body}</div></div>`;
-  const recipientReady = (ok) => { const b = $('#confirmBroadcast'); if (b) b.disabled = !ok; };
+  const box = $('#confirmRecipient');
+  const btn = $('#confirmBroadcast');
+  const recipientReady = (ok) => { btn.disabled = !ok; };
   backendRequest('Recipient:check', 'POST', { Address: p.to, Chain: p.chain }).then((r) => {
-    const box = $('#confirmRecipient');
-    if (!box) return;
+    if (!box.isConnected) return;
     if (r.denylisted) {
       box.innerHTML = recipientBox('var(--danger)', 'Known malicious address',
         `This recipient is on the list of known scam addresses${r.denylistLabel ? ` (${esc(r.denylistLabel)})` : ''}. Sending is blocked.`);
@@ -1519,15 +1595,14 @@ function confirmSend(p) {
     }
   }).catch(() => recipientReady(true));
 
-  $('#confirmBroadcast').onclick = async () => {
-    const btn = $('#confirmBroadcast');
+  btn.onclick = async () => {
     const cerr = $('#confirmErr');
     cerr.textContent = '';
     btn.disabled = true; btn.textContent = p.hw ? 'Waiting for your device…' : 'Broadcasting…';
     try {
       const { id, url } = await p.broadcast();
       closeModal();
-      $('#sendTo').value = ''; $('#sendAmount').value = '';
+      clearSendForm();
       // `id` is whatever the RPC node returned and `url` is built from it:
       // link only a well-formed tx id on an https explorer, else plain text.
       const txId = String(id ?? '');
@@ -2024,8 +2099,10 @@ function wireStaticEvents() {
 
   // --- Dashboard: send ---
   $('#sendChain').onchange = onSendChainChange;
-  $('#sendMax').onclick = fillMax;
-  $('#sendSubmit').onclick = onSendSubmit;
+  $('#sendTo').oninput = () => invalidateSend();
+  $('#sendAmount').oninput = () => invalidateSend(true);
+  $('#sendMax').onclick = () => prepareSendForm(true);
+  $('#sendSubmit').onclick = () => prepareSendForm(false);
 
   // --- Modal dismiss ---
   $('#modalScrim').addEventListener('click', e => {
@@ -2163,7 +2240,6 @@ async function enterMpcDashboard() {
   session.passphrase = null;    // (nor a BIP-39 passphrase)
   session.mpc = true;           // dashboard is backed by the MPC committee
   session.hw = null;
-  session.balances = {};
   // Always derive: this populates session.mpcAccounts (the Account Ids committee
   // send needs), which the cached record does not carry. Display the freshly
   // derived addresses, never the record's cached copy: localStorage is shared
@@ -2182,32 +2258,15 @@ async function enterMpcDashboard() {
   refreshAllBalances();
 }
 
-// Guard the walletcore-only affordances for an MPC-backed session, and re-enable
-// them for the walletcore path. Committee Send is a later pass, so it is disabled
-// with an inline notice; the mnemonic-reveal control is hidden (no mnemonic);
-// Remove-wallet routes to mpcForget.
+// Only a software wallet has a locally stored secret to reveal.
 function applyMpcGuards() {
   const mpc = !!session.mpc;
-  // --- Send: committee send is wired for every chain via Account:signTransaction ---
-  updateSendAvailability();
   // --- Settings: reveal recovery phrase is walletcore-only ---
   const reveal = $('#revealPhrase');
   if (reveal) {
     reveal.classList.toggle('hidden', mpc || !!session.hw);
     reveal.textContent = session.privkey ? 'Reveal private key' : 'Reveal recovery phrase';
   }
-}
-
-// Enable/disable Send per chain. Committee send now works on every chain
-// (EVM/Solana/Bitcoin) through the chain-agnostic Account:signTransaction, so
-// nothing is blocked in either the MPC or walletcore path. Retained as the one
-// hook that would gate a chain if a future network lacked offline signing.
-function updateSendAvailability() {
-  const blocked = false;
-  const sendBtn = $('#sendSubmit');
-  if (sendBtn) sendBtn.disabled = blocked;
-  const notice = $('#sendMpcNotice');
-  if (notice) notice.classList.toggle('hidden', !blocked);
 }
 
 // Prepare the MPC unlock screen for the stored wallet: password-mode wallets
@@ -2319,7 +2378,8 @@ function mpcForget() {
   session.mnemonic = null;
   session.passphrase = null;
   session.addresses = null;
-  session.balances = {};
+  session.accounts = null;
+  clearSendForm();
   showScreen('onboarding');
   goStep('choose');
 }
@@ -3939,7 +3999,6 @@ async function hwSyncSession() {
   session.passphrase = null;
   session.accounts = accounts;
   session.addresses = Object.fromEntries(Object.entries(accounts).map(([c, a]) => [c, a.address]));
-  session.balances = {};
   await loadChainMeta();
   setConsoleMode(false);   // Accounts / Send / Settings tabs alongside Hardware
   applyMpcGuards();
@@ -3951,10 +4010,10 @@ async function hwSyncSession() {
 
 // Forget the hardware session (nothing is stored; the device is untouched).
 function hwDisconnect() {
+  clearSendForm();
   session.hw = null;
   session.addresses = null;
   session.accounts = null;
-  session.balances = {};
   ledger.accounts = []; ledger.wallet = null;
   hardware.accounts = {}; hardware.wallets = {};
   if (ledger.wired) ledgerRenderAccounts();
@@ -3963,14 +4022,13 @@ function hwDisconnect() {
   goStep('choose');
 }
 
-// Sign `base` units to `to` from a hardware account, broadcast, and return the
+// Sign the reviewed transaction from a hardware account and return the
 // transaction id. This is the same generic route a software wallet uses
 // (minus the Keys): libwallet sees the account is on a hardware wallet and
 // has the device sign. USB devices are driven from inside that call; an
 // air-gapped one makes it emit `airgap:sign` (see airgapSignEvent) and wait.
-async function hwSignAndSend(acct, to, base) {
+async function hwSignAndSend(acct, request) {
   const device = session.hw.device;
-  const tx = acct.type === 'bitcoin' ? { To: to, Amount: Number(base) } : { to, value: base.toString() };
   if (device === 'ledger') {
     await ledgerEnsureApp(LEDGER_APPS[acct.type]);
     toast('ok', 'Review the transaction on your Ledger');
@@ -3978,7 +4036,7 @@ async function hwSignAndSend(acct, to, base) {
     toast('ok', 'Review the transaction on your CatCard');
   }
   const p = HW_PROFILES[device];
-  const params = { Id: acct.id, Transaction: tx };
+  const params = { ...request };
   // Small frames scan reliably from a laptop screen.
   if (!p.usb && !acct.usb) Object.assign(params, { Transport: p.transport, MaxFragmentLen: 120, MaxPartLen: 300 });
   const r = await backendRequest('Account:signAndSendTransaction', 'POST', params);

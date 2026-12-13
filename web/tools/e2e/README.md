@@ -54,11 +54,16 @@ it waiting for the auto-lock timer.
   Node (a KeyTool session of its own) and Node's Ed25519: the keys it holds
   never reach the page.
 - Each scenario runs in its own browser context (empty localStorage).
-- Offline: every request that isn't to the local server is failed through
-  the Fetch domain before it leaves, WebSockets are blocked, and the URLs
-  are listed in the output. The wallet's balance lookups to
-  `rpc.modchain.net` are expected (and blocked); any other request fails the
-  scenario.
+- Chrome intercepts all external requests before they leave. The send checks
+  answer selected `rpc.modchain.net` calls locally, including broadcasts.
+  Other RPC requests and WebSockets are blocked. Any unexpected target fails
+  the scenario.
+- In `wallet` and `solkey`, the browser asks the real WASM planner for Max
+  after entering a recipient. The checks compare the amount, fee and total
+  against the signed bytes intercepted by the test node. Ethereum reserves
+  the gas limit times the fee cap, Bitcoin spends the selected coins less
+  the mining fee, and Solana leaves the signature fee and rent reserves.
+  The checks also cover a changed recipient and an insufficient balance.
 - In every scenario: no CSP violation (a `securitypolicyviolation` listener
   injected before the page's scripts, plus Chrome's own console reports), no
   uncaught exception.
