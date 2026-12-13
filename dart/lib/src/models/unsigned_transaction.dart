@@ -160,13 +160,19 @@ class UnsignedTransaction {
   /// different greedy-selection outcome can make signAndSend
   /// reject the broadcast with insufficient-funds.
   ///
-  /// Bitcoin-family only — for EVM / Solana max-sends just call
-  /// the regular constructor; the fee math there isn't subject to
-  /// the same race.
+  /// Supply the same account, recipient and network used for the
+  /// quote. The result identifies the Bitcoin family, and the caller
+  /// selects the particular chain.
   ///
   /// ```dart
-  /// final m = await client.transactions.maxSendable(asset: 'bitcoin.litecoin.NATIVE');
-  /// final tx = UnsignedTransaction.maxSend(m, to: recipient);
+  /// const network = 'bitcoin.litecoin';
+  /// final m = await client.transactions.maxSendable(
+  ///   from: accountId, to: recipient, asset: '$network.NATIVE',
+  /// );
+  /// if (m.max.isZero) return;
+  /// final tx = UnsignedTransaction.maxSend(
+  ///   m, from: accountId, to: recipient, network: network,
+  /// );
   /// await client.transactions.signAndSendSimple(tx, keys: keys);
   /// ```
   factory UnsignedTransaction.maxSend(

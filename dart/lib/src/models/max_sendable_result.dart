@@ -11,28 +11,10 @@ import 'amount.dart';
 /// reservations), [reason] is populated with a human-readable
 /// explanation suitable for showing to the user.
 ///
-/// **Bitcoin-family "send max" workflow**: building a transaction
-/// with `amount = max` requires the build path to use the same
-/// fee rate AND the same UTXO set this calculation used —
-/// otherwise an `estimatesmartfee` drift between the two calls,
-/// or a different greedy-selection outcome, will make the build
-/// reject with insufficient-funds. [bitcoinUtxos] +
-/// [bitcoinFeeRate] carry exactly that pinning. Pass them back
-/// via [UnsignedTransaction.utxos] + [UnsignedTransaction.bitcoinFeeRate]:
-///
-/// ```dart
-/// final m = await client.transactions.maxSendable(asset: 'bitcoin.litecoin.NATIVE');
-/// final tx = UnsignedTransaction(
-///   type: 'bitcoin_transfer',
-///   to: recipient,
-///   amount: m.max,
-///   utxos: m.bitcoinUtxos,
-///   bitcoinFeeRate: m.bitcoinFeeRate,
-/// );
-/// await client.transactions.signAndSendSimple(tx, keys: keys);
-/// ```
-///
-/// Or use the convenience [maxSendTransaction] helper.
+/// For Bitcoin-family sends see `UnsignedTransaction.maxSend`.
+/// Supply the same sender, destination and network when quoting
+/// and sending. The destination affects the size of the output.
+/// The helper carries the selected coins and fee rate into the send.
 class MaxSendableResult {
   /// Which chain this result is for: `evm`, `solana`, or `bitcoin`.
   final String chain;
@@ -66,7 +48,7 @@ class MaxSendableResult {
   /// Bitcoin-only: the sat/vB rate the max calculation used. Pass
   /// back via [UnsignedTransaction.bitcoinFeeRate] to skip a second
   /// `estimatesmartfee` call at build time and pin the fee math.
-  /// Zero on non-bitcoin chains.
+  /// Zero for Zcash (ZIP-317) and non-Bitcoin-family chains.
   final int bitcoinFeeRate;
 
   const MaxSendableResult({

@@ -1,3 +1,12 @@
+## Unreleased
+
+- **History pagination changes.** `transactions.list` applies the sender and network filters and returns 50 rows by default, up to 200 per request. Use the last row's `cursor` as `before` to continue. Backfill resumes incomplete pages and includes imported Bitcoin keys.
+- `Transaction.rawBytes` decodes signed bytes from send and history responses. Check `persistenceWarning` after broadcast. The account methods `signAndSendPreparedWithReceipt` and `signAndSendTransactionWithReceipt` return the ID with any warning. The existing methods still return the ID.
+- `transactions.validateDetailed` exposes warnings and chain-specific validation fields. Web3 approvals preserve wei values, fee caps and nonce zero. The native and ERC-20 transfer factories now support the full signing flow.
+- **Transfer checks.** Network, account and asset conflicts, invalid amounts and malformed Web3 quantities are rejected. Native EVM MAX reserves fees. Hardware Bitcoin requests respect coin control, and Zcash maximums account for ZIP-317.
+- SPL previews include compute limits and prices, recipient amounts and Token-2022 transfer fees. Submit the reviewed `transferFee` for any positive deduction. A changed fee requires another review.
+- Windows x64 is included in the native release workflow. Android developers should stage ABI-specific libraries under `testserver/` as described in the README.
+
 ## 0.5.17
 
 KeyTool, private-key wallets and Wallet Security Framework release.

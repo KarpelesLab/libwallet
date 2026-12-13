@@ -233,21 +233,24 @@ class TransactionApi {
   /// Bitcoin-family chains have no token model; passing a non-native
   /// [asset] on a Bitcoin network returns an error.
   ///
-  /// Pass [to] on Solana native transfers to detect a brand-new
-  /// recipient — when the recipient account doesn't exist yet, the
-  /// returned [max] is reduced so the transfer can fund it to
-  /// rent-exemption. On EVM and Bitcoin [to] is ignored in v1.
+  /// Pass [to] for an accurate quote. Solana checks whether the
+  /// recipient needs a rent reserve. Bitcoin-family plans calculate
+  /// the size of the destination script. EVM estimates with [data]
+  /// use the destination contract.
   ///
-  /// **Bitcoin "send max" requires pinning** the inputs and fee
-  /// rate this call computed against — otherwise the eventual
-  /// `signAndSend` can fail with insufficient-funds (different
-  /// `estimatesmartfee` reading, different greedy-selection
-  /// outcome). The result carries `bitcoinUtxos` + `bitcoinFeeRate`
-  /// for that purpose. Easiest path is the convenience constructor:
+  /// On Bitcoin-family networks, keep the same account, network and
+  /// recipient. [UnsignedTransaction.maxSend] pins the quoted inputs
+  /// and fee rate. Zcash uses the ZIP-317 fee instead of a sat/vB rate.
   ///
   /// ```dart
-  /// final m = await client.transactions.maxSendable(asset: 'bitcoin.litecoin.NATIVE');
-  /// final tx = UnsignedTransaction.maxSend(m, to: recipient);
+  /// const network = 'bitcoin.litecoin';
+  /// final m = await client.transactions.maxSendable(
+  ///   from: accountId, to: recipient, asset: '$network.NATIVE',
+  /// );
+  /// if (m.max.isZero) return;
+  /// final tx = UnsignedTransaction.maxSend(
+  ///   m, from: accountId, to: recipient, network: network,
+  /// );
   /// await client.transactions.signAndSendSimple(tx, keys: keys);
   /// ```
   ///
@@ -272,12 +275,10 @@ class TransactionApi {
   /// 21000 EOA-transfer default. Pair with [to] (the contract
   /// address — usually the swap router).
   ///
-  /// **Better than computing max upfront: pass [Amount.max] as
-  /// `Transaction.amount` directly.** libwallet's build path resolves
-  /// it at signAndSend time using the actual tx contents, so there's
-  /// no race between `maxSendable` and the broadcast. Use this
-  /// `maxSendable` call only for previews where the user needs to see
-  /// the number before committing to build the tx.
+  /// [Amount.max] requests a new calculation at signing time for
+  /// supported native EVM, SOL and TRX transfers. The result may
+  /// differ from a preview if balances or fees have changed. Use a
+  /// fixed amount to sign the precise payment the user approved.
   Future<MaxSendableResult> maxSendable({
     String? from,
     String? to,
