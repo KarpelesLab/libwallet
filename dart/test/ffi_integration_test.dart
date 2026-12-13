@@ -1023,6 +1023,140 @@ void main() {
     });
   });
 
+  test('EVM transfer factories sign and round-trip native and token bytes',
+      () async {
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(() => server.close(force: true));
+    final submitted = <String>[];
+    final estimates = <Map<String, dynamic>>[];
+    server.listen((request) async {
+      final body = jsonDecode(await utf8.decoder.bind(request).join());
+      final params = body['params'] as List;
+      final Object result;
+      switch (body['method']) {
+        case 'eth_getTransactionCount':
+          result = '0x${submitted.length}';
+        case 'eth_gasPrice':
+          result = '0x1';
+        case 'eth_estimateGas':
+          estimates.add(params.single as Map<String, dynamic>);
+          result = '0xfde8';
+        case 'eth_sendRawTransaction':
+          submitted.add(params.single as String);
+          result = '0x${submitted.length.toString().padLeft(64, '0')}';
+        default:
+          fail('Unexpected RPC method ${body['method']}');
+      }
+      request.response.headers.contentType = ContentType.json;
+      request.response.write(jsonEncode({
+        'jsonrpc': '2.0',
+        'id': body['id'],
+        'result': result,
+      }));
+      await request.response.close();
+    });
+
+    final network = await client.networks.create(
+      type: 'evm',
+      chainId: '31337',
+      name: 'Local test chain',
+      currencySymbol: 'ETH',
+      rpc: 'http://127.0.0.1:${server.port}',
+      testNet: true,
+    );
+    addTearDown(() => client.networks.delete(network.id));
+    const contract = '0x1111111111111111111111111111111111111111';
+    const recipient = '0x2222222222222222222222222222222222222222';
+    final token = await client.tokens.create(
+      name: 'Mock USD',
+      symbol: 'MUSD',
+      address: contract,
+      decimals: 6,
+      type: 'erc20',
+      network: network.id,
+    );
+    addTearDown(() => client.tokens.delete(token.id));
+
+    const passwords = ['test password-1', 'test password-2', 'test password-3'];
+    late Wallet wallet;
+    await for (final event in client.wallets.create(
+      name: 'Test payments',
+      keys: passwords.map(KeyDescription.password).toList(),
+    )) {
+      if (event case Complete(:final value)) wallet = value;
+    }
+    addTearDown(() => client.wallets.delete(wallet.id));
+    final account = await client.accounts.create(
+      name: 'Local sender',
+      wallet: wallet.id,
+      type: 'ethereum',
+      index: 0,
+    );
+    addTearDown(() => client.accounts.delete(account.id));
+    addTearDown(() => client.transactions.delete(network: network.id));
+    final keys = [
+      for (var i = 0; i < passwords.length; i++)
+        SigningKey(id: wallet.keys[i].id, key: passwords[i], type: 'Password'),
+    ];
+
+    Future<Transaction> send(UnsignedTransaction tx) async {
+      final result = await client.transactions.validateDetailed(tx);
+      expect(result.valid, isTrue);
+      expect(result.type, tx.type);
+      final sent = await client.transactions.signAndSendSimple(tx, keys: keys);
+      expect(sent.persistenceWarning, isNull);
+      expect(sent.rawEncoding, 'hex');
+      expect(sent.raw, submitted.last);
+      expect(sent.hash, '0x${submitted.length.toString().padLeft(64, '0')}');
+      final stored = await client.transactions.get(sent.id);
+      expect(stored.rawEncoding, 'base64');
+      expect(stored.rawBytes, isNotEmpty);
+      expect(stored.rawBytes, sent.rawBytes);
+      expect(stored.hash, sent.hash);
+      expect(stored.network, network.id);
+      expect(stored.asset, tx.asset);
+      expect(stored.amount!.value, tx.amount!.value);
+      expect(stored.amount!.exp, tx.amount!.exp);
+      return stored;
+    }
+
+    final native = await send(UnsignedTransaction.transfer(
+      from: account.id,
+      to: recipient,
+      amount: Amount(BigInt.from(42), 18),
+      network: network.id,
+    ));
+    expect(native.to, recipient);
+    expect(native.value!.value, BigInt.from(42));
+    expect(estimates.single['value'], '0x2a');
+    // RLP fields for the 20-byte destination, 42 wei and empty calldata.
+    expect(submitted.single, contains('94${recipient.substring(2)}2a80'));
+
+    final transfer = await send(UnsignedTransaction.erc20Transfer(
+      from: account.id,
+      to: recipient,
+      amount: Amount(BigInt.from(1000000), 6),
+      tokenAsset: token.id,
+      network: network.id,
+    ));
+    final data = 'a9059cbb${recipient.substring(2).padLeft(64, '0')}'
+        '${'f4240'.padLeft(64, '0')}';
+    expect(transfer.to, contract);
+    expect(transfer.value!.value, BigInt.zero);
+    expect(transfer.data, '0x$data');
+    expect(estimates.last['to'], contract);
+    expect(estimates.last['data'], '0x$data');
+    // RLP fields for the token contract, zero wei and 68-byte transfer call.
+    expect(submitted.last, contains('94${contract.substring(2)}80b844$data'));
+    expect(submitted, hasLength(2));
+    expect(estimates.map((e) => e['from']), everyElement(account.address));
+    final rows = await client.transactions.list(
+      from: account.id,
+      network: network.id,
+    );
+    expect(rows.map((t) => t.id), unorderedEquals([native.id, transfer.id]));
+  });
+
   // ── WalletConnect v2 ──────────────────────────────────────────────────
 
   group('WalletConnect', () {
