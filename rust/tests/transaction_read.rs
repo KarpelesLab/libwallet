@@ -114,3 +114,57 @@ fn convert_to_fiat_uses_network_native_symbol() {
     assert_eq!(j["fiat_currency"], "USD");
     assert_eq!(j["fiat_quote"]["price"], 3000.0);
 }
+
+#[test]
+fn history_filters_before_limit_and_breaks_timestamp_ties() {
+    use libwallet::models::{account, network};
+
+    let env = env();
+    account::init(&env).unwrap();
+    network::init(&env).unwrap();
+    env.exec(r#"INSERT INTO "Account" ("Id", "Address") VALUES ('acct-alice', '0xAaBb')"#, vec![]).unwrap();
+    let stored = network::network_id_for("evm", "1");
+    network::save(&env, &network::fetch(&env, "evm.1").unwrap().unwrap()).unwrap();
+
+    let timestamp = "2026-01-01T00:00:00.000000001Z";
+    for (id, from, network, asset, created) in [
+        ("z", "0xother", "evm.1", "NATIVE", timestamp),
+        ("y", "0xaabb", "evm.10", "NATIVE", timestamp),
+        ("x", "0xaabb", "", "evm.10.NATIVE", timestamp),
+        ("c", "0xaabb", "", "evm.1.NATIVE", timestamp),
+        ("b", "0xaabb", stored.as_str(), "NATIVE", timestamp),
+        ("a", "acct-alice", "evm.1", "NATIVE", timestamp),
+        ("u", "0xaabb", "evm.1", "NATIVE", ""),
+    ] {
+        tx::persist(&env, &tx::Transaction {
+            id: id.into(), from: from.into(), network: network.into(), asset: asset.into(),
+            created: created.into(), ..Default::default()
+        }).unwrap();
+    }
+    let mut before = None;
+    for (i, id) in ["c", "b", "a", "u"].iter().enumerate() {
+        let chain = if i % 2 == 0 { "evm.1" } else { &stored };
+        let rows = tx::list_page(&env, Some("acct-alice"), Some(chain), before, 1).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(&rows[0].id, id);
+        before = Some(tx::parse_cursor(&format!("{}|{id}", rows[0].created)).unwrap());
+    }
+    assert!(tx::list_page(&env, None, None, before, 1).unwrap().is_empty());
+    let cutoff = tx::parse_cursor("2026-01-01T09:00:00+09:00").unwrap();
+    assert_eq!(tx::list_page(&env, None, None, Some(cutoff), 50).unwrap().len(), 1);
+    assert!(tx::parse_cursor("not-a-time").is_err());
+    assert!(tx::parse_cursor("2026-01-01T00:00:00Z|").is_err());
+    assert!(tx::list_page(&env, None, Some("unknown"), None, 1).unwrap().is_empty());
+    assert!(tx::list_page(&env, Some("unknown"), None, None, 1).unwrap().is_empty());
+    tx::clear(&env, Some("acct-alice"), Some("evm.1")).unwrap();
+    assert_eq!(tx::list(&env).unwrap().len(), 3);
+}
+
+#[test]
+fn history_caps_page_size() {
+    let env = env();
+    for n in 0..205 {
+        tx::persist(&env, &tx::Transaction { id: format!("tx-{n}"), ..Default::default() }).unwrap();
+    }
+    assert_eq!(tx::list_page(&env, None, None, None, u64::MAX).unwrap().len(), 200);
+}

@@ -2,8 +2,7 @@
 //!
 //! Read surface: fetch/list of stored transactions. Lowercase JSON keys with
 //! omitempty; Fee/Amount/Value are Amount JSON; Raw is a BLOB emitted as a
-//! base64 string (matching Go's []byte JSON). Building/signing/broadcast
-//! (Validate, signAndSend) is deferred to the tx pass (POST 501).
+//! base64 string (matching Go's []byte JSON).
 
 use base64::Engine;
 use serde::{Deserialize, Serialize};
@@ -114,7 +113,8 @@ impl Transaction {
 }
 
 pub fn init(env: &Env) -> Result<()> {
-    env.ensure_table(TABLE_DDL)
+    env.ensure_table(TABLE_DDL)?;
+    env.ensure_table(r#"CREATE TABLE IF NOT EXISTS "HistoryCursor" ("Chain" text, "Address" text, "Cursor" text, PRIMARY KEY ("Chain", "Address"));"#)
 }
 
 pub fn fetch(env: &Env, id: &str) -> Result<Option<Transaction>> {
@@ -124,9 +124,104 @@ pub fn fetch(env: &Env, id: &str) -> Result<Option<Transaction>> {
 }
 
 pub fn list(env: &Env) -> Result<Vec<Transaction>> {
-    let sql = format!(r#"SELECT {COLS} FROM "Transaction" ORDER BY "Created" DESC"#);
+    let sql = format!(r#"SELECT {COLS} FROM "Transaction" ORDER BY "Created" DESC, "Id" DESC"#);
     let rows = env.query(&sql, Vec::new())?;
     Ok(rows.iter().map(|r| row_to_tx(r)).collect())
+}
+
+/// Accept an RFC3339 cutoff for compatibility or the opaque cursor returned by
+/// Transaction GET. Empty timestamps occur on rows without a block time.
+pub fn parse_cursor(s: &str) -> std::result::Result<(String, Option<String>), &'static str> {
+    let (created, id) = match s.split_once('|') {
+        Some((_, "")) => return Err("empty transaction cursor id"),
+        Some((created, id)) => (created, Some(id.to_owned())),
+        None => (s, None),
+    };
+    if created.is_empty() && id.is_some() {
+        return Ok((String::new(), id));
+    }
+    let ts = chrono::DateTime::parse_from_rfc3339(created).map_err(|_| "invalid transaction cursor")?;
+    // Preserve the stored spelling for composite cursors on older rows.
+    let cutoff = if id.is_some() { created.to_owned() }
+        else { ts.to_utc().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true) };
+    Ok((cutoff, id))
+}
+
+/// Match the network's stored id and its ephemeral key. Older sends sometimes
+/// stored an empty network; only include these when the asset names the chain.
+pub(crate) fn network_condition(net: &super::network::Network, args: &mut Vec<SqlValue>) -> String {
+    let n = args.len() + 1;
+    let id = super::network::network_id_for(&net.kind, &net.chain_id);
+    let key = net.key_prefix();
+    args.push(SqlValue::Text(key.clone()));
+    args.push(SqlValue::Text(id));
+    args.push(SqlValue::Text(if net.id.is_empty() { key.clone() } else { net.id.clone() }));
+    args.push(SqlValue::Text(format!("{key}.")));
+    format!(
+        r#"("Network" IN (?{n}, ?{}, ?{}) OR ("Network" = '' AND substr("Asset", 1, length(?{})) = ?{}))"#,
+        n + 1, n + 2, n + 3, n + 3
+    )
+}
+
+fn filters(env: &Env, from: Option<&str>, network: Option<&str>) -> (Vec<String>, Vec<SqlValue>) {
+    let mut conds = Vec::new();
+    let mut args = Vec::new();
+    if let Some(from) = from {
+        // An unknown id/address must still match literally (e.g. after the
+        // account has been deleted). Only hex addresses are case-insensitive.
+        let account = super::account::find(env, from).ok().flatten();
+        let id = account.as_ref().map(|a| a.id.as_str()).filter(|s| !s.is_empty()).unwrap_or(from);
+        let address = account.as_ref().map(|a| a.address.as_str()).filter(|s| !s.is_empty()).unwrap_or(from);
+        args.push(SqlValue::Text(id.to_owned()));
+        if address.starts_with("0x") {
+            conds.push(r#"("From" = ?1 OR lower("From") = ?2)"#.to_owned());
+            args.push(SqlValue::Text(address.to_ascii_lowercase()));
+        } else {
+            conds.push(r#"("From" = ?1 OR "From" = ?2)"#.to_owned());
+            args.push(SqlValue::Text(address.to_owned()));
+        }
+    }
+    if let Some(network) = network {
+        if let Some(net) = super::network::fetch(env, network).ok().flatten() {
+            conds.push(network_condition(&net, &mut args));
+        } else {
+            args.push(SqlValue::Text(network.to_owned()));
+            conds.push(format!(r#""Network" = ?{}"#, args.len()));
+        }
+    }
+    (conds, args)
+}
+
+fn where_clause(conds: &[String]) -> String {
+    if conds.is_empty() { String::new() } else { format!(" WHERE {}", conds.join(" AND ")) }
+}
+
+/// List up to 200 transactions, continuing strictly after the previous
+/// (timestamp, id) pair in descending order. SQL filters run before LIMIT.
+pub fn list_page(
+    env: &Env,
+    from: Option<&str>,
+    network: Option<&str>,
+    before: Option<(String, Option<String>)>,
+    limit: u64,
+) -> Result<Vec<Transaction>> {
+    let (mut conds, mut args) = filters(env, from, network);
+    if let Some((created, id)) = before {
+        args.push(SqlValue::Text(created));
+        let n = args.len();
+        if let Some(id) = id {
+            args.push(SqlValue::Text(id));
+            conds.push(format!(r#"("Created" < ?{n} OR ("Created" = ?{n} AND "Id" < ?{}))"#, n + 1));
+        } else {
+            conds.push(format!(r#""Created" < ?{n}"#));
+        }
+    }
+    args.push(SqlValue::Int(limit.min(200) as i64));
+    let sql = format!(
+        r#"SELECT {COLS} FROM "Transaction"{} ORDER BY "Created" DESC, "Id" DESC LIMIT ?{}"#,
+        where_clause(&conds), args.len()
+    );
+    Ok(env.query(&sql, args)?.iter().map(|r| row_to_tx(r)).collect())
 }
 
 /// Insert (or replace) a transaction row after signing/broadcast. `Amount`
@@ -169,7 +264,10 @@ pub fn persist(env: &Env, tx: &Transaction) -> Result<()> {
 /// `psql.ForceDelete[Transaction]{"Id": id}`). No error when the row is
 /// already absent — the caller fetches first and 404s on a miss.
 pub fn delete_one(env: &Env, id: &str) -> Result<()> {
-    env.exec(r#"DELETE FROM "Transaction" WHERE "Id" = ?1"#, vec![SqlValue::Text(id.to_owned())])?;
+    if let Some(tx) = fetch(env, id)? {
+        reset_progress(env, Some(&tx.network))?;
+        env.exec(r#"DELETE FROM "Transaction" WHERE "Id" = ?1"#, vec![SqlValue::Text(id.to_owned())])?;
+    }
     Ok(())
 }
 
@@ -177,22 +275,20 @@ pub fn delete_one(env: &Env, id: &str) -> Result<()> {
 /// optional `From` (account) and `Network` filters exactly like Go's
 /// `psql.ForceDelete` where-clause; with neither, deletes every row.
 pub fn clear(env: &Env, from: Option<&str>, network: Option<&str>) -> Result<()> {
-    let mut sql = String::from(r#"DELETE FROM "Transaction""#);
-    let mut conds: Vec<String> = Vec::new();
-    let mut args: Vec<SqlValue> = Vec::new();
-    if let Some(f) = from {
-        conds.push(format!(r#""From" = ?{}"#, args.len() + 1));
-        args.push(SqlValue::Text(f.to_owned()));
+    let (conds, args) = filters(env, from, network);
+    reset_progress(env, network)?;
+    env.exec(&format!(r#"DELETE FROM "Transaction"{}"#, where_clause(&conds)), args)?;
+    Ok(())
+}
+
+/// A deleted row may touch multiple addresses (including change). Restart
+/// all sweeps on its chain so none of them can resume past the missing row.
+fn reset_progress(env: &Env, network: Option<&str>) -> Result<()> {
+    if let Some(net) = network.and_then(|id| super::network::fetch(env, id).ok().flatten()) {
+        env.exec(r#"DELETE FROM "HistoryCursor" WHERE "Chain" = ?1"#, vec![SqlValue::Text(net.key_prefix())])?;
+    } else {
+        env.exec(r#"DELETE FROM "HistoryCursor""#, Vec::new())?;
     }
-    if let Some(n) = network {
-        conds.push(format!(r#""Network" = ?{}"#, args.len() + 1));
-        args.push(SqlValue::Text(n.to_owned()));
-    }
-    if !conds.is_empty() {
-        sql.push_str(" WHERE ");
-        sql.push_str(&conds.join(" AND "));
-    }
-    env.exec(&sql, args)?;
     Ok(())
 }
 
