@@ -107,6 +107,7 @@ fn mock_node() -> (String, Arc<Mutex<Vec<Value>>>) {
                 log.lock().unwrap().push(body.clone());
                 let result = match body["method"].as_str().unwrap_or("") {
                     "eth_getTransactionCount" => json!("0x5"),
+                    "eth_getBalance" => json!("0xde0b6b3a7640000"), // 1 ETH
                     "eth_gasPrice" => json!("0x4a817c800"),
                     "eth_estimateGas" => json!("0xfde8"),
                     "eth_sendRawTransaction" => json!("0xdeadbeef"),
@@ -155,13 +156,161 @@ fn calls(log: &Arc<Mutex<Vec<Value>>>, method: &str) -> Vec<Value> {
 const TOKEN: &str = "0x00000000000000000000000000000000000000aa";
 const TO: &str = "0x000000000000000000000000000000000000dead";
 
-fn register_token(h: usize) {
+fn register_token(h: usize) -> String {
     let t = request(
         h,
         &json!({"path":"Token","verb":"POST","params":{
             "Name":"Test USD","Symbol":"TUSD","Address":TOKEN,"Decimals":6,"Type":"erc20","Network":"evm.1"}}),
     );
     assert_eq!(t["result"], "success", "{t}");
+    t["data"]["Id"].as_str().unwrap().to_owned()
+}
+
+#[test]
+fn wrong_network_assets_never_reach_the_node() {
+    let h = new_env();
+    let (from, keys) = account(h, "secp256k1", "ethereum");
+    let token_id = register_token(h);
+    let (rpc, log) = mock_node();
+    let base = json!({"type":"transfer","from":from,"to":TO,"amount":{"v":"1234","e":6},
+        "network":"evm.1","asset":"evm.1.NATIVE","RPC":rpc,"Keys":keys});
+    for extra in [
+        json!({"asset":"evm.137.NATIVE"}),
+        json!({"asset":format!("evm.137.{TOKEN}")}),
+        json!({"asset":token_id,"network":"evm.137"}),
+        json!({"Network":"evm.137"}),
+        json!({"chainId":137}),
+        json!({"network":"solana.mainnet","asset":"solana.mainnet.NATIVE"}),
+        json!({"asset":"solana.mainnet.NATIVE","type":"evm"}),
+        json!({"asset":123}),
+    ] {
+        let mut p = base.clone();
+        p.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        for path in ["Transaction:validate", "Transaction:simulate", "Transaction:signAndSend"] {
+            let r = request(h, &json!({"path":path,"params":p}));
+            assert_eq!(r["code"], 400, "{path} {extra}: {r}");
+        }
+    }
+    assert!(log.lock().unwrap().is_empty());
+
+    // A change of the current network between preview and send cannot
+    // redirect an asset whose canonical key names Ethereum.
+    let mut p = base;
+    p.as_object_mut().unwrap().remove("network");
+    let sim = request(h, &json!({"path":"Transaction:simulate","params":p}));
+    assert_eq!(sim["result"], "success", "{sim}");
+    let switched = request(h, &json!({"path":"Network:setCurrent","params":{"Id":"evm.137"}}));
+    assert_eq!(switched["result"], "success", "{switched}");
+    let r = request(h, &json!({"path":"Transaction:signAndSend","params":p}));
+    assert_eq!(r["code"], 400, "{r}");
+    assert!(calls(&log, "eth_sendRawTransaction").is_empty());
+    LibwalletDestroy(h);
+}
+
+#[test]
+fn account_estimate_signature_and_history_agree_on_access_list() {
+    let h = new_env();
+    let (_, keys) = account(h, "secp256k1", "ethereum");
+    let (rpc, log) = mock_node();
+    let id = request(h, &json!({"path":"Account","verb":"GET"}))["data"][0]["Id"].clone();
+    let list = json!([{"address":"0x0000000000000000000000000000000000000001","storageKeys":[]}]);
+    let sent = request(h, &json!({"path":"Account:signAndSendTransaction","verb":"POST","params":{
+        "Id":id,"Keys":keys,"RPC":rpc,"Network":"evm.1",
+        "Transaction":{"to":TO,"nonce":0,"value":1234,"gasPrice":"5000000000","accessList":list}
+    }}));
+    assert_eq!(sent["result"], "success", "{sent}");
+    let estimate = &calls(&log, "eth_estimateGas")[0]["params"][0];
+    assert_eq!(estimate["accessList"], list);
+    assert_eq!(estimate["value"], "0x4d2");
+    let signed = outscript::evmtx::EvmTx::from_bytes(&hex_decode(sent["data"]["raw"].as_str().unwrap())).unwrap();
+    assert_eq!(signed.tx_type, outscript::evmtx::EvmTxType::Eip2930);
+    assert_eq!(signed.access_list.len(), 1);
+    assert_eq!(signed.value.to_string(), "1234");
+    let rows = request(h, &json!({"path":"Transaction","verb":"GET"}));
+    assert_eq!(rows["data"][0]["format"], "eip2930");
+    LibwalletDestroy(h);
+}
+
+#[test]
+fn evm_max_reserves_the_signed_fee_and_preserves_nonce_zero() {
+    let h = new_env();
+    let (from, keys) = account(h, "secp256k1", "ethereum");
+    let (rpc, log) = mock_node();
+    let id = request(h, &json!({"path":"Account","verb":"GET"}))["data"][0]["Id"].clone();
+    let mut tx = json!({"type":"transfer","from":id,"to":TO,"network":"evm.1","asset":"evm.1.NATIVE",
+        "amount":{"v":"MAX","e":18},"nonce":0,"RPC":rpc});
+    let sim = request(h, &json!({"path":"Transaction:simulate","params":tx}));
+    assert_eq!(sim["data"]["decodedArgs"]["amount"], "0.998700000000000000", "{sim}");
+    assert_eq!(sim["data"]["fee"]["v"], "1300000000000000");
+    assert!(calls(&log, "eth_estimateGas").iter().all(|c| c["params"][0]["from"] == from));
+    tx["Keys"] = keys;
+    let sent = request(h, &json!({"path":"Transaction:signAndSend","params":tx}));
+    assert_eq!(sent["result"], "success", "{sent}");
+    let signed = outscript::evmtx::EvmTx::from_bytes(&hex_decode(sent["data"]["raw"].as_str().unwrap())).unwrap();
+    assert_eq!(signed.nonce, 0);
+    assert_eq!(signed.gas, 65000);
+    assert_eq!(signed.value.to_string(), "998700000000000000");
+    assert_eq!(sent["data"]["amount"]["v"], signed.value.to_string());
+    let row = request(h, &json!({"path":format!("Transaction/{}", sent["data"]["id"].as_str().unwrap())}));
+    assert_eq!(row["data"]["amount"], sent["data"]["amount"], "{row}");
+    assert!(calls(&log, "eth_getTransactionCount").is_empty());
+    assert_eq!(calls(&log, "eth_getBalance").len(), 2);
+
+    // Pinned EIP-1559 gas and fee cap determine the maximum debit.
+    tx["gas"] = json!(21000);
+    tx["maxFeePerGas"] = json!("30000000000");
+    tx["maxPriorityFeePerGas"] = json!("1000000000");
+    let sent = request(h, &json!({"path":"Transaction:signAndSend","params":tx}));
+    assert_eq!(sent["data"]["amount"]["v"], "999370000000000000", "{sent}");
+    assert_eq!(sent["data"]["format"], "eip1559");
+    tx["maxFeePerGas"] = json!("1000000000000000000");
+    let refused = request(h, &json!({"path":"Transaction:signAndSend","params":tx}));
+    assert_eq!(refused["code"], 400, "{refused}");
+    assert_eq!(calls(&log, "eth_sendRawTransaction").len(), 2);
+    LibwalletDestroy(h);
+}
+
+#[test]
+fn invalid_transfers_are_not_signed_as_zero() {
+    let h = new_env();
+    let (from, keys) = account(h, "secp256k1", "ethereum");
+    let (rpc, log) = mock_node();
+    let mut tx = json!({"type":"transfer","from":from,"to":TO,"asset":"evm.1.NATIVE","RPC":rpc,"Keys":keys});
+    for amount in [Value::Null, json!({"v":"-1"}), json!({"v":"00"}), json!({"v":"bad"}), json!({"v":"1","e":19}), json!("1_2"), json!(false)] {
+        tx["amount"] = amount;
+        for path in ["Transaction:validate", "Transaction:signAndSend"] {
+            let r = request(h, &json!({"path":path,"params":tx}));
+            assert_eq!(r["code"], 400, "{path} {}: {r}", tx["amount"]);
+        }
+    }
+    tx["amount"] = json!({"v":"MAX","e":18});
+    tx["value"] = json!("0");
+    assert_eq!(request(h, &json!({"path":"Transaction:signAndSend","params":tx}))["code"], 400);
+    assert!(log.lock().unwrap().is_empty());
+    LibwalletDestroy(h);
+}
+
+#[test]
+fn offline_sol_signs_exact_lamports_or_refuses() {
+    let h = new_env();
+    let (from, keys) = account(h, "ed25519", "solana");
+    let id = request(h, &json!({"path":"Account","verb":"GET"}))["data"][0]["Id"].clone();
+    let sign = |tx: Value| request(h, &json!({"path":"Account:signTransaction","verb":"POST",
+        "params":{"Id":id,"Keys":keys,"Transaction":tx}}));
+    let mut tx = json!({"to":from,"recentBlockhash":"1".repeat(32)});
+    assert_eq!(sign(tx.clone())["code"], 400);
+    for value in [json!("bad"), json!("18446744073709551616"), json!(-1), json!(1.5), json!(0), Value::Null] {
+        tx["value"] = value;
+        assert_eq!(sign(tx.clone())["code"], 400, "{tx}");
+    }
+    for value in [json!(1234), json!("1234")] {
+        tx["value"] = value;
+        let r = sign(tx.clone());
+        assert_eq!(r["result"], "success", "{r}");
+        let raw = bs58::decode(r["data"]["raw"].as_str().unwrap()).into_vec().unwrap();
+        assert_eq!(raw[raw.len()-8..], 1234u64.to_le_bytes());
+    }
+    LibwalletDestroy(h);
 }
 
 // A `transfer` of an ERC-20 asset is a transfer() on the token contract with
@@ -196,6 +345,13 @@ fn evm_transfer_of_erc20_asset_sends_the_token() {
     assert_eq!(last["to"].as_str().unwrap().to_lowercase(), TOKEN);
     assert_eq!(last["data"], calldata);
     assert_eq!(last["value"], "0x0");
+    // The Dart erc20Transfer factory supplies the same fields with this
+    // explicit type and leaves calldata construction to the backend.
+    p["type"] = json!("erc20_transfer");
+    let sent = request(h, &json!({"path":"Transaction:signAndSend","params":p}));
+    assert_eq!(sent["result"], "success", "{sent}");
+    assert_eq!(sent["data"]["data"], calldata);
+    assert_eq!(sent["data"]["to"].as_str().unwrap().to_lowercase(), TOKEN);
     LibwalletDestroy(h);
 }
 

@@ -81,67 +81,47 @@ pub fn route(env: &Env, verb: &str, params: &Value) -> ApiResult {
 pub fn validate(env: &Env, params: &Value) -> ApiResult {
     let tx = params.get("Transaction").unwrap_or(params);
     let typ = tx.get("type").and_then(Value::as_str).unwrap_or("");
-    let np = super::simulate::with_tx_network(env, params, tx);
-    let solana = matches!(typ, "transfer" | "solana_transfer" | "solana_spl_transfer")
-        && super::simulate::tx_chain(env, &np, tx)? == "solana";
-    // Amount is an {v,e,f} object or a decimal string; positive when v != "0".
-    let amount_positive = || {
-        tx.get("amount")
-            .map(|a| match a {
-                Value::Object(m) => m.get("v").and_then(|v| v.as_str()).map(|s| s != "0" && !s.is_empty()).unwrap_or(false),
-                Value::String(s) => s != "0" && !s.is_empty(),
-                _ => false,
-            })
-            .unwrap_or(false)
-    };
+    let super::simulate::TxContext { params: np, net, .. } = super::simulate::tx_context(env, params, tx)?;
+    let solana = matches!(typ, "transfer" | "solana_transfer" | "solana_spl_transfer") && net.kind == "solana";
     let s = |k: &str| tx.get(k).and_then(Value::as_str).unwrap_or("");
     match typ {
-        "transfer" => {
-            if !amount_positive() {
-                return Err(ApiError::new(400, "invalid amount"));
-            }
-            // Solana defaults an empty asset to native SOL.
-            if s("asset").is_empty() && !solana {
-                return Err(ApiError::new(400, "asset is required"));
-            }
+        "transfer" if s("asset").is_empty() && !solana => return Err(ApiError::new(400, "asset is required")),
+        "erc20_transfer" | "trc20_transfer" if s("asset").is_empty() => {
+            return Err(ApiError::new(400, format!("asset is required for {typ}")));
         }
-        "solana_transfer" | "solana_spl_transfer" | "tron_transfer" => {
-            if !amount_positive() {
-                return Err(ApiError::new(400, "invalid amount"));
-            }
+        "erc20_transfer" | "trc20_transfer" | "bitcoin_transfer" if s("to").is_empty() => {
+            return Err(ApiError::new(400, format!("recipient (To) is required for {typ}")));
         }
-        "evm" => {} // raw evm tx — no structural requirement
-        "erc20_transfer" => {
-            if !amount_positive() {
-                return Err(ApiError::new(400, "invalid amount"));
-            }
-            if s("asset").is_empty() {
-                return Err(ApiError::new(400, "asset is required for erc20_transfer"));
-            }
-            if s("to").is_empty() {
-                return Err(ApiError::new(400, "recipient (To) is required for erc20_transfer"));
-            }
-        }
-        "trc20_transfer" => {
-            if !amount_positive() {
-                return Err(ApiError::new(400, "invalid amount"));
-            }
-            if s("asset").is_empty() {
-                return Err(ApiError::new(400, "asset is required for trc20_transfer"));
-            }
-            if s("to").is_empty() {
-                return Err(ApiError::new(400, "recipient (To) is required for trc20_transfer"));
-            }
-        }
-        "bitcoin_transfer" => {
-            if !amount_positive() {
-                return Err(ApiError::new(400, "invalid amount"));
-            }
-            if s("to").is_empty() {
-                return Err(ApiError::new(400, "recipient (To) is required for bitcoin_transfer"));
-            }
-        }
+        "evm" | "transfer" | "solana_transfer" | "solana_spl_transfer" | "tron_transfer"
+        | "erc20_transfer" | "trc20_transfer" | "bitcoin_transfer" => {}
         other => return Err(ApiError::new(400, format!("unsupported transaction type {other}"))),
+    }
+    if typ != "evm" {
+        let native = super::solana_build::is_native_asset(s("asset"));
+        if super::simulate::is_max_amount(tx.get("amount")) {
+            if !native || net.kind == "bitcoin" || !matches!(typ, "transfer" | "solana_transfer" | "tron_transfer") || tx.get("value").is_some() {
+                return Err(ApiError::new(400, "MAX requires a supported native transfer"));
+            }
+        } else {
+            // Parse with the signer's rules. For tokens the chain builder
+            // checks the final precision once the token has been resolved.
+            let decimals = net.native_decimals();
+            let amount = if native {
+                amount_bigint(tx.get("amount"), decimals)?
+            } else {
+                super::simulate::amount_parts(tx.get("amount"))?.map(|(v, _)| v)
+            }
+                .filter(|n| n.sign() == num_bigint::Sign::Plus)
+                .ok_or_else(|| ApiError::new(400, "invalid amount"))?;
+            if native && net.kind == "evm" {
+                if amount.bits() > 256 {
+                    return Err(ApiError::new(400, "amount exceeds 256 bits"));
+                }
+                if tx.get("value").is_some() && amount_bigint(tx.get("value"), decimals)?.as_ref() != Some(&amount) {
+                    return Err(ApiError::new(400, "transfer amount and value disagree"));
+                }
+            }
+        }
     }
     if solana {
         return validate_solana(env, &np, tx, typ);
@@ -149,7 +129,7 @@ pub fn validate(env: &Env, params: &Value) -> ApiResult {
     let mut out = serde_json::json!({ "valid": true, "type": typ });
     // EVM recipients: a bad EIP-55 checksum is refused (as every EVM signer
     // would), one written without a checksum comes back with a warning.
-    if matches!(typ, "transfer" | "evm" | "erc20_transfer") && super::simulate::tx_chain(env, &np, tx)? == "evm" {
+    if matches!(typ, "transfer" | "evm" | "erc20_transfer") && net.kind == "evm" {
         // (Only the checksum: a malformed `to` stays the signer's to refuse,
         // as validation is structural.)
         let to = s("to");
@@ -232,40 +212,21 @@ pub fn backfill(env: &Env, params: &Value) -> ApiResult {
 /// transaction (Go `Transaction.SignAndSend`). This ports the EVM path: resolve
 /// the `From` account + network, RPC-backfill nonce/gas/fee where absent, sign
 /// with the account's DKLs shares, broadcast via `eth_sendRawTransaction`, and
-/// save the resulting Transaction row. Solana/Bitcoin are deferred here (use
-/// `Account:signAndSendTransaction`, which covers them fully).
+/// save the resulting Transaction row.
 pub fn sign_and_send(env: &Env, params: &Value) -> ApiResult {
     let tx = params.get("Transaction").unwrap_or(params);
     let typ = tx.get("type").and_then(Value::as_str).unwrap_or("transfer");
 
-    let from = tx
-        .get("from")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| ApiError::new(400, "from is required"))?;
-    let account = crate::models::account::find(env, from)
-        .map_err(ApiError::internal)?
-        .ok_or_else(|| ApiError::new(404, "from account not found"))?;
-
-    // Resolve the network (tx.network, else the current one when it is on the
-    // account's chain, else that chain's default) and its RPC.
-    let net = match tx.get("network").and_then(Value::as_str).filter(|s| !s.is_empty()) {
-        // A Bitcoin-family account: on its own chain (a signer's Litecoin
-        // account on Litecoin), whose node is the one asked about its coins.
-        _ if account.kind == "bitcoin" => {
-            let np = json!({ "Network": tx.get("network").cloned().unwrap_or(Value::Null) });
-            super::bitcoin_network_for(env, &np, &account, None, || super::network_for_kind(env, &json!({}), "bitcoin"))?
-        }
-        Some(n) => crate::models::network::fetch(env, &super::network_ref(env, n))
-            .map_err(ApiError::internal)?
-            .ok_or_else(|| ApiError::new(400, "network not found"))?,
-        None => {
-            let kind = if account.kind == "ethereum" { "evm" } else { account.kind.as_str() };
-            super::network_for_kind(env, &json!({}), kind)?
-        }
-    };
+    if tx.get("from").and_then(Value::as_str).unwrap_or("").is_empty() {
+        return Err(ApiError::new(400, "from is required"));
+    }
+    let super::simulate::TxContext { net, account, .. } = super::simulate::tx_context(env, params, tx)?;
+    let account = account.ok_or_else(|| ApiError::new(404, "from account not found"))?;
     let rpc = match params.get("RPC").and_then(Value::as_str) {
-        Some(u) if !u.is_empty() => u.to_string(),
+        Some(u) if !u.is_empty() => {
+            crate::models::network::validate_rpc_url(u).map_err(|e| ApiError::new(400, e.to_string()))?;
+            u.to_string()
+        }
         _ => net.resolved_rpc().map_err(|e| ApiError::new(400, e.to_string()))?,
     };
 
@@ -276,11 +237,22 @@ pub fn sign_and_send(env: &Env, params: &Value) -> ApiResult {
         return Err(ApiError::new(400, format!("accessList is an EVM field; a {} transaction has none", net.kind)));
     }
 
-    // A hardware wallet's account: the device signs (see handlers/signer.rs).
-    if let Some(protocol) = super::signer::hardware_protocol(env, &account) {
-        if !access_list.is_empty() {
-            return Err(ApiError::new(4200, HARDWARE_ACCESS_LIST_REFUSED));
-        }
+    let hardware = super::signer::hardware_protocol(env, &account);
+    if hardware.is_some() && !access_list.is_empty() {
+        return Err(ApiError::new(4200, HARDWARE_ACCESS_LIST_REFUSED));
+    }
+    // Resolve MAX before choosing a signer. The gas and fee fields used
+    // for the reserve must also be the fields sent to the device or MPC.
+    let mut resolved;
+    let tx = if net.kind == "evm" && super::simulate::is_max_amount(tx.get("amount")) {
+        resolved = tx.clone();
+        resolved["from"] = json!(account.address);
+        crate::rt::block_on(super::simulate::resolve_evm_max(&rpc, &mut resolved, net.native_decimals()))?;
+        &resolved
+    } else {
+        tx
+    };
+    if let Some(protocol) = hardware {
         return sign_and_send_hardware(env, tx, params, &account, &protocol, &net, &rpc);
     }
 
@@ -311,7 +283,7 @@ pub fn sign_and_send(env: &Env, params: &Value) -> ApiResult {
 
     // Backfill nonce / gas / fee from the node when the caller didn't pin them.
     let nonce = match tx.get("nonce").and_then(Value::as_u64) {
-        Some(n) if n > 0 => n,
+        Some(n) => n,
         _ => rpc_hex_u64(&rpc, "eth_getTransactionCount", json!([account.address, "pending"]))?,
     };
 
@@ -387,7 +359,7 @@ pub fn sign_and_send(env: &Env, params: &Value) -> ApiResult {
         raw: base64::engine::general_purpose::STANDARD.encode(&raw),
         hash: hash.clone(),
         url: net.transaction_url(&hash),
-        network: net.id.clone(),
+        network: if net.id.is_empty() { net.key_prefix() } else { net.id.clone() },
         // A token amount is in the token's decimals: kept as the caller sent it.
         amount: match amount_bigint(tx.get("amount"), decimals) {
             Ok(Some(v)) if !is_token => Some(crate::Amount::new_raw(v, decimals)),
@@ -437,12 +409,14 @@ fn sign_and_send_hardware(
             if !call.data.is_empty() {
                 t["data"] = json!(data_hex);
             }
-            // Fee and nonce fields the caller pinned pass through; the rest is
-            // filled from the node, the chain id from the network.
-            for k in ["nonce", "gas", "gasPrice", "maxFeePerGas", "maxPriorityFeePerGas"] {
-                if let Some(v) = tx.get(k).filter(|v| !v.is_null() && v.as_u64() != Some(0)) {
-                    t[k] = v.clone();
-                }
+            // Keep the requested format even when the node offers a
+            // different fee model. A pinned nonce may be zero.
+            crate::rt::block_on(super::simulate::evm_fees(rpc, tx))?.apply(&mut t);
+            if let Some(nonce) = tx.get("nonce").and_then(Value::as_u64) {
+                t["nonce"] = json!(nonce);
+            }
+            if let Some(gas) = tx.get("gas").and_then(Value::as_u64).filter(|g| *g > 0) {
+                t["gas"] = json!(gas);
             }
             to = call.to;
             value = Some(crate::Amount::new_raw(call.value, 0));
@@ -453,7 +427,6 @@ fn sign_and_send_hardware(
             json!({ "message": bs58::encode(&built.message).into_string() })
         }
         "bitcoin" => {
-            refuse_bitcoin_token(tx)?;
             if to.is_empty() {
                 return Err(ApiError::new(400, "recipient (to) is required for bitcoin_transfer"));
             }
@@ -483,7 +456,7 @@ fn sign_and_send_hardware(
             p["Transaction"]["chainId"] = json!(net.chain_id.parse::<u64>().map_err(|_| ApiError::new(400, "non-numeric EVM chain id"))?);
         }
     } else {
-        p["Network"] = json!(net.id);
+        p["Network"] = if net.id.is_empty() { json!(net.key_prefix()) } else { json!(net.id) };
     }
     let out = crate::rt::block_on(super::signer::sign_transaction(env, account, protocol, &p, true))?;
 
@@ -515,7 +488,7 @@ fn sign_and_send_hardware(
         raw: base64::engine::general_purpose::STANDARD.encode(&raw),
         hash: hash.clone(),
         url: net.transaction_url(&hash),
-        network: net.id.clone(),
+        network: if net.id.is_empty() { net.key_prefix() } else { net.id.clone() },
         amount: tx_amount_field(tx.get("amount")),
         value,
         data: data_hex,
@@ -576,7 +549,7 @@ fn sign_and_send_solana(
         raw: base64::engine::general_purpose::STANDARD.encode(&raw),
         hash: hash.clone(),
         url: net.transaction_url(&hash),
-        network: net.id.clone(),
+        network: if net.id.is_empty() { net.key_prefix() } else { net.id.clone() },
         // SPL amounts persist in the token's own base units/decimals; on MAX the
         // resolved concrete lamports (Go rewrites tx.Amount in place) rather
         // than the {"v":"MAX"} sentinel; otherwise the caller's amount verbatim.
@@ -611,7 +584,6 @@ fn sign_and_send_bitcoin(
     net: &crate::models::network::Network,
     rpc: &str,
 ) -> ApiResult {
-    refuse_bitcoin_token(tx)?;
     let to = tx
         .get("to")
         .and_then(Value::as_str)
@@ -664,7 +636,7 @@ fn sign_and_send_bitcoin(
         raw: base64::engine::general_purpose::STANDARD.encode(&raw),
         hash: hash.clone(),
         url: net.transaction_url(&hash),
-        network: net.id.clone(),
+        network: if net.id.is_empty() { net.key_prefix() } else { net.id.clone() },
         amount: tx_amount_field(tx.get("amount")),
         value: None,
         data: String::new(),
@@ -675,16 +647,6 @@ fn sign_and_send_bitcoin(
     };
     crate::models::transaction::persist(env, &record).map_err(ApiError::internal)?;
     Ok(serde_json::to_value(&record).unwrap())
-}
-
-/// Bitcoin-family chains have no tokens: a non-native `asset` is a caller
-/// mistake, refused rather than sent as that many satoshis of the coin.
-fn refuse_bitcoin_token(tx: &Value) -> Result<(), ApiError> {
-    let asset = tx.get("asset").and_then(Value::as_str).unwrap_or("");
-    if !super::solana_build::is_native_asset(asset) {
-        return Err(ApiError::new(400, format!("asset {asset:?} is a token; bitcoin-family chains only support native transfers")));
-    }
-    Ok(())
 }
 
 /// The transfer a Tron `Transaction:signAndSend` describes, and its amount:
@@ -785,7 +747,7 @@ fn sign_and_send_tron(
         raw: base64::engine::general_purpose::STANDARD.encode(&raw),
         hash: hash.clone(),
         url: net.transaction_url(&hash),
-        network: net.id.clone(),
+        network: if net.id.is_empty() { net.key_prefix() } else { net.id.clone() },
         amount: Some(amount),
         value: None,
         data: String::new(),

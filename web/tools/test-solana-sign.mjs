@@ -126,8 +126,16 @@ await test('accepts base58 as well as base64', async () => {
   assert.deepEqual([...messageOf(fromBase64(signed.transaction))], legacy);
 });
 const transfer = { to: '11111111111111111111111111111112', value: '1000', recentBlockhash: '11111111111111111111111111111111' };
-await test('native {to, value, recentBlockhash} still builds', async () => {
-  assert.equal(typeof (await sign(transfer)).raw, 'string');
+await test('native transfer signs exact lamports for strings and numbers', async () => {
+  for (const value of ['1234', 1234, '18446744073709551615']) {
+    const raw = fromBase58((await sign({ ...transfer, value })).raw);
+    assert.equal(Buffer.from(raw).readBigUInt64LE(raw.length - 8), BigInt(value));
+  }
+});
+await test('native transfer refuses missing, malformed or out-of-range lamports', async () => {
+  for (const value of [undefined, null, 'bad', 0, -1, 1.5, '18446744073709551616']) {
+    await refused(sign({ ...transfer, value }), /lamports/);
+  }
 });
 for (const field of ['mint', 'token', 'instructions']) {
   await test(`refuses a transfer carrying ${field}, rather than sending SOL`, () =>

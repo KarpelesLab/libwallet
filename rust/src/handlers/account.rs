@@ -221,12 +221,15 @@ fn evm_request_fields(tx: &Value) -> Result<crate::evm::EvmTxRequest, ApiError> 
         .unwrap_or("0")
         .to_string();
     let req = crate::evm::EvmTxRequest {
-        nonce: tx.get("nonce").and_then(Value::as_u64).unwrap_or(0),
+        nonce: match tx.get("nonce") {
+            None => 0,
+            Some(n) => n.as_u64().ok_or_else(|| ApiError::new(400, "nonce must be an unsigned integer"))?,
+        },
         gas: tx.get("gas").and_then(Value::as_u64).unwrap_or(21000),
         max_fee,
         max_priority: tx.get("maxPriorityFeePerGas").and_then(Value::as_str).unwrap_or("0").to_string(),
         to: tx.get("to").and_then(Value::as_str).unwrap_or("").to_string(),
-        value: tx.get("value").and_then(Value::as_str).unwrap_or("0").to_string(),
+        value: evm_wei(tx.get("value"))?.to_string(),
         data: match tx.get("data").and_then(Value::as_str) {
             Some(h) => decode_hex(h)?,
             None => Vec::new(),
@@ -255,6 +258,18 @@ pub(crate) fn evm_chain_id(v: &Value) -> Result<u64, ApiError> {
         Some(id) if id != 0 => Ok(id),
         _ => Err(ApiError::new(400, format!("Transaction.chainId {v} is not a valid chain id"))),
     }
+}
+
+/// The account-level transaction uses base units. A missing value is
+/// normal for contract calls, but a supplied one must decode exactly.
+fn evm_wei(value: Option<&Value>) -> Result<num_bigint::BigUint, ApiError> {
+    let n = match value {
+        None => return Ok(0u32.into()),
+        Some(Value::Number(n)) => n.as_u64().map(num_bigint::BigUint::from),
+        Some(Value::String(s)) if s.len() <= 78 && s.bytes().all(|b| b.is_ascii_digit()) => s.parse().ok(),
+        _ => None,
+    };
+    n.filter(|n| n.bits() <= 256).ok_or_else(|| ApiError::new(400, "value must be an unsigned integer in wei"))
 }
 
 /// `params` with its `Transaction.chainId` pinned to the EVM network the
@@ -294,6 +309,19 @@ pub(crate) fn evm_pin_chain_id(env: &Env, params: &Value) -> Result<Value, ApiEr
 const SOLANA_SERIALIZED_FIELDS: [&str; 3] = ["transaction", "serializedTransaction", "raw"];
 /// The only fields of the native SOL transfer form.
 const SOLANA_TRANSFER_FIELDS: [&str; 3] = ["to", "value", "recentBlockhash"];
+
+/// Native transfers carry whole lamports. Keep the integer exact for both
+/// JSON numbers and decimal strings, including amounts over JavaScript's
+/// safe integer range sent as strings.
+pub(crate) fn solana_lamports(value: Option<&Value>) -> Result<u64, ApiError> {
+    match value {
+        Some(Value::Number(n)) => n.as_u64(),
+        Some(Value::String(s)) if s.bytes().all(|b| b.is_ascii_digit()) => s.parse().ok(),
+        _ => None,
+    }
+    .filter(|v| *v > 0)
+    .ok_or_else(|| ApiError::new(400, "value must be a positive integer in lamports"))
+}
 
 /// Which of the two forms a Solana `Transaction` takes. `Some` is the serialized
 /// transaction it carries: the bare string (base64 or base58) or an object whose
@@ -378,8 +406,7 @@ fn sign_tx_solana(env: &Env, account: &crate::models::account::Account, params: 
         }));
     }
     let to_b58 = tx.get("to").and_then(Value::as_str).ok_or_else(|| ApiError::new(400, "to required"))?;
-    let lamports: u64 =
-        tx.get("value").and_then(Value::as_str).and_then(|s| s.parse().ok()).unwrap_or(0);
+    let lamports = solana_lamports(tx.get("value"))?;
     // Offline signing: the recent blockhash comes from the caller (no RPC here).
     // signAndSend fetches it from the node and injects it before delegating.
     let bh_b58 = tx
@@ -852,7 +879,11 @@ fn record_send(env: &Env, account: &crate::models::account::Account, params: &Va
             row.to = t.to.clone();
             row.gas = t.gas;
             row.nonce = t.nonce;
-            row.format = if eip1559 { "eip1559" } else { "legacy" }.to_owned();
+            row.format = match t.tx_type {
+                outscript::evmtx::EvmTxType::Eip1559 => "eip1559",
+                outscript::evmtx::EvmTxType::Eip2930 => "eip2930",
+                _ => "legacy",
+            }.to_owned();
             if eip1559 {
                 row.max_fee_per_gas = max_fee.clone();
                 row.max_priority_fee_per_gas = t.gas_tip_cap.to_string();
@@ -868,7 +899,7 @@ fn record_send(env: &Env, account: &crate::models::account::Account, params: &Va
             // A SOL transfer {to, value (lamports)}.
             Some(to) if solana_serialized_input(&tx).ok().flatten().is_none() => {
                 row.to = to.to_owned();
-                row.amount = amount(tx.get("value").and_then(Value::as_str).and_then(|s| s.parse().ok()).unwrap_or(0), 9);
+                row.amount = amount(solana_lamports(tx.get("value"))?.into(), 9);
             }
             // A pre-built transaction: its recipient is not known here.
             _ => row.kind = "other".into(),
@@ -1003,11 +1034,14 @@ async fn evm_fill_inner(address: &str, url: &str, params: &Value) -> Result<Valu
         }
         if !tx.contains_key("gas") {
             let to = tx.get("to").and_then(Value::as_str).unwrap_or("").to_owned();
-            let value_dec = tx.get("value").and_then(Value::as_str).unwrap_or("0");
-            let value_hex = format!("0x{:x}", value_dec.parse::<u128>().unwrap_or(0));
+            let value_hex = format!("0x{:x}", evm_wei(tx.get("value"))?);
             // The estimate is for the call being signed — calldata included.
             let data = tx.get("data").and_then(Value::as_str).filter(|d| !d.is_empty() && *d != "0x").map(str::to_owned);
             let mut call = serde_json::json!({ "from": address, "to": to, "value": value_hex });
+            let list = crate::evm::parse_access_list(tx.get("accessList")).map_err(|e| ApiError::new(400, e))?;
+            if !list.is_empty() {
+                call["accessList"] = crate::evm::access_list_json(&list);
+            }
             if let Some(d) = &data {
                 call["data"] = serde_json::json!(d);
             }
@@ -1016,7 +1050,7 @@ async fn evm_fill_inner(address: &str, url: &str, params: &Value) -> Result<Valu
             // must answer with a quantity.
             let est = match crate::rpc::call_async(url, "eth_estimateGas", serde_json::json!([call])).await {
                 Ok(g) => u64_from_reply("eth_estimateGas", &g)?,
-                Err(e) if data.is_some() => return Err(ApiError::new(400, format!("estimate gas: {e}"))),
+                Err(e) if data.is_some() || !list.is_empty() => return Err(ApiError::new(400, format!("estimate gas: {e}"))),
                 Err(_) => 21000,
             };
             tx.insert("gas".into(), serde_json::json!(est));
@@ -1128,6 +1162,7 @@ async fn solana_send_async(env: &Env, account: &crate::models::account::Account,
             .map_err(ApiError::internal)?;
         return Ok(serde_json::json!({ "signature": signature, "raw": tx_b58, "transaction": signed["transaction"] }));
     }
+    solana_lamports(tx.get("value"))?;
     let bh = crate::rpc::call_async(url, "getLatestBlockhash", serde_json::json!([]))
         .await
         .map_err(ApiError::internal)?;
@@ -1388,6 +1423,7 @@ pub fn max_sendable(env: &Env, params: &Value) -> ApiResult {
         _ => (super::network_for_kind(env, &np, kind)?, super::resolve_rpc_for_kind(env, &np, kind)?),
     };
 
+    super::simulate::check_asset_network(env, &net, asset)?;
     // Token: the legacy `Token` contract, else the non-native `asset`.
     let token: Option<String> = match p(&["Token", "token"]) {
         Some(t) => Some(t.to_owned()),

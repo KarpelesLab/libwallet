@@ -55,15 +55,20 @@ pub async fn simulate_impl(env: &Env, params: &Value) -> ApiResult {
 
 async fn simulate_chain(env: &Env, params: &Value) -> ApiResult {
     let tx = params.get("Transaction").unwrap_or(params);
-    let np = with_tx_network(env, params, tx);
+    let TxContext { params: np, net, account } = tx_context(env, params, tx)?;
     // Each chain on the heap: simulate runs on worker threads (and in
     // device flows), and an inline match is as large as its largest arm.
-    match tx_chain(env, &np, tx)? {
+    match net.kind.as_str() {
         "bitcoin" => Box::pin(simulate_bitcoin(env, &np, tx)).await,
         "evm" => {
             let rpc = super::resolve_rpc_for_kind(env, &np, "evm")?;
-            let net = super::network_for_kind(env, &np, "evm")?;
-            let call_tx = evm_asset_tx(env, &net, tx)?;
+            let mut call_tx = evm_asset_tx(env, &net, tx)?;
+            if let Some(a) = account {
+                call_tx.to_mut()["from"] = json!(a.address);
+            }
+            if is_max_amount(tx.get("amount")) {
+                Box::pin(resolve_evm_max(&rpc, call_tx.to_mut(), net.native_decimals())).await?;
+            }
             let mut out = Box::pin(simulate_evm(&rpc, &call_tx, net.native_decimals())).await;
             add_no_checksum_warning(&mut out, tx);
             Ok(out)
@@ -93,6 +98,88 @@ pub(crate) fn with_tx_network(env: &Env, params: &Value, tx: &Value) -> Value {
         p.insert("Network".into(), json!(super::network_ref(env, n)));
     }
     Value::Object(p)
+}
+
+/// Validation, simulation and signing must agree on the chain. Pin it for
+/// downstream calls even when it came from the current network.
+pub(crate) struct TxContext {
+    pub params: Value,
+    pub net: crate::models::network::Network,
+    pub account: Option<crate::models::account::Account>,
+}
+
+pub(crate) fn tx_context(env: &Env, params: &Value, tx: &Value) -> Result<TxContext, ApiError> {
+    let mut np = with_tx_network(env, params, tx);
+    for field in [params.get("Network"), tx.get("network"), tx.get("asset")].into_iter().flatten() {
+        if !field.is_null() && !field.is_string() {
+            return Err(ApiError::new(400, "network and asset must be strings"));
+        }
+    }
+    if let Some(id) = np.get("Network").and_then(Value::as_str).filter(|id| !id.is_empty()) {
+        np["Network"] = json!(super::network_ref(env, id));
+    }
+    let kind = tx_chain(env, &np, tx)?;
+    let account = match tx.get("from").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+        Some(from) => crate::models::account::find(env, from).map_err(ApiError::internal)?,
+        // Decoding raw Bitcoin bytes does not require a wallet database.
+        None if kind == "bitcoin" && tx.get("raw").and_then(Value::as_str).unwrap_or("").is_empty() => {
+            crate::models::account::current(env).map_err(ApiError::internal)?
+        }
+        None => None,
+    };
+    if let Some(a) = &account {
+        let expected = if a.kind == "ethereum" { "evm" } else { &a.kind };
+        if kind != expected {
+            return Err(ApiError::new(400, format!("from account is {}, not {kind}", a.kind)));
+        }
+    }
+    let default = || super::network_for_kind(env, &np, kind);
+    let net = match &account {
+        Some(a) if kind == "bitcoin" => super::bitcoin_network_for(env, &np, a, None, default)?,
+        _ => default()?,
+    };
+    if let Some(id) = tx.get("network").and_then(Value::as_str).filter(|id| !id.is_empty() && *id != "@") {
+        if id != net.id && id != net.key_prefix() {
+            return Err(ApiError::new(400, "network and Network disagree"));
+        }
+    }
+    if kind == "evm" {
+        if let Some(id) = tx.get("chainId") {
+            if super::account::evm_chain_id(id)?.to_string() != net.chain_id {
+                return Err(ApiError::new(400, "chainId and network disagree"));
+            }
+        }
+        if tx.get("nonce").is_some_and(|v| !v.is_u64()) {
+            return Err(ApiError::new(400, "nonce must be an unsigned integer"));
+        }
+    }
+    let asset = tx.get("asset").and_then(Value::as_str).unwrap_or("");
+    if kind == "bitcoin" && !super::solana_build::is_native_asset(asset) {
+        return Err(ApiError::new(400, "bitcoin-family chains only support native transfers"));
+    }
+    check_asset_network(env, &net, asset)?;
+    np["Network"] = if net.id.is_empty() { json!(net.key_prefix()) } else { json!(net.id) };
+    Ok(TxContext { params: np, net, account })
+}
+
+/// Canonical asset keys carry an explicit chain. Token IDs carry it on the
+/// stored row. A bare mint or NATIVE has no network information of its own.
+pub(crate) fn check_asset_network(env: &Env, net: &crate::models::network::Network, asset: &str) -> Result<(), ApiError> {
+    let matches = if xuid::Xuid::parse_prefix(asset, "tok").is_ok() {
+        let token = crate::models::token::fetch(env, asset)
+            .map_err(ApiError::internal)?
+            .ok_or_else(|| ApiError::new(400, format!("token {asset} not found")))?;
+        (!net.id.is_empty() && token.network == net.id)
+            || token.network == crate::models::network::network_id_for(&net.kind, &net.chain_id)
+    } else if let Some((prefix, suffix)) = asset.rsplit_once('.') {
+        prefix == net.key_prefix() && !suffix.is_empty()
+    } else {
+        true
+    };
+    if !matches {
+        return Err(ApiError::new(400, format!("asset {asset:?} does not belong to {}", net.key_prefix())));
+    }
+    Ok(())
 }
 
 /// The chain a tx targets: "evm" / "solana" / "bitcoin" / "tron". A
@@ -369,6 +456,18 @@ pub(crate) struct EvmFees {
     pub eip1559: bool,
 }
 
+impl EvmFees {
+    pub(crate) fn apply(&self, tx: &mut Value) {
+        if self.eip1559 {
+            tx.as_object_mut().unwrap().remove("gasPrice");
+            tx["maxFeePerGas"] = json!(self.max_fee);
+            tx["maxPriorityFeePerGas"] = json!(self.max_priority);
+        } else {
+            tx["gasPrice"] = json!(self.max_fee);
+        }
+    }
+}
+
 /// The fee the caller set, filled in from the node where they didn't.
 ///
 /// EIP-1559 when `format` is `eip1559` or either EIP-1559 field is set; legacy
@@ -425,6 +524,72 @@ pub(crate) async fn evm_fees(rpc: &str, tx: &Value) -> Result<EvmFees, ApiError>
         return Err(ApiError::new(400, format!("maxPriorityFeePerGas ({tip}) is above maxFeePerGas ({max_fee})")));
     }
     Ok(EvmFees { max_fee: max_fee.to_string(), max_priority: tip.to_string(), eip1559 })
+}
+
+pub(crate) fn is_max_amount(v: Option<&Value>) -> bool {
+    v.is_some_and(|a| a.get("v").unwrap_or(a).as_str() == Some("MAX")
+        && serde_json::from_value::<crate::Amount>(a.clone()).is_ok_and(|a| a.is_max()))
+}
+
+/// Resolve a native MAX transfer once per preview or send. Pin both the
+/// gas limit and its price so the signer cannot spend the fee reserve.
+pub(crate) async fn resolve_evm_max(rpc: &str, tx: &mut Value, decimals: i64) -> Result<(), ApiError> {
+    if tx.get("type").and_then(Value::as_str).unwrap_or("transfer") != "transfer"
+        || !super::solana_build::is_native_asset(tx.get("asset").and_then(Value::as_str).unwrap_or(""))
+        || tx.get("value").is_some()
+    {
+        return Err(ApiError::new(400, "MAX requires a native transfer without a separate value"));
+    }
+    let from = tx.get("from").and_then(Value::as_str).unwrap_or("");
+    let to = tx.get("to").and_then(Value::as_str).unwrap_or("");
+    crate::evm::check_address_str(from).map_err(|e| ApiError::new(400, format!("from: {e}")))?;
+    crate::evm::check_address_str(to).map_err(|e| ApiError::new(400, format!("to: {e}")))?;
+    let mut call = json!({"from":from,"to":to,"data":"0x"});
+    if let Some(data) = tx.get("data") {
+        let hex = data.as_str().unwrap_or("");
+        if !hex.is_empty() {
+            hex_bytes_strict(hex.strip_prefix("0x").ok_or_else(|| ApiError::new(400, "data must be 0x-prefixed"))?)?;
+            call["data"] = data.clone();
+        }
+    }
+    let list = super::account::evm_access_list(tx)?;
+    if !list.is_empty() {
+        call["accessList"] = crate::evm::access_list_json(&list);
+    }
+    let fees = evm_fees(rpc, tx).await?;
+    let price = fees.max_fee.parse::<BigInt>().ok().filter(|n| n.sign() != num_bigint::Sign::Minus && n.bits() <= 256)
+        .ok_or_else(|| ApiError::new(502, "invalid gas price"))?;
+    let reply = crate::rpc::call_async(rpc, "eth_getBalance", json!([from, "pending"])).await.map_err(ApiError::internal)?;
+    let balance = reply.as_str().and_then(|s| s.strip_prefix("0x"))
+        .filter(|s| s.len() <= 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        .and_then(|s| BigInt::parse_bytes(s.as_bytes(), 16))
+        .ok_or_else(|| ApiError::new(502, "eth_getBalance: invalid balance"))?;
+    let pinned = tx.get("gas").and_then(Value::as_u64).filter(|g| *g > 0);
+    let mut gas = pinned.unwrap_or(21_000);
+    // A contract can use different gas depending on msg.value. Re-estimate
+    // the adjusted call and refuse if its cost does not settle.
+    for _ in 0..3 {
+        let amount = &balance - &price * gas;
+        if amount.sign() != num_bigint::Sign::Plus {
+            return Err(ApiError::new(400, "balance does not cover the transfer fee"));
+        }
+        if pinned.is_none() {
+            call["value"] = json!(format!("0x{amount:x}"));
+            let reply = crate::rpc::call_async(rpc, "eth_estimateGas", json!([call])).await
+                .map_err(|e| ApiError::new(400, format!("estimate gas: {e}")))?;
+            let estimate = reply.as_str().and_then(hex_u64).filter(|g| *g >= 21_000)
+                .ok_or_else(|| ApiError::new(502, "eth_estimateGas: invalid gas limit"))?;
+            if estimate != gas {
+                gas = estimate;
+                continue;
+            }
+        }
+        tx["amount"] = json!(crate::Amount::new_raw(amount, decimals));
+        tx["gas"] = json!(gas);
+        fees.apply(tx);
+        return Ok(());
+    }
+    Err(ApiError::new(400, "gas estimate for MAX did not stabilize"))
 }
 
 /// A no-argument RPC returning a 0x-hex quantity, as a decimal string.
@@ -1142,19 +1307,25 @@ pub(crate) fn evm_call(tx: &Value, decimals: i64) -> Result<EvmCall<'_>, ApiErro
     let is_erc20 = tx.get("type").and_then(Value::as_str) == Some("erc20_transfer");
     let mut found = None;
     if !is_erc20 {
-        for f in [tx.get("value"), tx.get("amount")].into_iter().flatten() {
-            if let Some(v) = amount_bigint(Some(f), decimals)? {
-                found = Some((v, f));
-                break;
-            }
+        if let Some(f) = tx.get("value").or_else(|| tx.get("amount")) {
+            let v = amount_bigint(Some(f), decimals)?.ok_or_else(|| ApiError::new(400, "invalid or unresolved EVM amount"))?;
+            found = Some((v, f));
         }
     }
     let (value, value_field) = match found {
         Some((v, f)) => (v, Some(f)),
         None => (BigInt::from(0), None),
     };
-    if value.sign() == num_bigint::Sign::Minus {
-        return Err(ApiError::new(400, "value must not be negative"));
+    if value.sign() == num_bigint::Sign::Minus || value.bits() > 256 {
+        return Err(ApiError::new(400, "value must be an unsigned 256-bit integer"));
+    }
+    if tx.get("type").and_then(Value::as_str) == Some("transfer") {
+        if value.sign() != num_bigint::Sign::Plus {
+            return Err(ApiError::new(400, "transfer amount must be positive"));
+        }
+        if tx.get("value").is_some() && tx.get("amount").is_some() && amount_bigint(tx.get("amount"), decimals)?.as_ref() != Some(&value) {
+            return Err(ApiError::new(400, "transfer amount and value disagree"));
+        }
     }
     let data = match tx.get("data").and_then(Value::as_str) {
         Some(h) if !h.is_empty() => {
@@ -1187,11 +1358,18 @@ pub(crate) fn evm_asset_tx<'a>(
     net: &crate::models::network::Network,
     tx: &'a Value,
 ) -> Result<std::borrow::Cow<'a, Value>, ApiError> {
-    if !matches!(tx.get("type").and_then(Value::as_str).unwrap_or(""), "" | "transfer") {
+    let typ = tx.get("type").and_then(Value::as_str).unwrap_or("");
+    // Dart's erc20Transfer supplies the recipient and asset. A low-level
+    // erc20_transfer with calldata already targets the contract.
+    let asset = tx.get("asset").and_then(Value::as_str).unwrap_or("");
+    let build_erc20 = typ == "erc20_transfer" && !asset.is_empty() && tx.get("data").is_none();
+    if !matches!(typ, "" | "transfer") && !build_erc20 {
         return Ok(std::borrow::Cow::Borrowed(tx));
     }
-    let asset = tx.get("asset").and_then(Value::as_str).unwrap_or("");
     let Some(token) = resolve_token_asset(env, net, asset)? else {
+        if build_erc20 {
+            return Err(ApiError::new(400, "erc20_transfer requires a token asset"));
+        }
         return Ok(std::borrow::Cow::Borrowed(tx));
     };
     if token.kind != "erc20" {
@@ -1452,6 +1630,29 @@ fn hex_lower(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
+/// Parse the wire significand and exponent even when token metadata
+/// (and hence the final number of decimals) is not yet available.
+pub(crate) fn amount_parts(v: Option<&Value>) -> Result<Option<(BigInt, i64)>, ApiError> {
+    let Some(v) = v else { return Ok(None) };
+    let Some(s) = v.get("v").unwrap_or(v).as_str() else {
+        return Ok(None);
+    };
+    if s.len() > 128 || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return Ok(None);
+    }
+    let Some(value) = BigInt::parse_bytes(s.as_bytes(), 10) else { return Ok(None) };
+    let e = match v.get("e") {
+        None | Some(Value::Null) => 0,
+        Some(Value::Number(n)) => n.as_i64().ok_or_else(|| ApiError::new(400, "amount exponent is not an integer"))?,
+        Some(Value::String(s)) => s.parse().map_err(|_| ApiError::new(400, "amount exponent is not an integer"))?,
+        Some(_) => return Err(ApiError::new(400, "amount exponent is not an integer")),
+    };
+    if !(0..=255).contains(&e) {
+        return Err(ApiError::new(400, format!("amount exponent {e} out of range")));
+    }
+    Ok(Some((value, e)))
+}
+
 /// An Amount-shaped JSON value as base units of an asset with `decimals`
 /// decimals. `{v,e}` means v × 10^-e: it is rescaled to `decimals` exactly
 /// (`e` equal to `decimals` is the base-unit significand as is), and refused
@@ -1459,21 +1660,9 @@ fn hex_lower(b: &[u8]) -> String {
 /// decimal string, are base units already — the form callers have always
 /// sent. `None` when there is no amount (absent, MAX, not an integer).
 pub(crate) fn amount_bigint(v: Option<&Value>, decimals: i64) -> Result<Option<BigInt>, ApiError> {
-    let Some(v) = v else { return Ok(None) };
-    let Some(obj) = v.as_object() else {
-        return Ok(v.as_str().and_then(|s| BigInt::parse_bytes(s.as_bytes(), 10)));
-    };
-    let Some(value) = obj.get("v").and_then(Value::as_str).and_then(|s| BigInt::parse_bytes(s.as_bytes(), 10)) else {
-        return Ok(None);
-    };
-    let e = match obj.get("e") {
-        None | Some(Value::Null) => 0,
-        Some(Value::Number(n)) => n.as_i64().ok_or_else(|| ApiError::new(400, "amount exponent is not an integer"))?,
-        Some(Value::String(s)) => s.parse().map_err(|_| ApiError::new(400, "amount exponent is not an integer"))?,
-        Some(_) => return Err(ApiError::new(400, "amount exponent is not an integer")),
-    };
-    if !(0..=255).contains(&e) || !(0..=255).contains(&decimals) {
-        return Err(ApiError::new(400, format!("amount exponent {e} out of range")));
+    let Some((value, e)) = amount_parts(v)? else { return Ok(None) };
+    if !(0..=255).contains(&decimals) {
+        return Err(ApiError::new(400, format!("asset decimals {decimals} out of range")));
     }
     if e == 0 || e == decimals {
         return Ok(Some(value));

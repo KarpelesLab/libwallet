@@ -402,10 +402,15 @@ fn import_then_sign_solana_via_sol_signature() {
     assert_eq!(sol["Address"], bs58::encode(&sol_pub).into_string());
 
     let bh = bs58::encode([7u8; 32]).into_string();
+    let invalid = request(h, &serde_json::json!({"path":"Airgap:signRequest","params":{
+        "Account":acct_id,"Offline":true,"Transaction":{"to":sol["Address"],"value":"bad","recentBlockhash":bh}
+    }}).to_string());
+    assert_eq!(invalid["result"], "error", "{invalid}");
+    assert!(invalid.to_string().contains("lamports"));
     let req = request(
         h,
         &format!(
-            r#"{{"path":"Airgap:signRequest","params":{{"Account":"{acct_id}","Offline":true,"Transport":"bbqr","MaxPartLen":120,"Transaction":{{"to":"{}","value":"5000","recentBlockhash":"{bh}"}}}}}}"#,
+            r#"{{"path":"Airgap:signRequest","params":{{"Account":"{acct_id}","Offline":true,"Transport":"bbqr","MaxPartLen":120,"Transaction":{{"to":"{}","value":5000,"recentBlockhash":"{bh}"}}}}}}"#,
             bs58::encode([9u8; 32]).into_string()
         ),
     );
@@ -421,6 +426,7 @@ fn import_then_sign_solana_via_sol_signature() {
     assert_eq!(prog["kind"], "bbqr");
     let data = base64::engine::general_purpose::STANDARD.decode(prog["payload"]["data"].as_str().unwrap()).unwrap();
     let sreq = registry::SolSignRequest::from_cbor(&cbor::from_bytes(&data).unwrap()).unwrap();
+    assert!(sreq.sign_data.ends_with(&5000u64.to_le_bytes()));
     assert_eq!(sreq.derivation_path.to_string(), "m/44'/501'/0'/0'");
     assert_eq!(sreq.derivation_path.source_fingerprint, Some(XFP));
     assert_eq!(sreq.address.unwrap().to_vec(), sol_pub);

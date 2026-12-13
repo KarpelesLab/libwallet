@@ -495,7 +495,8 @@ fn build_bitcoin(env: &Env, account: &Account, info: &AccountKeyInfo, tx: &Json,
         ins.push(In { txid, vout, amount: u.amount_sats, child_pub, path, script_pubkey, redeem, scheme });
     }
 
-    // Outputs via BtcTx::add_output for address → scriptPubKey.
+    // Decode every output on the selected chain, including change. Litecoin
+    // P2SH and Monacoin P2PKH share the Base58 version 0x32.
     let mut btx = outscript::btctx::BtcTx { version: 2, locktime: 0, ..Default::default() };
     // Outputs that pay back to the account: (index, key, path) — what tells
     // the signer they are change.
@@ -536,7 +537,7 @@ fn build_bitcoin(env: &Env, account: &Account, info: &AccountKeyInfo, tx: &Json,
         let idx = crate::bitcoin::next_change_index(&all);
         let (child, _) = crate::hdderive::derive_pub_tweak(&account_pub, &account_cc, &[1, idx]).map_err(|e| Error::Env(e.to_string()))?;
         let addr = crate::bitcoin::address_for(&child, script, tag)?;
-        btx.add_output(&addr, change).map_err(|e| Error::Env(format!("change: {e}")))?;
+        crate::bitcoin::add_chain_output(&mut btx, chain_id, &addr, change).map_err(|e| Error::Env(format!("change: {e}")))?;
         amounts.push(change);
         let mut p = origin.components.clone();
         p.extend([1, idx]);
@@ -726,7 +727,7 @@ fn build_solana(env: &Env, account: &Account, info: &AccountKeyInfo, tx: &Json, 
         signer_message(m, &from)?
     } else {
         let to_b58 = tx.get("to").and_then(Json::as_str).ok_or_else(|| Error::Env("Transaction.to required".into()))?;
-        let lamports: u64 = tx.get("value").and_then(Json::as_str).and_then(|s| s.parse().ok()).unwrap_or(0);
+        let lamports = crate::handlers::account::solana_lamports(tx.get("value")).map_err(|e| Error::Env(e.message))?;
         let bh_b58 = match tx.get("recentBlockhash").and_then(Json::as_str) {
             Some(b) => b.to_owned(),
             None => {

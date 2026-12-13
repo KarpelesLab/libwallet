@@ -135,11 +135,7 @@ async fn solana_transaction(account: &Account, tx: &Value, rpc: Option<&str>) ->
         return Ok((json!({ "message": bs58::encode(message).into_string() }), Some(raw)));
     }
     let to = tx.get("to").and_then(Value::as_str).ok_or_else(|| ApiError::new(400, "to required"))?;
-    let lamports: u64 = match tx.get("value").or_else(|| tx.get("amount")) {
-        Some(Value::String(s)) => s.parse().map_err(|_| ApiError::new(400, "value must be lamports"))?,
-        Some(Value::Number(n)) => n.as_u64().ok_or_else(|| ApiError::new(400, "value must be lamports"))?,
-        _ => 0,
-    };
+    let lamports = super::account::solana_lamports(tx.get("value").or_else(|| tx.get("amount")))?;
     let blockhash = match (tx.get("recentBlockhash").and_then(Value::as_str), rpc) {
         (Some(b), _) => b.to_owned(),
         (None, Some(url)) => {

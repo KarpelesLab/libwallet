@@ -836,26 +836,34 @@ fn eth_send_transaction(env: &Env, host: &str, q_params: &[Value]) -> ApiResult 
     if let Some(d) = data {
         tx["data"] = json!(d);
     }
-    if let Some(v) = raw_tx.get("value").and_then(Value::as_str).and_then(hex_qty_dec) {
-        tx["value"] = json!(v);
-    }
-    if let Some(g) = raw_tx.get("gas").and_then(Value::as_str).and_then(hex_qty_u64) {
-        tx["gas"] = json!(g);
-    }
-    if let Some(n) = raw_tx.get("nonce").and_then(Value::as_str).and_then(hex_qty_u64) {
-        tx["nonce"] = json!(n);
-    }
-    if let Some(p) = raw_tx.get("gasPrice").and_then(Value::as_str).and_then(hex_qty_dec) {
-        tx["gasPrice"] = json!(p);
-    }
-    if let Some(p) = raw_tx.get("maxFeePerGas").and_then(Value::as_str).and_then(hex_qty_dec) {
-        tx["maxFeePerGas"] = json!(p);
-    }
-    if let Some(p) = raw_tx.get("maxPriorityFeePerGas").and_then(Value::as_str).and_then(hex_qty_dec) {
-        tx["maxPriorityFeePerGas"] = json!(p);
+    // Omitted quantities may be filled later. An unreadable quantity
+    // must never turn into a default value or a newly allocated nonce.
+    for field in ["value", "gas", "nonce", "gasPrice", "maxFeePerGas", "maxPriorityFeePerGas"] {
+        let Some(raw) = raw_tx.get(field) else { continue };
+        let quantity = raw.as_str().and_then(|s| s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")))
+            .filter(|s| !s.is_empty() && s.len() <= 64 && s.bytes().all(|b| b.is_ascii_hexdigit()));
+        let parsed = match field {
+            "gas" | "nonce" => quantity.and_then(|s| u64::from_str_radix(s, 16).ok())
+                .filter(|&n| field == "nonce" || n > 0).map(Value::from),
+            _ => quantity.and_then(|s| BigInt::parse_bytes(s.as_bytes(), 16)).map(|v| Value::String(v.to_string())),
+        };
+        tx[field] = parsed.ok_or_else(|| ApiError::new(-32602, format!("eth_sendTransaction: invalid {field} quantity")))?;
     }
     if let Some(al) = dapp_access_list(env, raw_tx, &from)? {
         tx["accessList"] = al;
+    }
+    let typ = raw_tx.get("type").and_then(dapp_tx_type);
+    let dynamic = tx.get("maxFeePerGas").is_some() || tx.get("maxPriorityFeePerGas").is_some();
+    if (dynamic && matches!(typ, Some(0 | 1))) || ((dynamic || typ == Some(2)) && tx.get("gasPrice").is_some()) {
+        return Err(ApiError::new(-32602, "eth_sendTransaction: incompatible transaction type and fee fields"));
+    }
+    if let Some(t) = typ {
+        tx["format"] = match t {
+            0 => json!("legacy"),
+            1 if tx.get("accessList").is_some() => json!("eip2930"),
+            1 => return Err(ApiError::new(4200, "eth_sendTransaction: type 0x1 without an access list is not supported")),
+            _ => json!("eip1559"),
+        };
     }
 
     let req = crate::models::request::Request {
@@ -943,18 +951,6 @@ fn refuse_unsupported_tx_shape(raw_tx: &serde_json::Map<String, Value>) -> Resul
         Some(k) => unsupported(format!("eth_sendTransaction: transaction type {k:#x} is not supported")),
         None => Err(ApiError::new(-32602, format!("eth_sendTransaction: type {t} is not a hex quantity"))),
     }
-}
-
-/// Convert a 0x-hex quantity to a decimal string.
-fn hex_qty_dec(s: &str) -> Option<String> {
-    let s = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X"))?;
-    Some(BigInt::parse_bytes(s.as_bytes(), 16)?.to_string())
-}
-
-/// Convert a 0x-hex quantity to u64.
-fn hex_qty_u64(s: &str) -> Option<u64> {
-    let s = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X"))?;
-    u64::from_str_radix(s, 16).ok()
 }
 
 /// Raise a `connect` approval request and block until the host resolves it. On
@@ -1397,7 +1393,7 @@ mod tests {
         let (env, host, addr) = connected_env();
         let body = json!({ "origin": host, "query": { "method": "eth_sendTransaction", "params": [{
             "from": addr, "to": "0x2222222222222222222222222222222222222222",
-            "value": "0x1", "input": "0xa9059cbb", "chainId": "0x1",
+            "value": "0x1", "input": "0xa9059cbb", "chainId": "0x1", "type": "0x2", "nonce": "0x0",
         }] } });
         with_pending_request(env, body, |r| {
             assert_eq!(r.kind, "transaction_sign");
@@ -1405,6 +1401,8 @@ mod tests {
             assert_eq!(tx["network"], "evm.1", "network must be pinned at request time: {tx}");
             assert_eq!(tx["data"], "0xa9059cbb", "input must be carried as data: {tx}");
             assert_eq!(tx["value"], "1");
+            assert_eq!(tx["nonce"], 0);
+            assert_eq!(tx["format"], "eip1559");
         });
     }
 
@@ -1425,6 +1423,16 @@ mod tests {
             assert_eq!(err.code, -32602, "chainId {wrong}: {}", err.message);
             assert!(err.message.contains("chainId"), "{}", err.message);
         }
+        for extra in [
+            json!({"value":"3"}), json!({"nonce":"0xz"}), json!({"nonce":0}),
+            json!({"gas":"0x10000000000000000"}), json!({"gas":"0x0"}),
+            json!({"gasPrice":"0x1_2"}), json!({"maxFeePerGas":"0x-1"}),
+            json!({"value":format!("0x1{}", "0".repeat(64))}),
+            json!({"type":"0x2","gasPrice":"0x1"}), json!({"type":"0x0","maxFeePerGas":"0x1"}),
+        ] {
+            assert_eq!(send(extra.clone()).unwrap_err().code, -32602, "{extra}");
+        }
+        assert_eq!(send(json!({"type":"0x1","accessList":[]})).unwrap_err().code, 4200);
         // data + input that disagree.
         let err = send(json!({ "data": "0x01", "input": "0x02" })).unwrap_err();
         assert_eq!(err.code, -32602);
