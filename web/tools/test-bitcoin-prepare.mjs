@@ -46,6 +46,17 @@ const prepare = Transaction => request('Account:prepareTransaction', 'POST', { I
 const addressOn = async chain =>
   (await request('Account:addressFormats', 'POST', { Id: account.Id, Network: `bitcoin.${chain}` })).formats.find(f => f.default).address;
 
+await test('account paths route to the same async handlers as flat requests', async () => {
+  const Transaction = { ChainId: 'bitcoin', To: await addressOn('bitcoin'), Amount: 30000, FeeRate: 2, UTXOs: coins('p2wpkh') };
+  const plan = await request(`Account/${account.Id}:prepareTransaction`, 'POST', { Transaction });
+  assert.deepEqual(plan, await prepare(Transaction));
+  const signed = await request(`Account/${account.Id}:signTransaction`, 'POST', { Keys: keys, Transaction: plan.Transaction });
+  assert.match(signed.raw, /^0x/);
+  for (const action of ['balance', 'prepareTransaction', 'listUTXOs', 'signAndSendTransaction']) {
+    await refused(request(`Account/missing:${action}`, 'POST', {}), /account not found/i);
+  }
+});
+
 await test('plans a send: one input, change, fee', async () => {
   const plan = await prepare({ ChainId: 'bitcoin', To: await addressOn('bitcoin'), Amount: 30000, FeeRate: 2, UTXOs: coins('p2wpkh') });
   const tx = plan.Transaction;

@@ -103,6 +103,20 @@ pub async fn handle_request_async(handle: &Handle, raw: &str) -> String {
 
 #[cfg(target_arch = "wasm32")]
 async fn handle_parsed_async(handle: &Handle, req: &mut Request) -> String {
+    // Async routes are matched before handlers::route parses object IDs.
+    // Normalize Account actions in place so hardware and software accounts
+    // both reach the async handlers, without making a copy of the keys.
+    if let Some((id, action)) = req.path.strip_prefix("Account/").and_then(|p| p.split_once(':')) {
+        if !id.is_empty() && !id.contains('/') && !action.is_empty() {
+            if req.params.is_null() {
+                req.params = serde_json::json!({});
+            }
+            if let Some(params) = req.params.as_object_mut() {
+                params.entry("Id").or_insert_with(|| Value::String(id.to_owned()));
+            }
+            req.path = format!("Account:{action}");
+        }
+    }
     let _lease = match crate::vault::session::bind_params(&handle.env, &mut req.params) {
         Ok(l) => l,
         Err(e) => return response::error(&e.to_string(), 400),
