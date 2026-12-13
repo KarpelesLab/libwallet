@@ -16,28 +16,49 @@ use super::simulate::{amount_bigint, evm_call, resolve_token_asset, EvmCall};
 use super::{ApiError, ApiResult};
 
 pub fn route(env: &Env, verb: &str, params: &Value) -> ApiResult {
-    // Optional best-effort fiat conversion when Currency is supplied.
+    use crate::models::transaction::{self, Transaction};
+
+    let filter = |key: &str| -> Result<Option<&str>, ApiError> {
+        match params.get(key) {
+            None => Ok(None),
+            Some(Value::String(s)) if !s.is_empty() => Ok(Some(s.as_str())),
+            _ => Err(ApiError::new(400, format!("invalid {key}"))),
+        }
+    };
     let currency = super::fiat_currency(params);
+    let render = |mut t: Transaction| {
+        if verb == "GET" {
+            if let Some(cur) = currency {
+                let _ = t.convert_to(env, cur);
+            }
+        }
+        // Keep nanoseconds intact even on platforms whose DateTime truncates
+        // to microseconds. The id breaks ties, including undated rows.
+        let cursor = format!("{}|{}", t.created, t.id);
+        let mut row = json!(t);
+        row["cursor"] = json!(cursor);
+        if row.get("raw").is_some() {
+            row["rawEncoding"] = json!("base64");
+        }
+        row
+    };
     match verb {
-        "GET" => match params.get("Id").and_then(Value::as_str) {
-            Some(id) => match crate::models::transaction::fetch(env, id).map_err(ApiError::internal)? {
-                Some(mut t) => {
-                    if let Some(cur) = currency {
-                        let _ = t.convert_to(env, cur);
-                    }
-                    Ok(serde_json::to_value(t).unwrap())
-                }
+        "GET" => match filter("Id")? {
+            Some(id) => match transaction::fetch(env, id).map_err(ApiError::internal)? {
+                Some(t) => Ok(render(t)),
                 None => Err(ApiError::new(404, "transaction not found")),
             },
             None => {
-                let mut list =
-                    crate::models::transaction::list(env).map_err(ApiError::internal)?;
-                if let Some(cur) = currency {
-                    for t in &mut list {
-                        let _ = t.convert_to(env, cur);
-                    }
-                }
-                Ok(serde_json::to_value(list).unwrap())
+                let limit = match params.get("limit") {
+                    None => 50,
+                    Some(v) => v.as_u64().filter(|&n| n > 0)
+                        .ok_or_else(|| ApiError::new(400, "limit must be a positive integer"))?,
+                };
+                let before = filter("before")?.map(transaction::parse_cursor)
+                    .transpose().map_err(|e| ApiError::new(400, e))?;
+                let list = transaction::list_page(env, filter("From")?, filter("Network")?, before, limit)
+                    .map_err(ApiError::internal)?;
+                Ok(Value::Array(list.into_iter().map(render).collect()))
             }
         },
         // POST on the bare Transaction collection is the pobj `Create` action.
@@ -50,17 +71,17 @@ pub fn route(env: &Env, verb: &str, params: &Value) -> ApiResult {
         // via Fetch, then calls ApiDelete, and responds with the object). DELETE
         // without an Id is the collection Clear (Go apiClearTransaction), honouring
         // the optional From/Network filters; it responds with null.
-        "DELETE" => match params.get("Id").and_then(Value::as_str) {
+        "DELETE" => match filter("Id")? {
             Some(id) => {
                 let t = crate::models::transaction::fetch(env, id)
                     .map_err(ApiError::internal)?
                     .ok_or_else(|| ApiError::new(404, "transaction not found"))?;
                 crate::models::transaction::delete_one(env, id).map_err(ApiError::internal)?;
-                Ok(serde_json::to_value(t).unwrap())
+                Ok(render(t))
             }
             None => {
-                let from = params.get("From").and_then(Value::as_str).filter(|s| !s.is_empty());
-                let network = params.get("Network").and_then(Value::as_str).filter(|s| !s.is_empty());
+                let from = filter("From")?;
+                let network = filter("Network")?;
                 crate::models::transaction::clear(env, from, network).map_err(ApiError::internal)?;
                 Ok(Value::Null)
             }
