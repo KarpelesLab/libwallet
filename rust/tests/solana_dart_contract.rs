@@ -92,6 +92,11 @@ const RENT: u64 = 890_880;
 /// the recipient and every ATA read as new. EVM: 1 ETH balance, 20 gwei gas,
 /// and an ERC-20 answering balanceOf = 5_000_000 / decimals = 6.
 fn mock_node() -> (String, Arc<Mutex<Vec<Value>>>) {
+    mock_node_with(respond)
+}
+
+fn mock_node_with(answer: impl Fn(&Value) -> Value + Send + Sync + 'static) -> (String, Arc<Mutex<Vec<Value>>>) {
+    let answer = Arc::new(answer);
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let log = Arc::new(Mutex::new(Vec::new()));
@@ -100,6 +105,7 @@ fn mock_node() -> (String, Arc<Mutex<Vec<Value>>>) {
         for stream in listener.incoming() {
             let Ok(mut s) = stream else { continue };
             let log = log2.clone();
+            let answer = answer.clone();
             std::thread::spawn(move || {
                 // Read the headers, then exactly Content-Length body bytes.
                 let mut acc = Vec::new();
@@ -125,7 +131,7 @@ fn mock_node() -> (String, Arc<Mutex<Vec<Value>>>) {
                     }
                 };
                 log.lock().unwrap().push(body.clone());
-                let result = respond(&body);
+                let result = answer(&body);
                 let out = json!({"jsonrpc":"2.0","id":body["id"].clone(),"result":result}).to_string();
                 let resp = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -289,13 +295,14 @@ fn simulate_spl_transfer_routes_to_solana() {
     assert_eq!(d["fee"]["v"], "5000");
     assert_eq!(d["warnings"][0]["code"], "recipient_new_account");
 
-    // The node was asked to simulate an unsigned, server-built tx.
+    // First measure a draft, then preview the resulting transaction.
+    assert_eq!(d["computeUnitLimit"], 7200);
     let sims = simulate_requests(&log);
-    assert_eq!(sims.len(), 1);
-    let cfg = &sims[0]["params"][1];
+    assert_eq!(sims.len(), 2);
+    let cfg = &sims[1]["params"][1];
     assert_eq!(cfg["sigVerify"], false);
     assert_eq!(cfg["replaceRecentBlockhash"], true);
-    let raw = base64::engine::general_purpose::STANDARD.decode(sims[0]["params"][0].as_str().unwrap()).unwrap();
+    let raw = base64::engine::general_purpose::STANDARD.decode(sims[1]["params"][0].as_str().unwrap()).unwrap();
     assert_eq!(raw[0], 1, "one signature slot");
     assert!(raw[1..65].iter().all(|b| *b == 0), "unsigned");
     let owner: [u8; 32] = bs58::decode(&address).into_vec().unwrap().try_into().unwrap();
@@ -385,5 +392,97 @@ fn sign_and_send_spl_uses_the_same_builder() {
     let sig: [u8; 64] = raw[1..65].try_into().unwrap();
     let owner: [u8; 32] = bs58::decode(&address).into_vec().unwrap().try_into().unwrap();
     assert!(libwallet::tss::ed25519_verify(&owner, &raw[65..], &sig));
+    LibwalletDestroy(h);
+}
+
+// Two fee schedules. At epoch 42 the fee changes from 0.5% (rounded up)
+// to 1% capped at 60 base units.
+fn fee_mint() -> Value {
+    let mut data = vec![0u8; 166];
+    data[44] = 6;
+    data[45] = 1;
+    data[165] = 1;
+    data.extend_from_slice(&[1, 0, 108, 0]);
+    data.extend_from_slice(&[0; 72]);
+    for (epoch, max, bps) in [(10u64, 500u64, 50u16), (42, 60, 100)] {
+        data.extend_from_slice(&epoch.to_le_bytes());
+        data.extend_from_slice(&max.to_le_bytes());
+        data.extend_from_slice(&bps.to_le_bytes());
+    }
+    json!({"value": {
+        "owner": libwallet::solana_spl::TOKEN_2022_PROGRAM_B58,
+        "data": [base64::engine::general_purpose::STANDARD.encode(data), "base64"]
+    }})
+}
+
+#[test]
+fn token2022_fee_is_reviewed_and_bound_to_the_signed_message() {
+    let h = new_env();
+    let (id, _, keys) = account_with_keys(h, "ed25519", "solana");
+    let epoch = Arc::new(AtomicU64::new(41));
+    let current = epoch.clone();
+    let (rpc, log) = mock_node_with(move |r| match r["method"].as_str().unwrap_or("") {
+        "getAccountInfo" if r["params"][0] == MINT => fee_mint(),
+        "getEpochInfo" => match current.load(Ordering::SeqCst) {
+            0 => json!({}),
+            n => json!({"epoch":n}),
+        },
+        _ => respond(r),
+    });
+    let mut tx = json!({
+        "type":"transfer", "from":id, "to":RECIPIENT, "asset":format!("solana.mainnet.{MINT}"),
+        "amount":{"v":"10001","e":6}, "computeUnitPrice":1000000, "RPC":rpc
+    });
+    let call = |action: &str, tx: &Value| request(h, &json!({"path":format!("Transaction:{action}"),"params":tx}));
+    let preview = call("simulate", &tx);
+    assert_eq!(preview["result"], "success", "{preview}");
+    let p = &preview["data"];
+    assert_eq!(p["transferFee"]["v"], "51");
+    assert_eq!(p["transferFee"]["e"], 6);
+    assert_eq!(p["recipientAmount"]["v"], "9950");
+    assert_eq!(p["warnings"][0]["code"], "token_transfer_fee");
+    assert_eq!(p["computeUnitLimit"], 7200);
+    assert_eq!(p["computeUnitPrice"], 1000000);
+    assert_eq!(p["fee"]["v"], "12200");
+    assert_eq!(p["fee"]["e"], 9);
+
+    tx["Keys"] = keys;
+    let missing = call("signAndSend", &tx);
+    assert!(missing["error"].as_str().unwrap().contains("transferFee"), "{missing}");
+    tx["transferFee"] = p["transferFee"].clone();
+    epoch.store(0, Ordering::SeqCst);
+    let unknown = call("signAndSend", &tx);
+    assert!(unknown["error"].as_str().unwrap().contains("epoch"), "{unknown}");
+    epoch.store(42, Ordering::SeqCst);
+    let stale = call("signAndSend", &tx);
+    assert!(stale["error"].as_str().unwrap().contains("transferFee"), "{stale}");
+    assert!(!log.lock().unwrap().iter().any(|r| r["method"] == "sendTransaction"));
+
+    // An explicit compute limit skips the sizing call and survives signing.
+    tx.as_object_mut().unwrap().remove("transferFee");
+    tx["computeUnitLimit"] = json!(23456);
+    let sims = simulate_requests(&log).len();
+    let validated = call("validate", &tx);
+    let v = &validated["data"];
+    assert_eq!(v["transferFee"]["v"], "60", "{validated}");
+    assert_eq!(v["recipientAmount"]["v"], "9941");
+    assert_eq!(v["fee"]["v"], "28456");
+    assert_eq!(v["computeUnitLimit"], 23456);
+    let unsigned = base64::engine::general_purpose::STANDARD.decode(v["raw"].as_str().unwrap()).unwrap();
+    tx["transferFee"] = v["transferFee"].clone();
+    let sent = call("signAndSend", &tx);
+    assert_eq!(sent["result"], "success", "{sent}");
+    assert_eq!(sent["data"]["transferFee"], v["transferFee"]);
+    assert_eq!(sent["data"]["amount"]["v"], "10001");
+    assert_eq!(simulate_requests(&log).len(), sims);
+    let sent = log.lock().unwrap().iter().find(|r| r["method"] == "sendTransaction").cloned().unwrap();
+    let raw = bs58::decode(sent["params"][0].as_str().unwrap()).into_vec().unwrap();
+    assert_eq!(&raw[65..], &unsigned[65..]);
+    // TransferFeeExtension → TransferCheckedWithFee, amount, decimals, fee.
+    let mut instruction = vec![19, 26, 1];
+    instruction.extend_from_slice(&10_001u64.to_le_bytes());
+    instruction.push(6);
+    instruction.extend_from_slice(&60u64.to_le_bytes());
+    assert!(raw.ends_with(&instruction));
     LibwalletDestroy(h);
 }

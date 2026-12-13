@@ -2,12 +2,9 @@
 //!
 //! Ports Token-1 (`spl-token`) and Token-2022 (`spl-token-2022`) transfers via
 //! `TransferChecked` (opcode 12), each prefixed with an idempotent ATA-create so
-//! a brand-new recipient is provisioned in the same tx. The Token-2022
-//! transfer-fee extension is *detected* here but NOT executed: a mint with an
-//! active fee is rejected by the caller (see `token2022_transfer_fee`) rather
-//! than broadcasting a plain `TransferChecked` the on-chain program would
-//! revert. Compute-unit sizing is a fixed conservative default — the
-//! simulation-based tightening in the Go build is out of scope for this pass.
+//! a brand-new recipient is provisioned in the same tx. A Token-2022 mint
+//! with a transfer-fee configuration uses TransferCheckedWithFee, binding
+//! the instruction to the fee calculated for the current epoch.
 
 /// SPL Token program (Token-1). TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA.
 pub const SPL_TOKEN_PROGRAM_B58: &str = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
@@ -18,7 +15,7 @@ pub const ATA_PROGRAM_B58: &str = "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL"
 /// ComputeBudget program. ComputeBudget111111111111111111111111111111.
 pub const COMPUTE_BUDGET_PROGRAM_B58: &str = "ComputeBudget111111111111111111111111111111";
 
-/// Fixed compute-unit limit for an SPL transfer (Go `solanaSPLDefaultCULimit`).
+/// Fallback compute-unit limit for an SPL transfer (Go `solanaSPLDefaultCULimit`).
 /// The ATA CreateIdempotent prelude alone burns ~15k CUs; 30k leaves ~2x
 /// headroom for a fresh recipient without paying for Solana's 200k default.
 pub const SPL_DEFAULT_CU_LIMIT: u32 = 30_000;
@@ -105,11 +102,15 @@ pub(crate) fn compute_budget_set_price(micro_lamports_per_cu: u64) -> Vec<u8> {
 /// `TransferChecked` (opcode 12) data: `[12, amount u64 LE, decimals u8]`
 /// (Go `splTransferCheckedInstruction`). TransferChecked (not plain Transfer)
 /// makes the program verify the supplied decimals against the mint.
-fn transfer_checked_instruction(amount: u64, decimals: u8) -> Vec<u8> {
-    let mut d = Vec::with_capacity(10);
-    d.push(12);
+/// Token-2022's TransferFeeExtension (26), TransferCheckedWithFee (1)
+/// adds the expected fee as a little-endian u64 after the decimals.
+fn transfer_checked_instruction(amount: u64, decimals: u8, transfer_fee: Option<u64>) -> Vec<u8> {
+    let mut d = if transfer_fee.is_some() { vec![26, 1] } else { vec![12] };
     d.extend_from_slice(&amount.to_le_bytes());
     d.push(decimals);
+    if let Some(fee) = transfer_fee {
+        d.extend_from_slice(&fee.to_le_bytes());
+    }
     d
 }
 
@@ -136,6 +137,27 @@ pub fn build_spl_transfer_message(
     recent_blockhash: &[u8; 32],
     cu_limit: u32,
     cu_price: u64,
+) -> Vec<u8> {
+    build_spl_transfer_message_with_fee(
+        sender_owner, recipient_owner, mint, sender_ata, recipient_ata, token_program,
+        amount, decimals, recent_blockhash, cu_limit, cu_price, None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_spl_transfer_message_with_fee(
+    sender_owner: &[u8; 32],
+    recipient_owner: &[u8; 32],
+    mint: &[u8; 32],
+    sender_ata: &[u8; 32],
+    recipient_ata: &[u8; 32],
+    token_program: &[u8; 32],
+    amount: u64,
+    decimals: u8,
+    recent_blockhash: &[u8; 32],
+    cu_limit: u32,
+    cu_price: u64,
+    transfer_fee: Option<u64>,
 ) -> Vec<u8> {
     let system_program = [0u8; 32];
     let ata_program = program_id(ATA_PROGRAM_B58);
@@ -227,7 +249,7 @@ pub fn build_spl_transfer_message(
     msg.push(IDX_MINT);
     msg.push(IDX_RECIPIENT_ATA);
     msg.push(IDX_SENDER_OWNER); // authority
-    let tc_data = transfer_checked_instruction(amount, decimals);
+    let tc_data = transfer_checked_instruction(amount, decimals, transfer_fee);
     push_compact_u16(tc_data.len() as u16, &mut msg);
     msg.extend_from_slice(&tc_data);
 
@@ -250,6 +272,14 @@ pub struct TransferFeeConfig {
 }
 
 impl TransferFeeConfig {
+    /// Token-2022 rounds up the fee on the gross transfer, then caps it.
+    /// The product of a u64 and a u16 fits in a u128.
+    pub fn fee_for_epoch(&self, epoch: u64, amount: u64) -> u64 {
+        let rate = if epoch >= self.newer.epoch { &self.newer } else { &self.older };
+        let fee = (u128::from(amount) * u128::from(rate.basis_points)).div_ceil(10_000);
+        fee.min(u128::from(rate.maximum_fee)) as u64
+    }
+
     /// Whether either epoch levies a non-zero fee. A config that exists but is
     /// zeroed (bps==0 && max==0 in both epochs) imposes no fee, so a plain
     /// `TransferChecked` is still valid and need not be rejected.
@@ -286,6 +316,7 @@ pub fn token2022_transfer_fee(data: &[u8]) -> Result<Option<TransferFeeConfig>, 
         ));
     }
 
+    let mut config = None;
     let mut off = TOKEN2022_ACCOUNT_TYPE_INDEX + 1;
     while off + 4 <= data.len() {
         let ext_type = u16::from_le_bytes([data[off], data[off + 1]]);
@@ -300,9 +331,12 @@ pub fn token2022_transfer_fee(data: &[u8]) -> Result<Option<TransferFeeConfig>, 
         }
         if ext_type == TOKEN2022_EXT_TRANSFER_FEE_CONFIG {
             let body = &data[body_off..body_end];
-            if body.len() < 108 {
+            if config.is_some() {
+                return Err("token-2022: duplicate TransferFeeConfig".into());
+            }
+            if body.len() != 108 {
                 return Err(format!(
-                    "token-2022 TransferFeeConfig: body length {} < 108",
+                    "token-2022 TransferFeeConfig: body length {} != 108",
                     body.len()
                 ));
             }
@@ -320,11 +354,17 @@ pub fn token2022_transfer_fee(data: &[u8]) -> Result<Option<TransferFeeConfig>, 
                 maximum_fee: le64(&body[98..106]),
                 basis_points: le16(&body[106..108]),
             };
-            return Ok(Some(TransferFeeConfig { older, newer }));
+            if older.basis_points > 10_000 || newer.basis_points > 10_000 {
+                return Err("token-2022: transfer fee above 10,000 basis points".into());
+            }
+            config = Some(TransferFeeConfig { older, newer });
         }
         off = body_end;
     }
-    Ok(None)
+    if data[off..].iter().any(|b| *b != 0) {
+        return Err("token-2022: truncated extension header".into());
+    }
+    Ok(config)
 }
 
 /// Total fee in lamports: the 5000 base signature fee plus
@@ -548,7 +588,7 @@ mod tests {
 
     #[test]
     fn transfer_checked_encodes_opcode_amount_decimals() {
-        let d = transfer_checked_instruction(1_315_764, 6);
+        let d = transfer_checked_instruction(1_315_764, 6, None);
         assert_eq!(d[0], 12);
         assert_eq!(&d[1..9], &1_315_764u64.to_le_bytes());
         assert_eq!(d[9], 6);
@@ -606,6 +646,26 @@ mod tests {
             .expect("extension present");
         assert_eq!(cfg.newer.basis_points, 50);
         assert!(cfg.is_active());
+        data[276..278].copy_from_slice(&10_001u16.to_le_bytes());
+        assert!(token2022_transfer_fee(&data).is_err());
+        data[276..278].copy_from_slice(&50u16.to_le_bytes());
+        data.push(1); // missing extension length
+        assert!(token2022_transfer_fee(&data).is_err());
+        data.pop();
+        data.extend_from_within(166..); // duplicate fee schedule
+        assert!(token2022_transfer_fee(&data).is_err());
+    }
+
+    #[test]
+    fn transfer_fee_uses_epoch_rounds_up_and_caps_without_overflow() {
+        let cfg = TransferFeeConfig {
+            older: TransferFee { epoch: 1, maximum_fee: 4, basis_points: 50 },
+            newer: TransferFee { epoch: 42, maximum_fee: u64::MAX, basis_points: 10_000 },
+        };
+        assert_eq!(cfg.fee_for_epoch(41, 0), 0);
+        assert_eq!(cfg.fee_for_epoch(41, 201), 2);
+        assert_eq!(cfg.fee_for_epoch(41, u64::MAX), 4);
+        assert_eq!(cfg.fee_for_epoch(42, u64::MAX), u64::MAX);
     }
 
     #[test]

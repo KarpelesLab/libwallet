@@ -100,6 +100,14 @@ class TransactionApi {
   ///   a mint asset — creating the recipient's token account when
   ///   needed) and also reports its [TransactionSimulation.fee],
   ///   `effects` and a `recipient_new_account` warning.
+  ///   For Token-2022 mints with a fee schedule, display the gross token
+  ///   amount, [TransactionSimulation.transferFee] and
+  ///   [TransactionSimulation.recipientAmount] separately from the SOL
+  ///   network fee. Pass the reviewed token fee as
+  ///   [UnsignedTransaction.transferFee] when signing. A nonzero fee
+  ///   needs explicit approval, and a changed fee requires a new preview.
+  ///   To keep the previewed priority fee, copy the compute limit and
+  ///   price to the request and omit `priorityLevel` when the price is zero.
   /// - **Bitcoin family** (BTC, LTC, BCH, DOGE, MONA — the `network`):
   ///   an unsigned `to`/`amount` transfer is dry-run — the `from`
   ///   account's coins are selected by the same planner the signer uses
@@ -145,6 +153,33 @@ class TransactionApi {
 
   /// Convenience: sign and send, returning only the final transaction
   /// (no progress events). [keys] is inlined into the request payload.
+  ///
+  /// For SPL transfers, give the recipient's wallet address. The builder
+  /// derives its associated token account. Here `confirmPayment` is the
+  /// app's approval screen. Show the fixed gross [tx] amount, the token
+  /// deduction, net recipient amount and SOL fee before accepting.
+  ///
+  /// ```dart
+  /// final draft = UnsignedTransaction(
+  ///   type: 'transfer', from: accountId, to: ownerAddress,
+  ///   asset: 'solana.mainnet.$mint', network: 'solana.mainnet',
+  ///   amount: tokenAmount, priorityLevel: 'medium',
+  /// );
+  /// final quote = await client.transactions.simulate(draft);
+  /// if (quote.willRevert || !await confirmPayment(draft, quote)) return;
+  /// final approved = UnsignedTransaction(
+  ///   type: draft.type, from: draft.from, to: draft.to,
+  ///   asset: draft.asset, network: draft.network, amount: draft.amount,
+  ///   transferFee: quote.transferFee,
+  ///   computeUnitPrice: quote.computeUnitPrice,
+  ///   computeUnitLimit: quote.computeUnitLimit,
+  /// );
+  /// await client.transactions.signAndSendSimple(approved, keys: keys);
+  /// ```
+  ///
+  /// If the mint's fee changes between review and signing, start again
+  /// with [simulate]. The signed Token-2022 instruction also checks the
+  /// fee on chain, including across an epoch boundary.
   Future<Transaction> signAndSendSimple(
     UnsignedTransaction tx, {
     required List<SigningKey> keys,
@@ -188,8 +223,9 @@ class TransactionApi {
   /// returned value is immediately usable as a transfer/swap input.
   ///
   /// **Token assets** (ERC-20 / SPL) return [max] equal to the full
-  /// on-chain token balance — fees are paid in the chain's native
-  /// currency and don't reduce the spendable token amount. The
+  /// on-chain token balance. The sender pays network fees separately.
+  /// A Token-2022 transfer fee can reduce the amount the recipient
+  /// keeps. Use [simulate] to see that deduction before approval. The
   /// returned [fee] reports the *native-currency* fee a token
   /// transfer would cost (different decimals from [max]); use it to
   /// warn when the user lacks enough native to cover the transfer.

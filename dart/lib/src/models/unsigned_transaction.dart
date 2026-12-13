@@ -68,9 +68,14 @@ class UnsignedTransaction {
   /// hardware wallet's account refuses a non-empty list.
   final List<EvmAccessListEntry>? accessList;
 
-  /// Solana only — compute-unit limit. Leave null for the default (no
-  /// limit instruction on a plain SOL transfer, 1000 CU when it carries a
-  /// priority fee; 30000 CU for an SPL transfer). Ignored on other chains.
+  /// Token-2022 fee in token units, withheld from [amount]. Supply the
+  /// reviewed fee for a mint with a nonzero transfer fee. A changed fee
+  /// requires another review before signing.
+  final Amount? transferFee;
+
+  /// Solana compute-unit limit. Unset for a plain SOL transfer, or 1000
+  /// with a priority fee. The SPL default comes from a draft simulation
+  /// with a margin and falls back to 30000 when unavailable.
   final int? computeUnitLimit;
 
   /// Solana only — compute-unit price in microlamports per CU.
@@ -136,6 +141,7 @@ class UnsignedTransaction {
     this.nonce,
     this.format,
     this.accessList,
+    this.transferFee,
     this.computeUnitLimit,
     this.computeUnitPrice,
     this.priorityLevel,
@@ -236,6 +242,7 @@ class UnsignedTransaction {
         nonce: nonce,
         format: format,
         accessList: accessList,
+        transferFee: transferFee,
         computeUnitLimit: computeUnitLimit,
         computeUnitPrice: computeUnitPrice,
         priorityLevel: priorityLevel,
@@ -264,6 +271,7 @@ class UnsignedTransaction {
     if (accessList != null && accessList!.isNotEmpty) {
       m['accessList'] = accessList!.map((e) => e.toJson()).toList();
     }
+    if (transferFee != null) m['transferFee'] = transferFee!.toJson();
     if (computeUnitLimit != null) m['computeUnitLimit'] = computeUnitLimit;
     if (computeUnitPrice != null) m['computeUnitPrice'] = computeUnitPrice;
     if (priorityLevel != null) m['priorityLevel'] = priorityLevel;

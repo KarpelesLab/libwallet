@@ -68,8 +68,7 @@ class TransactionSimulation {
   ///   signer sets (pinned `gas` / `gasPrice` / `maxFeePerGas`, else the
   ///   node's). An upper bound: EIP-1559 pays base fee + tip ≤
   ///   `maxFeePerGas`, and only the gas actually used is charged.
-  /// - **Solana**: the signature fee of a transfer libwallet built from
-  ///   the tx fields.
+  /// - **Solana**: the signature fee and any priority fee in SOL.
   /// - **Bitcoin family**: [bitcoinFee] (the dry run's coin selection, or
   ///   a raw tx's inputs less its outputs).
   /// - **Tron**: the bandwidth, activation and energy the transfer burns;
@@ -78,6 +77,17 @@ class TransactionSimulation {
   /// Null when it can't be priced (e.g. a raw tx that isn't the account's,
   /// or a transaction that will revert).
   final Amount? fee;
+
+  /// Token-2022 fee withheld from the SPL transfer in the mint's units.
+  /// This is separate from the network [fee] paid in SOL.
+  final Amount? transferFee;
+
+  /// Net tokens received when the mint has a transfer fee schedule.
+  final Amount? recipientAmount;
+
+  /// SPL transfer compute budget and price in microlamports per unit.
+  final int? computeUnitLimit;
+  final int? computeUnitPrice;
 
   /// Tron: the most the transaction can burn (a TRC-20 transfer's
   /// `feeLimit` plus bandwidth). Equals [fee] for TRX transfers, and is
@@ -166,6 +176,10 @@ class TransactionSimulation {
     this.gasPrice,
     this.maxPriorityFeePerGas,
     this.fee,
+    this.transferFee,
+    this.recipientAmount,
+    this.computeUnitLimit,
+    this.computeUnitPrice,
     this.maxFee,
     this.energyEstimate,
     this.feeLimit,
@@ -227,6 +241,14 @@ class TransactionSimulation {
       gasLimit: (json['gasLimit'] as num?)?.toInt(),
       gasPrice: json['gasPrice'] as String?,
       maxPriorityFeePerGas: json['maxPriorityFeePerGas'] as String?,
+      transferFee: json['transferFee'] != null
+          ? Amount.fromJson(json['transferFee'])
+          : null,
+      recipientAmount: json['recipientAmount'] != null
+          ? Amount.fromJson(json['recipientAmount'])
+          : null,
+      computeUnitLimit: json['computeUnitLimit'] as int?,
+      computeUnitPrice: json['computeUnitPrice'] as int?,
       fee: json['fee'] != null ? Amount.fromJson(json['fee']) : null,
       maxFee: json['maxFee'] != null ? Amount.fromJson(json['maxFee']) : null,
       energyEstimate: (json['energyEstimate'] as num?)?.toInt(),
@@ -375,6 +397,8 @@ class WarningSeverity {
 /// - `recipient_is_contract` (severity `warn`) — EVM: sending native
 ///   currency to a contract address. Funds can be permanently lost
 ///   if the contract has no payable fallback.
+/// - `token_transfer_fee` (severity `warn`) — the Token-2022 mint withholds
+///   a fee from the recipient.
 /// - `recipient_new_account` (severity `info`) — Solana / Tron: recipient
 ///   account doesn't exist yet and will be created by this transfer
 ///   (on Tron that costs an extra 1 TRX, included in the fee).

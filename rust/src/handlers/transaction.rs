@@ -169,7 +169,7 @@ fn validate_solana(env: &Env, params: &Value, tx: &Value, typ: &str) -> ApiResul
     let rpc = super::resolve_rpc_for_kind(env, params, "solana")?;
     let built = crate::rt::block_on(super::solana_build::build_unsigned(env, &account, &net, &rpc, tx))?;
     let network = if net.id.is_empty() { format!("{}.{}", net.kind, net.chain_id) } else { net.id.clone() };
-    Ok(json!({
+    let mut out = json!({
         "valid": true,
         "type": typ,
         "asset": tx.get("asset").and_then(Value::as_str).unwrap_or(""),
@@ -181,7 +181,9 @@ fn validate_solana(env: &Env, params: &Value, tx: &Value, typ: &str) -> ApiResul
         "recentBlockhash": built.blockhash,
         "rawEncoding": "base64",
         "raw": base64::engine::general_purpose::STANDARD.encode(built.unsigned_tx()),
-    }))
+    });
+    built.add_spl_fields(&mut out);
+    Ok(out)
 }
 
 /// `Transaction:backfill` — sweep the current account+network's tx-history
@@ -441,6 +443,7 @@ fn sign_and_send_hardware(
     let mut to = tx.get("to").and_then(Value::as_str).unwrap_or("").to_string();
     let mut value = None;
     let mut data_hex = String::new();
+    let mut solana = None;
     let device_tx = match net.kind.as_str() {
         "evm" => {
             let call_tx = super::simulate::evm_asset_tx(env, net, tx)?;
@@ -465,7 +468,10 @@ fn sign_and_send_hardware(
         }
         "solana" => {
             let built = crate::rt::block_on(super::solana_build::build_unsigned(env, account, net, rpc, tx))?;
-            json!({ "message": bs58::encode(&built.message).into_string() })
+            built.require_reviewed_fee(tx)?;
+            let message = bs58::encode(&built.message).into_string();
+            solana = Some(built);
+            json!({ "message": message })
         }
         "bitcoin" => {
             if to.is_empty() {
@@ -527,14 +533,17 @@ fn sign_and_send_hardware(
         gas_price: st("gasPrice"),
         max_fee_per_gas: st("maxFeePerGas"),
         max_priority_fee_per_gas: st("maxPriorityFeePerGas"),
-        fee: None,
+        fee: solana.as_ref().map(|s| crate::Amount::new_raw(s.fee_lamports.into(), 9)),
         nonce: u("nonce"),
         format: if net.kind != "evm" { String::new() } else if st("maxFeePerGas").is_empty() { "legacy".into() } else { "eip1559".into() },
         raw: base64::engine::general_purpose::STANDARD.encode(&raw),
         hash: hash.clone(),
         url: net.transaction_url(&hash),
         network: if net.id.is_empty() { net.key_prefix() } else { net.id.clone() },
-        amount: tx_amount_field(tx.get("amount")),
+        amount: match &solana {
+            Some(s) => Some(crate::Amount::new_raw(s.amount.into(), s.decimals)),
+            None => tx_amount_field(tx.get("amount")),
+        },
         value,
         data: data_hex,
         created: crate::now_rfc3339(),
@@ -542,7 +551,11 @@ fn sign_and_send_hardware(
         fiat_currency: String::new(),
         fiat_quote: None,
     };
-    Ok(broadcast_receipt(env, &record, None))
+    let mut receipt = broadcast_receipt(env, &record, None);
+    if let Some(built) = solana {
+        built.add_spl_fields(&mut receipt);
+    }
+    Ok(receipt)
 }
 
 /// Solana `Transaction:signAndSend` (Go `signAndSendSolana`): build the unsigned
@@ -552,8 +565,7 @@ fn sign_and_send_hardware(
 /// with the account's shares, broadcast via `sendTransaction`, persist, and
 /// return the Transaction row.
 ///
-/// SPL scope: Token-1 and non-fee Token-2022; a Token-2022 mint with an active
-/// transfer-fee extension is rejected with 501 by the builder.
+/// Both signing paths require approval of a nonzero Token-2022 transfer fee.
 fn sign_and_send_solana(
     env: &Env,
     tx: &Value,
@@ -565,6 +577,7 @@ fn sign_and_send_solana(
     let typ = tx.get("type").and_then(Value::as_str).unwrap_or("transfer");
     let asset = tx.get("asset").and_then(Value::as_str).unwrap_or("");
     let built = crate::rt::block_on(super::solana_build::build_unsigned(env, account, net, rpc, tx))?;
+    built.require_reviewed_fee(tx)?;
 
     let unlock = unlock_from_params(params)?;
     let sig = crate::models::wallet::sign_ed25519_for_account(env, account, &unlock, &built.message)
@@ -609,7 +622,9 @@ fn sign_and_send_solana(
         fiat_currency: String::new(),
         fiat_quote: None,
     };
-    Ok(broadcast_receipt(env, &record, None))
+    let mut receipt = broadcast_receipt(env, &record, None);
+    built.add_spl_fields(&mut receipt);
+    Ok(receipt)
 }
 
 /// Bitcoin `Transaction:signAndSend` (Go `buildBitcoinTx` + `broadcastBitcoinTx`,

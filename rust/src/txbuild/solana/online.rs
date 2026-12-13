@@ -200,8 +200,8 @@ pub(crate) struct MintInfo {
     /// `spl-token` | `spl-token-2022`.
     pub kind: &'static str,
     pub decimals: u8,
-    /// Token-2022 with a non-zero transfer fee: plain TransferChecked fails.
-    pub transfer_fee_active: bool,
+    /// The fee schedule is present only on Token-2022 mints with this extension.
+    pub transfer_fee: Option<crate::solana_spl::TransferFeeConfig>,
 }
 
 /// Parse a mint: its owner names the program, byte 44 is the decimals.
@@ -217,8 +217,8 @@ pub(crate) fn parse_mint(owner: &str, data: &[u8]) -> Result<MintInfo, String> {
     if !is_mint || data[45] != 1 {
         return Err("not an initialized token mint".into());
     }
-    let transfer_fee_active = kind == "spl-token-2022" && crate::solana_spl::token2022_transfer_fee(data)?.is_some_and(|c| c.is_active());
-    Ok(MintInfo { program: ix::token_program(kind)?, kind, decimals: data[44], transfer_fee_active })
+    let transfer_fee = if kind == "spl-token-2022" { crate::solana_spl::token2022_transfer_fee(data)? } else { None };
+    Ok(MintInfo { program: ix::token_program(kind)?, kind, decimals: data[44], transfer_fee })
 }
 
 pub(crate) async fn mint_info(rpc: &str, mint: &str) -> Result<MintInfo, String> {
@@ -338,7 +338,7 @@ pub(crate) async fn prepare(rpc: &str, spec: &mut MessageSpec) -> Result<Vec<Str
             }
             InstructionSpec::TokenTransfer { to, mint, decimals, token_program, create_recipient_ata, payer, .. } => {
                 let info = mint_info(rpc, mint).await.map_err(|e| format!("instructions[{i}]: {e}"))?;
-                if info.transfer_fee_active {
+                if info.transfer_fee.is_some_and(|cfg| cfg.is_active()) {
                     return Err(format!("instructions[{i}]: Token-2022 mint {mint} charges a transfer fee, which a plain TransferChecked cannot pay"));
                 }
                 if let Some(p) = token_program.as_deref() {

@@ -141,7 +141,7 @@ const TOKEN_ACCOUNT: &str = "9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin";
 /// An account owned by the SPL Token program (a mint when `decimals` > 0).
 fn spl_account(decimals: u8) -> Value {
     use base64::Engine as _;
-    let mut data = vec![0u8; 165];
+    let mut data = vec![0u8; if decimals > 0 { 82 } else { 165 }];
     data[44] = decimals;
     data[45] = 1;
     json!({"context":{"slot":1},"value":{

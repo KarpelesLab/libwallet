@@ -7,25 +7,23 @@
 //! Async (chain I/O over `rpc::call_async`) so the browser's simulate path runs
 //! the very same code; native callers drive it with `crate::rt::block_on`.
 
-use base64::Engine as _;
 use serde_json::{json, Value};
 
 use crate::models::account::Account;
 use crate::models::network::Network;
+use crate::txbuild::solana::online;
 use crate::Env;
 
 use super::ApiError;
 
 /// An SPL mint resolved from a tx `asset`: its owning token program and
-/// decimals, plus the raw mint account data when it was already fetched.
+/// decimals, and optional on-chain transfer fee schedule.
 pub(crate) struct SplMint {
     pub mint: [u8; 32],
     pub mint_b58: String,
     pub program: [u8; 32],
-    /// `spl-token` | `spl-token-2022`.
-    pub kind: String,
     pub decimals: u8,
-    data: Option<Vec<u8>>,
+    fee_config: Option<crate::solana_spl::TransferFeeConfig>,
 }
 
 /// A built, unsigned Solana transfer.
@@ -34,7 +32,11 @@ pub(crate) struct UnsignedSolana {
     pub message: Vec<u8>,
     /// Network fee in lamports (base signature fee + any priority fee).
     pub fee_lamports: u64,
-    /// Transferred amount: lamports, or the token's base units.
+    /// Token-2022 fee withheld from the recipient, in the mint's base units.
+    pub transfer_fee: Option<u64>,
+    pub cu_limit: u32,
+    pub cu_price: u64,
+    /// Gross amount: lamports, or the token's base units.
     pub amount: u64,
     /// Decimals of [`Self::amount`] (9 for SOL, the mint's for SPL).
     pub decimals: i64,
@@ -51,6 +53,29 @@ pub(crate) struct UnsignedSolana {
 }
 
 impl UnsignedSolana {
+    /// Keep the network fee in SOL and any fee withheld by the mint separate.
+    pub fn add_spl_fields(&self, out: &mut Value) {
+        if self.token.is_none() {
+            return;
+        }
+        out["computeUnitLimit"] = json!(self.cu_limit);
+        out["computeUnitPrice"] = json!(self.cu_price);
+        if let Some(fee) = self.transfer_fee {
+            out["transferFee"] = json!(crate::Amount::new_raw(fee.into(), self.decimals));
+            out["recipientAmount"] = json!(crate::Amount::new_raw((self.amount - fee).into(), self.decimals));
+        }
+    }
+
+    /// Signing needs explicit approval of a nonzero token fee. A provided
+    /// amount was already checked against the current epoch by the builder.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn require_reviewed_fee(&self, tx: &Value) -> Result<(), ApiError> {
+        if self.transfer_fee.unwrap_or_default() > 0 && tx.get("transferFee").is_none() {
+            return Err(ApiError::new(400, "review the Token-2022 fee with Transaction:simulate or Transaction:validate and supply transferFee"));
+        }
+        Ok(())
+    }
+
     /// The wire transaction with an all-zero signature slot — what
     /// `simulateTransaction` (sigVerify false) and an external signer take.
     pub fn unsigned_tx(&self) -> Vec<u8> {
@@ -113,29 +138,23 @@ pub(crate) async fn resolve_spl_asset(
             found
         }
     };
-    if let Some(t) = row {
+    // A registered Token-1 mint has no fee extension. Token-2022 must
+    // always be re-read because its fee schedule can change on chain.
+    if let Some(t) = row.as_ref().filter(|t| t.kind == "spl-token") {
         let program = crate::solana_spl::token_program_for_type(&t.kind).map_err(|e| ApiError::new(400, e))?;
         let decimals = u8::try_from(t.decimals).map_err(|_| ApiError::new(400, "token decimals out of range"))?;
-        return Ok(Some(SplMint { mint, mint_b58, program, kind: t.kind, decimals, data: None }));
+        return Ok(Some(SplMint { mint, mint_b58, program, decimals, fee_config: None }));
     }
-
-    // Unregistered: read the mint account.
-    let (owner, data) = fetch_account(rpc, &mint_b58)
-        .await?
-        .ok_or_else(|| ApiError::new(400, format!("SPL mint {mint_b58} not found on chain")))?;
-    let kind = match owner.as_str() {
-        crate::solana_spl::SPL_TOKEN_PROGRAM_B58 => "spl-token",
-        crate::solana_spl::TOKEN_2022_PROGRAM_B58 => "spl-token-2022",
-        _ => return Err(ApiError::new(400, format!("{mint_b58} is not an SPL token mint"))),
-    };
-    let decimals = *data.get(44).ok_or_else(|| ApiError::new(502, format!("mint {mint_b58}: short account data")))?;
-    let program = crate::solana_spl::token_program_for_type(kind).map_err(|e| ApiError::new(400, e))?;
-    Ok(Some(SplMint { mint, mint_b58, program, kind: kind.to_string(), decimals, data: Some(data) }))
+    let info = online::mint_info(rpc, &mint_b58).await.map_err(|e| ApiError::new(502, e))?;
+    if row.is_some_and(|t| t.kind != info.kind || u8::try_from(t.decimals) != Ok(info.decimals)) {
+        return Err(ApiError::new(400, "registered token program or decimals disagree with the mint"));
+    }
+    Ok(Some(SplMint { mint, mint_b58, program: info.program, decimals: info.decimals, fee_config: info.transfer_fee }))
 }
 
 /// Build the unsigned transfer a tx describes (Go `buildSolanaTx`): a
 /// SystemProgram transfer for native SOL, or for an SPL `asset` an idempotent
-/// recipient-ATA create followed by `TransferChecked`. Resolves the MAX amount
+/// recipient-ATA create and checked transfer. Resolves the MAX amount
 /// sentinel on native sends (balance − fee − rent reserves) and anchors the
 /// message on a freshly fetched blockhash.
 pub(crate) async fn build_unsigned(
@@ -186,6 +205,9 @@ pub(crate) async fn build_unsigned(
         return Ok(UnsignedSolana {
             message: crate::solana::build_transfer_message_with_budget(&from, &to, lamports, &blockhash, cu_limit, cu_price),
             fee_lamports: fee,
+            transfer_fee: None,
+            cu_limit,
+            cu_price,
             amount: lamports,
             decimals: 9,
             amount_was_max,
@@ -202,67 +224,60 @@ pub(crate) async fn build_unsigned(
     }
     let amount = amount_u64(tx, i64::from(token.decimals))?;
 
-    // Token-2022: an active transfer-fee extension needs the fee-carrying
-    // instruction the Go build emits — out of scope here, so fail closed rather
-    // than build a plain TransferChecked the program would revert.
-    if token.kind == "spl-token-2022" {
-        let data = match &token.data {
-            Some(d) => d.clone(),
-            None => fetch_account(rpc, &token.mint_b58)
-                .await?
-                .map(|(_, d)| d)
-                .ok_or_else(|| ApiError::new(502, format!("mint {} not found or missing data", token.mint_b58)))?,
-        };
-        if let Some(cfg) = crate::solana_spl::token2022_transfer_fee(&data).map_err(|e| ApiError::new(502, e))? {
-            if cfg.is_active() {
-                return Err(ApiError::new(
-                    501,
-                    "Token-2022 mints with an active transfer-fee extension are not supported yet",
-                ));
-            }
+    // Pin even a zero fee for a mint with the extension: an epoch
+    // transition must not change the amount the recipient keeps.
+    let transfer_fee = match token.fee_config {
+        None => None,
+        Some(config) if !config.is_active() => Some(0),
+        Some(config) => {
+            let reply = Box::pin(crate::rpc::call_async(rpc, "getEpochInfo", json!([{ "commitment": "confirmed" }])))
+                .await
+                .map_err(ApiError::internal)?;
+            let epoch = reply["epoch"].as_u64().ok_or_else(|| ApiError::new(502, "getEpochInfo: missing epoch"))?;
+            Some(config.fee_for_epoch(epoch, amount))
+        }
+    };
+    if let Some(expected) = tx.get("transferFee") {
+        let reviewed = super::simulate::amount_bigint(Some(expected), token.decimals.into())?;
+        if reviewed != Some(transfer_fee.unwrap_or_default().into()) {
+            return Err(ApiError::new(400, "transferFee differs from the current mint fee. Review the transfer again."));
         }
     }
 
-    // `to` is the recipient *owner*: the ATA is derived from it. A token
-    // account given as `to` (an ATA is off-curve, a keypair token account is
-    // not, so every recipient is checked) would get an ATA of its own that
-    // nobody can spend from — the tokens would be lost. Accounts of other
-    // programs (PDAs of a vault, a multisig...) remain valid owners.
-    if let Some((owner, _)) = fetch_account(rpc, to_b58).await? {
-        if owner == crate::solana_spl::SPL_TOKEN_PROGRAM_B58 || owner == crate::solana_spl::TOKEN_2022_PROGRAM_B58 {
-            return Err(ApiError::new(
-                400,
-                format!("recipient {to_b58} is a token account, not a wallet address; send to the wallet that owns it"),
-            ));
-        }
-    }
+    // A recipient token account would receive an ATA of its own that
+    // nobody could spend from. The recipient must be the owner.
+    online::check_token_recipient(rpc, to_b58).await.map_err(|e| ApiError::new(400, e))?;
 
     let sender_ata = crate::solana_spl::derive_ata(&from, &token.mint, &token.program)
         .ok_or_else(|| ApiError::new(500, "failed to derive sender ATA"))?;
     let recipient_ata = crate::solana_spl::derive_ata(&to, &token.mint, &token.program)
         .ok_or_else(|| ApiError::new(500, "failed to derive recipient ATA"))?;
-    // A caller may pin computeUnitLimit / computeUnitPrice (or ask for a
-    // priorityLevel); otherwise the fixed SPL default limit (covers the
-    // ATA-create prelude) and no priority price.
-    let cu_limit = pinned_cu_limit(tx).unwrap_or(crate::solana_spl::SPL_DEFAULT_CU_LIMIT);
     let cu_price = Box::pin(priority_price(rpc, tx, &[from, sender_ata, recipient_ata])).await;
     let (blockhash, bh_b58) = recent_blockhash(rpc).await?;
-    let message = crate::solana_spl::build_spl_transfer_message(
-        &from,
-        &to,
-        &token.mint,
-        &sender_ata,
-        &recipient_ata,
-        &token.program,
-        amount,
-        token.decimals,
-        &blockhash,
-        cu_limit,
-        cu_price,
-    );
+    let build = |limit, price| {
+        crate::solana_spl::build_spl_transfer_message_with_fee(
+            &from, &to, &token.mint, &sender_ata, &recipient_ata, &token.program,
+            amount, token.decimals, &blockhash, limit, price, transfer_fee,
+        )
+    };
+    let cu_limit = match pinned_cu_limit(tx) {
+        Some(limit) => limit,
+        None => {
+            // Include a price instruction when needed, but avoid charging
+            // the simulation for the generous draft limit at the real price.
+            let draft = build(200_000, u64::from(cu_price > 0));
+            let raw = crate::solana::assemble_tx(&draft, &[0; 64]);
+            let sim = Box::pin(super::simulate::run_solana_simulation(rpc, &raw, true)).await;
+            spl_limit(&sim)
+        }
+    };
+    let message = build(cu_limit, cu_price);
     Ok(UnsignedSolana {
         message,
         fee_lamports: crate::solana_spl::fee_lamports(cu_limit, cu_price),
+        transfer_fee,
+        cu_limit,
+        cu_price,
         amount,
         decimals: token.decimals as i64,
         amount_was_max,
@@ -332,25 +347,15 @@ pub(crate) async fn account_exists(rpc: &str, address: &str) -> Option<bool> {
     Some(info.get("value").map(|v| !v.is_null()).unwrap_or(false))
 }
 
-/// `getAccountInfo` (base64): the owner program (base58) and decoded data, or
-/// `None` when the account doesn't exist.
-async fn fetch_account(rpc: &str, address: &str) -> Result<Option<(String, Vec<u8>)>, ApiError> {
-    let resp = crate::rpc::call_async(rpc, "getAccountInfo", json!([address, { "encoding": "base64" }]))
-        .await
-        .map_err(ApiError::internal)?;
-    let Some(value) = resp.get("value").filter(|v| !v.is_null()) else {
-        return Ok(None);
-    };
-    let owner = value.get("owner").and_then(Value::as_str).unwrap_or("").to_string();
-    let data_b64 = value
-        .get("data")
-        .and_then(|d| d.get(0))
-        .and_then(Value::as_str)
-        .ok_or_else(|| ApiError::new(502, format!("account {address} missing data")))?;
-    let data = base64::engine::general_purpose::STANDARD
-        .decode(data_b64)
-        .map_err(|e| ApiError::new(502, format!("bad base64 account data: {e}")))?;
-    Ok(Some((owner, data)))
+/// Reserve 10% or 1,000 CU, whichever is larger. A node that cannot
+/// measure the draft leaves the conservative ATA-creation budget in place.
+fn spl_limit(sim: &Value) -> u32 {
+    match sim["unitsConsumed"].as_u64() {
+        Some(n) if sim["willRevert"] == false && (1..=u64::from(MAX_CU_LIMIT)).contains(&n) => {
+            (n + n.div_ceil(10).max(1_000)).min(u64::from(MAX_CU_LIMIT)) as u32
+        }
+        _ => crate::solana_spl::SPL_DEFAULT_CU_LIMIT,
+    }
 }
 
 /// A recent blockhash (finalized, matching Go's commitment), raw and base58.
@@ -391,4 +396,20 @@ fn b58_32(s: &str) -> Result<[u8; 32], ApiError> {
         .ok()
         .and_then(|v| <[u8; 32]>::try_from(v).ok())
         .ok_or_else(|| ApiError::new(400, format!("bad base58 32-byte value: {s}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spl_compute_margin_fallback_and_cap() {
+        let measured = |n| spl_limit(&json!({"unitsConsumed":n, "willRevert":false}));
+        assert_eq!(measured(6_200), 7_200);
+        assert_eq!(measured(15_001), 16_502);
+        assert_eq!(measured(1_300_000), MAX_CU_LIMIT);
+        assert_eq!(measured(0), crate::solana_spl::SPL_DEFAULT_CU_LIMIT);
+        assert_eq!(spl_limit(&json!({"willRevert":true, "unitsConsumed":7})), crate::solana_spl::SPL_DEFAULT_CU_LIMIT);
+        assert_eq!(spl_limit(&json!({})), crate::solana_spl::SPL_DEFAULT_CU_LIMIT);
+    }
 }

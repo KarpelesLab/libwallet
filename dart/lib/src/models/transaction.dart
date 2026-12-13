@@ -34,6 +34,17 @@ class Transaction {
   /// Transaction fee amount.
   final Amount? fee;
 
+  /// Token-2022 fee withheld from the SPL transfer in the mint's units.
+  /// This is separate from the network [fee] paid in SOL.
+  final Amount? transferFee;
+
+  /// Net tokens received when the mint has a transfer fee schedule.
+  final Amount? recipientAmount;
+
+  /// SPL transfer compute budget and price in microlamports per unit.
+  final int? computeUnitLimit;
+  final int? computeUnitPrice;
+
   /// Sender nonce (sequence number).
   final int nonce;
 
@@ -118,6 +129,10 @@ class Transaction {
     this.maxFeePerGas,
     this.maxPriorityFeePerGas,
     this.fee,
+    this.transferFee,
+    this.recipientAmount,
+    this.computeUnitLimit,
+    this.computeUnitPrice,
     required this.nonce,
     this.format,
     this.raw,
@@ -150,6 +165,14 @@ class Transaction {
           json['maxFeePerGas'] as String? ?? json['MaxFeePerGas'] as String?,
       maxPriorityFeePerGas: json['maxPriorityFeePerGas'] as String? ??
           json['MaxPriorityFeePerGas'] as String?,
+      transferFee: json['transferFee'] != null
+          ? Amount.fromJson(json['transferFee'])
+          : null,
+      recipientAmount: json['recipientAmount'] != null
+          ? Amount.fromJson(json['recipientAmount'])
+          : null,
+      computeUnitLimit: json['computeUnitLimit'] as int?,
+      computeUnitPrice: json['computeUnitPrice'] as int?,
       fee: json['fee'] != null
           ? Amount.fromJson(json['fee'])
           : json['Fee'] != null
@@ -202,6 +225,10 @@ class TransactionValidation {
   final String? recentBlockhash;
 
   String get type => transaction.type;
+  Amount? get transferFee => transaction.transferFee;
+  Amount? get recipientAmount => transaction.recipientAmount;
+  int? get computeUnitLimit => transaction.computeUnitLimit;
+  int? get computeUnitPrice => transaction.computeUnitPrice;
 
   const TransactionValidation({
     required this.valid,

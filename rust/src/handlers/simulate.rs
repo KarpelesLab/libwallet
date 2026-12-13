@@ -798,6 +798,15 @@ async fn simulate_solana(env: &Env, params: &Value, tx: &Value) -> ApiResult {
             }
         }
         Some(token) => {
+            built.add_spl_fields(&mut out);
+            if let Some(fee) = built.transfer_fee.filter(|f| *f > 0) {
+                warnings.push(json!({
+                    "code": "token_transfer_fee",
+                    "severity": "warn",
+                    "message": format!("Token-2022 withholds {fee} token base units from the transfer. The recipient receives {} base units.", built.amount - fee),
+                    "field": "transferFee",
+                }));
+            }
             out["decodedMethod"] = json!("spl_transfer");
             out["decodedArgs"] = json!({ "token": token.mint_b58, "to": built.to, "amount": amount });
             out["effects"] = json!([{
@@ -823,7 +832,7 @@ async fn simulate_solana(env: &Env, params: &Value, tx: &Value) -> ApiResult {
 /// `simulateTransaction` on wire bytes (signatures unchecked). With
 /// `replace_blockhash` the node swaps in its latest blockhash, so a preview
 /// never fails on an expired anchor.
-async fn run_solana_simulation(rpc: &str, raw: &[u8], replace_blockhash: bool) -> Value {
+pub(crate) async fn run_solana_simulation(rpc: &str, raw: &[u8], replace_blockhash: bool) -> Value {
     let mut cfg = json!({ "sigVerify": false, "encoding": "base64", "commitment": "processed" });
     if replace_blockhash {
         cfg["replaceRecentBlockhash"] = json!(true);

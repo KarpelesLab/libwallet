@@ -508,7 +508,7 @@ fn nonce_and_mint_account_parsing() {
     mint[44] = 6;
     mint[45] = 1;
     let info = online::parse_mint(crate::solana_spl::SPL_TOKEN_PROGRAM_B58, &mint).unwrap();
-    assert_eq!((info.kind, info.decimals, info.transfer_fee_active), ("spl-token", 6, false));
+    assert_eq!((info.kind, info.decimals, info.transfer_fee), ("spl-token", 6, None));
     // A token account (165 bytes) is not a mint.
     assert!(online::parse_mint(crate::solana_spl::SPL_TOKEN_PROGRAM_B58, &[1u8; 165]).is_err());
     assert!(online::parse_mint("11111111111111111111111111111111", &mint).is_err());
