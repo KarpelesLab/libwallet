@@ -15,7 +15,7 @@
 //                                            #   pubspec.yaml
 //
 // CI calls --check on every push (see .github/workflows/dart-test.yml).
-// Releases call this directly: bump → commit → tag → push.
+// For the other release steps see "Managed Release" in ../README.md.
 
 import 'dart:io';
 
@@ -120,11 +120,11 @@ void _setVersion(String from, String to) {
   stdout.writeln('  $_pubspecPath');
   stdout.writeln('  $_versionDartPath');
   stdout.writeln(
-    '\nNext steps:\n'
-    '  1. add a CHANGELOG.md entry for $to\n'
-    '  2. dart analyze && dart test\n'
-    '  3. git add -p && git commit -m "bump Dart package to $to"\n'
-    '  4. git tag v$to && git push origin master v$to',
+    '\nFollow Managed Release in ../README.md.\n'
+    '  1. Update CHANGELOG.md and the Rust manifest and lockfile for $to.\n'
+    '  2. Run Rust and Flutter tests, check the hook layout and dry-run publication.\n'
+    '  3. Push the release commit to master and wait for all four workflows.\n'
+    '  4. Tag the tested commit and push v$to separately. Verify GitHub and pub.dev.',
   );
 }
 

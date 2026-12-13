@@ -132,14 +132,56 @@ The web wallet also has a no-login page for [recovering a Bitfi wallet](web/reco
 
 ## Managed Release
 
-Releases are fully automated. A single `v{X}.{Y}.{Z}` tag triggers both the native library release (with per-platform binaries) and the Dart package publish.
+Use two separate pushes. The first pushes the release commit to `master` for testing. The second pushes the version tag and starts both publication jobs. Run the commands from the repository root, replacing `X.Y.Z` with the intended version.
 
-1. Choose a version `X.Y.Z`. Run `(cd dart && dart run tools/bump_version.dart X.Y.Z)` to update the pubspec and Dart constant. Update `dart/CHANGELOG.md`.
-2. Set the package version in `rust/Cargo.toml`. Run `(cd rust && cargo check && cargo test --locked)`. Review the corresponding package entry in `rust/Cargo.lock` and include the lockfile in the release commit.
-3. Run `(cd dart && dart run tools/bump_version.dart --check)`. Commit the five files and push the release commit to master. Check the native, Flutter and Pages workflows.
-4. Tag that commit with `git tag vX.Y.Z` and push only the release tag with `git push origin vX.Y.Z`.
+### 1. Prepare the package
 
-[Build](.github/workflows/build.yml) uses the checked-in Cargo lockfile for Android arm64, arm and x64, iOS device and simulator, macOS arm64 and x64, Linux x64 and Windows x64. [Publish Dart](.github/workflows/publish-dart.yml) verifies the Dart version, waits for the release assets, records their SHA-256 digests in the package and publishes to pub.dev through OIDC. A push to master alone does not create a package release.
+1. Check the [existing GitHub tags](https://github.com/KarpelesLab/libwallet/tags) and [pub.dev versions](https://pub.dev/packages/libwallet/versions). Choose a version unused on both. A GitHub tag may exist even if Dart publication failed.
+2. Run `(cd dart && dart run tools/bump_version.dart X.Y.Z)` to update `dart/pubspec.yaml` and `dart/lib/src/version.dart`. Add the release notes to `dart/CHANGELOG.md`.
+3. Set the package version in `rust/Cargo.toml`. Run `(cd rust && cargo check && cargo test --locked)`. Review the `libwallet` version in `rust/Cargo.lock` and investigate any unrelated dependency changes.
+4. Check the Dart package with a freshly built local library. See [building from source](dart/README.md#building-from-source) for platform-specific staging.
+
+```bash
+make dart-native
+(
+  cd dart &&
+  flutter pub get &&
+  dart run tools/bump_version.dart --check &&
+  dart analyze lib test hook &&
+  flutter test --concurrency=1 &&
+  dart pub publish --dry-run
+)
+```
+
+**Check the archive layout even when the dry run passes.** Keep only the build entry point `dart/hook/build.dart` in `hook/`. Put helper libraries in `dart/lib/src/`. Pub.dev rejected the extra `hook/native_asset.dart` in 0.5.18 during upload. Local analysis and packaging had accepted that file. The [layout regression test](dart/test/native_asset_test.dart) runs in the host suite. Keep development binaries and repository tools out of the package via [`.pubignore`](dart/.pubignore). The publish job generates `native_checksums.json` after GitHub hosts the binaries.
+
+### 2. Push and verify the release commit
+
+Commit any fixes separately. Review the five release files and push the version commit to `master`.
+
+```bash
+git add -- dart/pubspec.yaml dart/lib/src/version.dart dart/CHANGELOG.md rust/Cargo.toml rust/Cargo.lock
+git diff --cached --check
+git diff --cached
+git commit -m "release X.Y.Z"
+release_commit=$(git rev-parse HEAD)
+git push origin master
+gh run list --branch master --commit "$release_commit"
+```
+
+**Wait for Tests, Build, Dart Tests and Deploy Wallet to Pages to succeed on that exact commit.** Use `gh run watch RUN_ID --exit-status` for each unfinished run. Queued, running and cancelled jobs do not confirm success. If a fix changes the commit, push it and verify the new SHA before tagging.
+
+### 3. Tag the tested commit and verify both publications
+
+```bash
+git tag vX.Y.Z "$release_commit"
+git push origin vX.Y.Z
+gh run list --commit "$release_commit"
+```
+
+Watch the two runs for the tag. [Build](.github/workflows/build.yml) publishes ten GitHub assets covering Android arm64, arm and x64, iOS device and both simulators, macOS arm64 and x64, Linux x64 and Windows x64. [Publish Dart](.github/workflows/publish-dart.yml) waits for all ten, records their SHA-256 digests and publishes to pub.dev. Check `gh release view vX.Y.Z` and the [pub.dev version list](https://pub.dev/packages/libwallet/versions). Verify the published archive's `native_checksums.json` matches the GitHub assets.
+
+If publishing fails, read `gh run view RUN_ID --log-failed` and check pub.dev before retrying. For a transient failure with unchanged sources, rerun the failed tag job. If the package needs a source fix after GitHub has published a release, preserve the existing tag and assets, fix the package, and start again with a fresh patch version. A branch push alone cannot publish through [pub.dev's tag-based automation](https://dart.dev/tools/pub/automated-publishing).
 
 ## License
 
