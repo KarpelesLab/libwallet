@@ -570,7 +570,7 @@ pub async fn sign_bitcoin<T: Transport>(env: &Env, device: &Device<T>, account: 
 
     if tx.get("UTXOs").and_then(Value::as_array).map_or(true, |a| a.is_empty()) {
         let url = rpc.as_deref().ok_or_else(|| bad("no node: pass Transaction.UTXOs, or a Network to discover them"))?;
-        tx = crate::handlers::airgap::prefill_bitcoin(account, &tx, url).await?;
+        tx = crate::handlers::airgap::prefill_bitcoin(env, account, &tx, url).await?;
     }
     require_app(device, "Bitcoin").await?;
 

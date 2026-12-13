@@ -474,6 +474,74 @@ fn import_then_sign_solana_via_sol_signature() {
     LibwalletDestroy(h);
 }
 
+/// The one-shot hardware route must present the very coin the simulation
+/// selected, even when a larger eligible coin is available.
+#[test]
+fn hardware_bitcoin_send_honours_pinned_and_excluded_coins() {
+    use serde_json::{json, Value};
+    let h = new_env();
+    let imported = import_device(h);
+    let btc = account_of(&imported, "bitcoin");
+    let (etx, erx) = channel::<String>();
+    let eud = Box::into_raw(Box::new(etx)) as usize;
+    LibwalletSetEventCallback(h, Some(capture_event as EventCallback), eud);
+    let big = format!("{}:0", "ab".repeat(32));
+    let small = format!("{}:1", "cd".repeat(32));
+    let assets = json!({"assets":[{"asset":"NATIVE","txo":[
+        {"txo":big, "amt":"0.00080000", "path":"m/1/0", "height":500},
+        {"txo":small, "amt":"0.00030000", "path":"m/0/3", "height":0}
+    ]}]});
+    let node = mock_rpc_dispatch(vec![("modchain_assets", assets.to_string()), ("sendrawtransaction", r#""deadbeef""#.into())]);
+    let base = json!({
+        "from":btc["Address"], "type":"bitcoin_transfer", "asset":"bitcoin.bitcoin.NATIVE",
+        "RPC":node, "Network":"bitcoin.bitcoin", "bitcoinFeeRate":2,
+        "to":"bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4", "amount":"20000"
+    });
+    for (field, reference) in [("utxos", &small), ("excludeUtxos", &big)] {
+        let mut params = base.clone();
+        params[field] = json!([reference]);
+        let sim = request(h, &json!({"path":"Transaction:simulate", "params":params}).to_string());
+        assert_eq!(sim["data"]["bitcoinInputs"][0]["txid"], "cd".repeat(32), "{sim}");
+        let body = json!({"path":"Transaction:signAndSend", "params":params}).to_string();
+        let call = std::thread::spawn(move || request(h, &body));
+        let req = loop {
+            let ev: Value = serde_json::from_str(&erx.recv_timeout(Duration::from_secs(10)).expect("airgap:sign event")).unwrap();
+            if ev["event"] == "airgap:sign" {
+                break ev["data"]["request"].clone();
+            }
+        };
+        let payload = &req["payload"];
+        assert_eq!(payload["summary"]["inputs"], 1, "{payload}");
+        assert_eq!(payload["summary"]["amount_sats"], 20_000);
+        assert_eq!(payload["summary"]["fee_sats"], sim["data"]["bitcoinFee"]);
+        assert_eq!(payload["summary"]["change_sats"], sim["data"]["bitcoinChange"]);
+        let psbt = payload["psbt"].as_str().unwrap();
+        assert_eq!(psbt_paths(psbt), ["m/84'/0'/0'/0/3", "m/84'/0'/0'/1/1"]);
+        // Only the smaller coin's key signs this request.
+        let raw = base64::engine::general_purpose::STANDARD.decode(psbt).unwrap();
+        let k = libwallet::hdderive::derive_privkey_from_seed(&seed(), "secp256k1", "m/84'/0'/0'/0/3").unwrap();
+        let sk = outscript::crypto::secp256k1::SecpPrivateKey::from_bytes(&k).unwrap();
+        let (signed, count) = outscript::psbt::Psbt::parse(&raw).unwrap().sign_to_vec(&sk).unwrap();
+        assert_eq!(count, 1);
+        let frames = ur_parts(registry::UR_PSBT, &registry::psbt_to_cbor(&signed), Some(100), None).unwrap();
+        let submitted = request(h, &json!({"path":"Airgap:submitSignature", "params":{
+            "RequestId":req["request_id"], "Parts":frames
+        }}).to_string());
+        assert_eq!(submitted["data"]["delivered"], true, "{submitted}");
+        let sent = call.join().unwrap();
+        assert_eq!(sent["data"]["hash"], "deadbeef", "{sent}");
+    }
+
+    for extra in [json!({"utxos":[null]}), json!({"excludeUtxos":[false]}), json!({"utxos":[small],"confirmedOnly":true})] {
+        let mut params = base.clone();
+        params.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        let sent = request(h, &json!({"path":"Transaction:signAndSend","params":params}).to_string());
+        assert_eq!(sent["result"], "error", "{sent}");
+    }
+    LibwalletDestroy(h);
+    drop(unsafe { Box::from_raw(eud as *mut Sender<String>) });
+}
+
 #[test]
 fn import_then_sign_bitcoin_via_psbt() {
     use outscript::psbt::Psbt;

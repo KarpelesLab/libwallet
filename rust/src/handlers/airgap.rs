@@ -250,44 +250,42 @@ pub(crate) fn bitcoin_chain_and_rpc(env: &Env, params: &Value, account: &crate::
 /// At most this many previous transactions are fetched for one spend.
 const MAX_PREV_TXS: usize = 50;
 
-/// A bitcoin `Transaction` with what the PSBT builder would ask the node for:
-/// the account's `UTXOs` (unless given) and — best effort — `PrevTxs`, the
-/// previous transactions of the inputs the builder will pick, which let a
-/// signer verify the amounts it shows. The builder only embeds a previous
-/// transaction that hashes to its input's txid.
-pub(crate) async fn prefill_bitcoin(account: &crate::models::account::Account, tx: &Value, url: &str) -> Result<Value, ApiError> {
-    let mut tx = tx.clone();
+/// Turn an online one-shot spend into an explicit PSBT plan before
+/// fetching the selected inputs' previous transactions, best effort.
+pub(crate) async fn prefill_bitcoin(env: &Env, account: &crate::models::account::Account, tx: &Value, url: &str) -> Result<Value, ApiError> {
     if !tx.is_object() {
         return Err(ApiError::new(400, "Transaction must be an object"));
     }
     if tx.get("UTXOs").and_then(Value::as_array).is_some_and(|a| !a.is_empty()) {
-        return Ok(tx);
+        return Ok(tx.clone());
+    }
+    if tx.get("Outputs").and_then(Value::as_array).is_some_and(|a| !a.is_empty()) {
+        return Err(ApiError::new(400, "explicit Outputs need UTXOs (use Account:prepareTransaction)"));
     }
     let xpub = account.xpub().map_err(ApiError::internal)?;
     let assets = crate::rpc::call_async(url, "modchain_assets", json!([xpub])).await.map_err(ApiError::internal)?;
     let all = crate::bitcoin::parse_native_utxos(&assets).map_err(ApiError::internal)?;
-    tx["UTXOs"] = Value::Array(all.iter().map(|u| json!({ "txo": u.txo, "amount_sats": u.amount_sats, "height": u.height, "path": u.path, "script": u.script })).collect());
-
-    let want = tx.get("Amount").or_else(|| tx.get("amount")).and_then(Value::as_u64).unwrap_or(0);
-    let fee_rate = tx.get("FeeRate").and_then(Value::as_u64).unwrap_or(10);
-    if tx.get("PrevTxs").is_none() {
-        if let Ok((selected, _)) = crate::bitcoin::select_utxos(&all, want, fee_rate) {
-            let mut prev = serde_json::Map::new();
-            for u in selected.iter().take(MAX_PREV_TXS) {
-                let Some((txid, _)) = u.txo.split_once(':') else { continue };
-                if prev.contains_key(txid) {
-                    continue;
-                }
-                if let Ok(Value::String(raw)) = crate::rpc::call_async(url, "getrawtransaction", json!([txid])).await {
-                    prev.insert(txid.to_owned(), Value::String(raw));
-                }
+    let script = super::account::own_script(env, account);
+    let plan = airgap::sign::bitcoin_auto_plan(account, script.as_deref().unwrap_or("p2wpkh"), tx, &all).map_err(bad)?;
+    let mut prepared = plan.to_json();
+    if let Some(prev) = tx.get("PrevTxs") {
+        prepared["PrevTxs"] = prev.clone();
+    } else {
+        let mut prev = serde_json::Map::new();
+        for input in plan.inputs.iter().take(MAX_PREV_TXS) {
+            let Some((txid, _)) = input.utxo.txo.split_once(':') else { continue };
+            if prev.contains_key(txid) {
+                continue;
             }
-            if !prev.is_empty() {
-                tx["PrevTxs"] = Value::Object(prev);
+            if let Ok(Value::String(raw)) = crate::rpc::call_async(url, "getrawtransaction", json!([txid])).await {
+                prev.insert(txid.to_owned(), Value::String(raw));
             }
         }
+        if !prev.is_empty() {
+            prepared["PrevTxs"] = Value::Object(prev);
+        }
     }
-    Ok(tx)
+    Ok(prepared)
 }
 
 /// The account's `Transaction`, completed from the node `url` (when there is
@@ -295,7 +293,7 @@ pub(crate) async fn prefill_bitcoin(account: &crate::models::account::Account, t
 async fn prefill(env: &Env, account: &crate::models::account::Account, params: &Value, tx: &Value, url: Option<&str>) -> Result<Value, ApiError> {
     let Some(url) = url else { return Ok(tx.clone()) };
     match account.kind.as_str() {
-        "bitcoin" => prefill_bitcoin(account, tx, url).await,
+        "bitcoin" => prefill_bitcoin(env, account, tx, url).await,
         "ethereum" => {
             let mut p = json!({ "Transaction": tx });
             // The EVM chain id is the signature's replay domain: it is pinned

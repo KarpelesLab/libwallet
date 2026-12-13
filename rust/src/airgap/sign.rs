@@ -378,39 +378,36 @@ fn check_chain_account(env: &Env, account: &Account, info: &AccountKeyInfo, chai
     Ok(())
 }
 
+/// Plan a one-shot PSBT spend exactly as the preview does. Online adapters
+/// pass the resulting explicit transaction on so the device sees the inputs
+/// whose previous transactions were fetched. Offline requests use it here.
+pub(crate) fn bitcoin_auto_plan(
+    account: &Account,
+    script: &str,
+    tx: &Json,
+    all: &[crate::bitcoin::DiscoveredUtxo],
+) -> Result<crate::bitcoin::TransferPlan> {
+    if tx.get("Memo").is_some_and(|m| !m.is_null() && m.as_str() != Some("")) {
+        return Err(Error::Env("Transaction.Memo is text, on a prepared transaction ({UTXOs, Outputs})".into()));
+    }
+    let to = tx.get("To").or_else(|| tx.get("to")).and_then(Json::as_str).ok_or_else(|| Error::Env("Transaction.To (or Outputs) required".into()))?;
+    let amount = tx.get("Amount").or_else(|| tx.get("amount")).and_then(Json::as_u64).ok_or_else(|| Error::Env("Transaction.Amount (sats) required".into()))?;
+    let fee_rate = tx.get("FeeRate").and_then(Json::as_u64).unwrap_or(10);
+    let chain_id = tx.get("ChainId").and_then(Json::as_str).unwrap_or("bitcoin");
+    let control = crate::handlers::account::coin_control(tx).map_err(|e| Error::Env(e.message))?;
+    let spend = crate::bitcoin::Spend::Outputs(vec![(to.to_owned(), amount)]);
+    crate::bitcoin::plan_transfer(account, chain_id, Some(script), &spend, fee_rate, all, &control)
+}
+
 fn build_bitcoin(env: &Env, account: &Account, info: &AccountKeyInfo, tx: &Json, framing: &Framing, rpc: Option<&str>, rid: &str) -> Result<Built> {
     use crate::bitcoin::DiscoveredUtxo;
     use outscript::btcraw::{RawTx, RawTxIn, RawTxOut};
     use outscript::psbt::Psbt;
 
-    // Two shapes: `{To, Amount}` — inputs are selected and the change comes
-    // back to the account — or `{UTXOs, Outputs}`, the software path's
-    // explicit one: every listed input is spent, the outputs are exactly the
-    // ones listed, and what is left over is the fee.
-    let explicit: Option<Vec<(String, u64, Option<String>)>> = match tx.get("Outputs").and_then(Json::as_array) {
-        Some(arr) if !arr.is_empty() => Some(
-            arr.iter()
-                .map(|o| {
-                    let address = o.get("address").and_then(Json::as_str).ok_or_else(|| Error::Env("output address required".into()))?;
-                    let amount = o.get("amount").and_then(Json::as_u64).ok_or_else(|| Error::Env("output amount (sats) required".into()))?;
-                    Ok((address.to_owned(), amount, o.get("path").and_then(Json::as_str).map(str::to_owned)))
-                })
-                .collect::<Result<_>>()?,
-        ),
-        _ => None,
-    };
-    // A memo (`OP_RETURN` output, last) is only taken with explicit outputs.
     let memo = tx.get("Memo").and_then(Json::as_str).filter(|m| !m.is_empty());
-    if tx.get("Memo").is_some_and(|m| !m.is_null() && !m.is_string()) || (memo.is_some() && explicit.is_none()) {
-        return Err(Error::Env("Transaction.Memo is text, on a prepared transaction ({UTXOs, Outputs})".into()));
+    if tx.get("Memo").is_some_and(|m| !m.is_null() && !m.is_string()) {
+        return Err(Error::Env("Transaction.Memo must be text".into()));
     }
-    let (to, want_sats) = match &explicit {
-        Some(outs) => (outs[0].0.as_str(), outs.iter().map(|o| o.1).sum::<u64>()),
-        None => (
-            tx.get("To").or_else(|| tx.get("to")).and_then(Json::as_str).ok_or_else(|| Error::Env("Transaction.To (or Outputs) required".into()))?,
-            tx.get("Amount").or_else(|| tx.get("amount")).and_then(Json::as_u64).ok_or_else(|| Error::Env("Transaction.Amount (sats) required".into()))?,
-        ),
-    };
     let fee_rate = tx.get("FeeRate").and_then(Json::as_u64).unwrap_or(10);
     let chain_id = tx.get("ChainId").and_then(Json::as_str).unwrap_or("bitcoin");
     let script = if info.script.is_empty() { "p2wpkh" } else { info.script.as_str() };
@@ -451,21 +448,37 @@ fn build_bitcoin(env: &Env, account: &Account, info: &AccountKeyInfo, tx: &Json,
     if all.is_empty() {
         return Err(Error::Env("no spendable UTXOs".into()));
     }
-    let (selected, fee, change) = match &explicit {
-        Some(_) => {
-            let total_in: u64 = all.iter().map(|u| u.amount_sats).sum();
-            let fee = total_in.checked_sub(want_sats).ok_or_else(|| Error::Env(format!("insufficient funds: inputs {total_in} < outputs {want_sats}")))?;
-            (all.clone(), fee, 0)
+    // A prepared transaction spends every listed input, in order. A direct
+    // {To, Amount} request still needs selection from the supplied coins.
+    let (selected, outputs) = match tx.get("Outputs").and_then(Json::as_array).filter(|a| !a.is_empty()) {
+        Some(arr) => {
+            let control = crate::handlers::account::coin_control(tx).map_err(|e| Error::Env(e.message))?;
+            if !control.inputs.is_empty() || !control.exclude.is_empty() || control.confirmed_only {
+                return Err(Error::Env("apply coin control in Account:prepareTransaction before signing explicit outputs".into()));
+            }
+            let outputs = arr.iter().map(|o| {
+                let address = o.get("address").and_then(Json::as_str).ok_or_else(|| Error::Env("output address required".into()))?;
+                let amount = o.get("amount").and_then(Json::as_u64).ok_or_else(|| Error::Env("output amount (sats) required".into()))?;
+                Ok(crate::bitcoin::PlannedOutput { address: address.to_owned(), amount, path: o.get("path").and_then(Json::as_str).map(str::to_owned) })
+            }).collect::<Result<Vec<_>>>()?;
+            (all, outputs)
         }
         None => {
-            let (selected, total_in) = crate::bitcoin::select_utxos(&all, want_sats, fee_rate)?;
-            let fee = crate::bitcoin::estimate_vsize(&selected, 2) * fee_rate;
-            if total_in < want_sats + fee {
-                return Err(Error::Env(format!("insufficient funds: {total_in} < {want_sats} + fee {fee}")));
-            }
-            (selected, fee, total_in - want_sats - fee)
+            let plan = bitcoin_auto_plan(account, script, tx, &all)?;
+            (plan.inputs.into_iter().map(|i| i.utxo).collect(), plan.outputs)
         }
     };
+    let total_in = selected.iter().try_fold(0u64, |sum, u| sum.checked_add(u.amount_sats)).ok_or_else(|| Error::Env("input total overflows".into()))?;
+    let total_out = outputs.iter().try_fold(0u64, |sum, o| sum.checked_add(o.amount)).ok_or_else(|| Error::Env("output total overflows".into()))?;
+    let fee = total_in.checked_sub(total_out).ok_or_else(|| Error::Env(format!("insufficient funds: inputs {total_in} < outputs {total_out}")))?;
+    if tx.get("Fee").is_some_and(|v| v.as_u64() != Some(fee)) {
+        return Err(Error::Env("Transaction.Fee does not match the inputs less the outputs".into()));
+    }
+    // Paths are verified against the account below. Change is never part of
+    // the amount shown to the user as paid to recipients.
+    let change: u64 = outputs.iter().filter(|o| o.path.is_some()).map(|o| o.amount).sum();
+    let want_sats = total_out - change;
+    let to = outputs.iter().find(|o| o.path.is_none()).map(|o| o.address.as_str()).unwrap_or_default();
 
     // Per-input key + scriptPubKey.
     struct In {
@@ -503,45 +516,26 @@ fn build_bitcoin(env: &Env, account: &Account, info: &AccountKeyInfo, tx: &Json,
     let mut own_outputs: Vec<(usize, [u8; 33], Vec<u32>)> = Vec::new();
     let mut amounts: Vec<u64> = Vec::new();
     let tag = if chain_id == "bitcoin-cash" { "bitcoincash" } else { chain_id };
-    if let Some(outs) = &explicit {
-        for (n, (address, amount, path)) in outs.iter().enumerate() {
-            // An address of this chain only: `add_output` alone takes any
-            // network's (a `bc1…` on a Litecoin request, a testnet one…).
-            crate::bitcoin::add_chain_output(&mut btx, chain_id, address, *amount).map_err(|e| Error::Env(format!("output {n}: {e}")))?;
-            amounts.push(*amount);
-            // `path` ("m/1/5") names the account key an output pays to; it is
-            // only taken as the account's when that key really gives the address.
-            if let Some(path) = path {
-                let rel: Vec<u32> = KeyPath::parse(path)?.components;
-                if rel.len() != 2 || rel.iter().any(|c| c & 0x8000_0000 != 0) {
-                    return Err(Error::Env(format!("output path {path} is not a <change>/<index> path under the account")));
-                }
-                let (child, _) = crate::hdderive::derive_pub_tweak(&account_pub, &account_cc, &rel).map_err(|e| Error::Env(e.to_string()))?;
-                if crate::bitcoin::address_for(&child, script, tag)? != *address {
-                    return Err(Error::Env(format!("output {address} is not this account's address at {path}")));
-                }
-                let mut p = origin.components.clone();
-                p.extend(rel);
-                own_outputs.push((n, child, p));
+    for (n, crate::bitcoin::PlannedOutput { address, amount, path }) in outputs.iter().enumerate() {
+        // An address of this chain only: `add_output` alone takes any
+        // network's (a `bc1…` on a Litecoin request, a testnet one…).
+        crate::bitcoin::add_chain_output(&mut btx, chain_id, address, *amount).map_err(|e| Error::Env(format!("output {n}: {e}")))?;
+        amounts.push(*amount);
+        // `path` ("m/1/5") names the account key an output pays to; it is
+        // only taken as the account's when that key really gives the address.
+        if let Some(path) = path {
+            let rel: Vec<u32> = KeyPath::parse(path)?.components;
+            if rel.len() != 2 || rel.iter().any(|c| c & 0x8000_0000 != 0) {
+                return Err(Error::Env(format!("output path {path} is not a <change>/<index> path under the account")));
             }
+            let (child, _) = crate::hdderive::derive_pub_tweak(&account_pub, &account_cc, &rel).map_err(|e| Error::Env(e.to_string()))?;
+            if crate::bitcoin::address_for(&child, script, tag)? != *address {
+                return Err(Error::Env(format!("output {address} is not this account's address at {path}")));
+            }
+            let mut p = origin.components.clone();
+            p.extend(rel);
+            own_outputs.push((n, child, p));
         }
-    } else {
-        crate::bitcoin::add_chain_output(&mut btx, chain_id, to, want_sats).map_err(|e| Error::Env(format!("recipient: {e}")))?;
-        amounts.push(want_sats);
-    }
-    // A change of at most the chain's floor (Bitcoin 546, Litecoin 5460,
-    // Dogecoin 0.01 DOGE) is left to the fee: its nodes would not relay it.
-    // The summary says what the transaction does: that change is fee.
-    let (fee, change) = if change > crate::bitcoin::change_floor(chain_id) { (fee, change) } else { (fee + change, 0) };
-    if change > 0 {
-        let idx = crate::bitcoin::next_change_index(&all);
-        let (child, _) = crate::hdderive::derive_pub_tweak(&account_pub, &account_cc, &[1, idx]).map_err(|e| Error::Env(e.to_string()))?;
-        let addr = crate::bitcoin::address_for(&child, script, tag)?;
-        crate::bitcoin::add_chain_output(&mut btx, chain_id, &addr, change).map_err(|e| Error::Env(format!("change: {e}")))?;
-        amounts.push(change);
-        let mut p = origin.components.clone();
-        p.extend([1, idx]);
-        own_outputs.push((1, child, p));
     }
     if let Some(memo) = memo {
         crate::bitcoin::add_memo_output(&mut btx, memo)?;

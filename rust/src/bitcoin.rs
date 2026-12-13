@@ -531,12 +531,6 @@ fn transfer_fee(chain_id: &str, ins: &[DiscoveredUtxo], outs: u64, fee_rate: u64
     fee_sats(ins, outs, fee_rate)?.checked_add(memo_fee).ok_or_else(|| Error::Env("fee overflows".into()))
 }
 
-/// Greedy largest-first coin selection (Go `selectUTXOs`): add UTXOs until the
-/// total covers `want_sats` + the size-based fee. Returns (selected, total_in).
-pub(crate) fn select_utxos(all: &[DiscoveredUtxo], want_sats: u64, fee_rate: u64) -> Result<(Vec<DiscoveredUtxo>, u64)> {
-    select_utxos_for(all, want_sats, 2, fee_rate)
-}
-
 /// The next change (m/1) index (Go `nextChangeIndex`): highest used m/1 index +1.
 pub(crate) fn next_change_index(all: &[DiscoveredUtxo]) -> u32 {
     // Only a valid m/1/<index ≤ MAX_HD_INDEX> path counts, so a node cannot
@@ -580,11 +574,6 @@ pub(crate) fn change_floor(chain_id: &str) -> u64 {
         "dogecoin" => DOGECOIN_DUST_SATS,
         _ => DUST_SATS,
     }
-}
-
-/// [`select_utxos`] for a transaction of `outs` outputs (the change included).
-pub(crate) fn select_utxos_for(all: &[DiscoveredUtxo], want_sats: u64, outs: u64, fee_rate: u64) -> Result<(Vec<DiscoveredUtxo>, u64)> {
-    select_utxos_with(all, want_sats, |ins| fee_sats(ins, outs, fee_rate))
 }
 
 /// Largest-first coin selection until the total covers `want_sats` and the
@@ -1099,23 +1088,26 @@ pub fn plan_transfer_with(
         let mut pool: Vec<PlannedInput> = Vec::with_capacity(control.inputs.len());
         for wanted in &control.inputs {
             let wanted = wanted.trim();
-            if control.exclude.iter().any(|x| x.trim() == wanted) {
+            if control.exclude.iter().any(|x| x.trim().eq_ignore_ascii_case(wanted)) {
                 return Err(Error::Env(format!("{wanted} is both chosen and excluded")));
             }
-            if pool.iter().any(|i| i.utxo.txo == wanted) {
+            if pool.iter().any(|i| i.utxo.txo.eq_ignore_ascii_case(wanted)) {
                 return Err(Error::Env(format!("{wanted} is chosen twice")));
             }
             let found = known
                 .iter()
-                .find(|i| i.utxo.txo == wanted)
+                .find(|i| i.utxo.txo.eq_ignore_ascii_case(wanted))
                 .ok_or_else(|| Error::Env(format!("{wanted} is not a spendable output of this account")))?;
+            if control.confirmed_only && found.utxo.height <= 0 {
+                return Err(Error::Env(format!("{wanted} is unconfirmed")));
+            }
             pool.push(found.clone());
         }
         pool
     } else {
         known
             .iter()
-            .filter(|i| !control.exclude.iter().any(|x| x.trim() == i.utxo.txo))
+            .filter(|i| !control.exclude.iter().any(|x| x.trim().eq_ignore_ascii_case(&i.utxo.txo)))
             .filter(|i| !control.confirmed_only || i.utxo.height > 0)
             .cloned()
             .collect()
@@ -2686,6 +2678,7 @@ mod tests {
     #[test]
     fn fee_and_amount_arithmetic_does_not_wrap() {
         let utxo = |sats: u64| DiscoveredUtxo { txo: format!("{}:0", "11".repeat(32)), amount_sats: sats, height: 1, path: "m/0/0".into(), script: "p2wpkh".into() };
+        let select_utxos = |all: &[DiscoveredUtxo], want, rate| select_utxos_with(all, want, |ins| fee_sats(ins, 2, rate));
         // A fee rate whose product with the vsize wraps u64 to something small.
         assert!(fee_sats(&[utxo(1)], 2, u64::MAX / 2).is_err());
         assert_eq!(fee_sats(&[utxo(1)], 2, 5).unwrap(), (11 + 62 + 68) * 5);

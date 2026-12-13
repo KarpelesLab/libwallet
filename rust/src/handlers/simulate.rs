@@ -356,12 +356,14 @@ async fn bitcoin_dry_run(env: &Env, params: &Value, tx: &Value, to: &str, amount
             return Ok(());
         }
     };
-    let fee_rate = bitcoin_fee_rate(&rpc, tx).await;
+    let fee_rate = if chain == crate::zcash::CHAIN_ID { 0 } else { bitcoin_fee_rate(&rpc, tx).await };
     out["bitcoinFeeRate"] = json!(fee_rate);
     // The plan Transaction:signAndSend signs: the same outputs, coin control
     // and fee rate.
     let spend = crate::bitcoin::Spend::Outputs(vec![(to.to_owned(), want)]);
-    let plan = match crate::bitcoin::plan_transfer(&account, chain, None, &spend, fee_rate, &utxos, &coin_control(tx)) {
+    let script = super::account::own_script(env, &account);
+    let control = super::account::coin_control(tx)?;
+    let plan = match crate::bitcoin::plan_transfer(&account, chain, script.as_deref(), &spend, fee_rate, &utxos, &control) {
         Ok(p) => p,
         Err(e) => {
             fail(out, e.to_string());
@@ -392,19 +394,6 @@ async fn bitcoin_dry_run(env: &Env, params: &Value, tx: &Value, to: &str, amount
     out["bitcoinVSize"] = json!(plan.vsize);
     out["fee"] = json!(crate::Amount::new_raw(BigInt::from(plan.fee), BTC_DECIMALS));
     Ok(())
-}
-
-/// The coin control a Bitcoin-family `Transaction` asks for: `utxos` names
-/// the outputs to spend (all of them, and no other), `excludeUtxos` the ones
-/// to leave alone. Shared with `Transaction:signAndSend`.
-pub(crate) fn coin_control(tx: &Value) -> crate::bitcoin::CoinControl {
-    let refs = |key: &str| -> Vec<String> {
-        tx.get(key)
-            .and_then(Value::as_array)
-            .map(|a| a.iter().filter_map(Value::as_str).map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()).collect())
-            .unwrap_or_default()
-    };
-    crate::bitcoin::CoinControl { inputs: refs("utxos"), exclude: refs("excludeUtxos"), confirmed_only: false }
 }
 
 /// The total value of a raw tx's inputs, when every one is a UTXO of the

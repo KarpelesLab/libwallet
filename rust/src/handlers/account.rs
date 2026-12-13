@@ -535,28 +535,41 @@ fn has_memo(tx: &Value) -> bool {
     tx.get("Memo").is_some_and(|m| !m.is_null() && m.as_str() != Some(""))
 }
 
-/// The coin control of a Bitcoin `Transaction`: `Inputs` (spend exactly these
-/// `"<txid>:<vout>"`), `Exclude` (never these) and `ConfirmedOnly`.
+/// Parse both the account and transfer forms of coin control. A malformed
+/// list must never silently turn a restricted spend into automatic selection.
 pub(crate) fn coin_control(tx: &Value) -> Result<crate::bitcoin::CoinControl, ApiError> {
+    let field = |account: &'static str, transfer: &'static str| {
+        match (tx.get(account), tx.get(transfer)) {
+            (Some(a), Some(b)) if !a.is_null() && !b.is_null() => Err(ApiError::new(400, format!("pass either {account} or {transfer}"))),
+            (_, Some(t)) if !t.is_null() => Ok(transfer),
+            _ => Ok(account),
+        }
+    };
     let refs = |key: &str| -> Result<Vec<String>, ApiError> {
         match tx.get(key) {
             None | Some(Value::Null) => Ok(Vec::new()),
             Some(Value::Array(a)) => a
                 .iter()
                 .map(|v| {
-                    v.as_str()
+                    let reference = v.as_str()
                         .or_else(|| v.get("txo").and_then(Value::as_str))
-                        .map(|s| s.trim().to_owned())
-                        .ok_or_else(|| ApiError::new(400, format!("Transaction.{key}: each entry is a \"<txid>:<vout>\" string")))
+                        .map(str::trim)
+                        .ok_or_else(|| ApiError::new(400, format!("Transaction.{key}: each entry is a \"<txid>:<vout>\" string")))?;
+                    let (_, index) = crate::bitcoin::parse_txo_ref(reference).map_err(|e| ApiError::new(400, format!("Transaction.{key}: {e}")))?;
+                    Ok(format!("{}:{index}", &reference[..64]))
                 })
                 .collect(),
             Some(_) => Err(ApiError::new(400, format!("Transaction.{key} must be a list"))),
         }
     };
     Ok(crate::bitcoin::CoinControl {
-        inputs: refs("Inputs")?,
-        exclude: refs("Exclude")?,
-        confirmed_only: tx.get("ConfirmedOnly").and_then(Value::as_bool).unwrap_or(false),
+        inputs: refs(field("Inputs", "utxos")?)?,
+        exclude: refs(field("Exclude", "excludeUtxos")?)?,
+        confirmed_only: match tx.get(field("ConfirmedOnly", "confirmedOnly")?) {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(b)) => *b,
+            Some(_) => return Err(ApiError::new(400, "Transaction.ConfirmedOnly must be boolean")),
+        },
     })
 }
 

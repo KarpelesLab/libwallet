@@ -472,7 +472,11 @@ fn sign_and_send_hardware(
                 return Err(ApiError::new(400, "recipient (to) is required for bitcoin_transfer"));
             }
             let sats = amount_bigint(tx.get("amount"), net.native_decimals())?.and_then(|b| bigint_to_u64(&b)).ok_or_else(|| ApiError::new(400, "amount (satoshi) is required"))?;
-            json!({ "To": to, "Amount": sats, "FeeRate": bitcoin_fee_rate(rpc, tx), "ChainId": net.chain_id })
+            let control = super::account::coin_control(tx)?;
+            json!({
+                "To": to, "Amount": sats, "FeeRate": bitcoin_fee_rate(rpc, tx), "ChainId": net.chain_id,
+                "Inputs": control.inputs, "Exclude": control.exclude, "ConfirmedOnly": control.confirmed_only,
+            })
         }
         "tron" => {
             let (transfer, amount) = tron_transfer_of(env, tx, account, net, rpc)?;
@@ -637,7 +641,7 @@ fn sign_and_send_bitcoin(
     let fee_rate = if zcash { 0 } else { bitcoin_fee_rate(rpc, tx) };
 
     let unlock = unlock_from_params(params)?;
-    let control = super::simulate::coin_control(tx);
+    let control = super::account::coin_control(tx)?;
     let bad = |e: crate::Error| ApiError::new(400, e.to_string());
     let all = crate::bitcoin::list_account_utxos(rpc, account, &net.chain_id).map_err(bad)?;
     let raw = if zcash {
