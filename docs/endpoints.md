@@ -29,4 +29,4 @@ Keep the transaction hash as soon as the node accepts a transaction. On native s
 
 For `GET Transaction`, use `From` (sender account ID or address), `Network` (ID or network key) and a positive `limit` (default 50, maximum 200). To fetch the next page, pass the last row's `cursor` back as `before` with the same filters. An RFC 3339 cutoff is also accepted. The cursor preserves rows with equal timestamps. The local page cursor is separate from the progress saved by `Transaction:backfill`.
 
-Use `rawEncoding` to distinguish hex and base64, or read `Transaction.rawBytes` in Dart. Stored rows use base64 even when the immediate response returned hex. Fiat amounts are optional and require a quote for the asset being shown.
+Use `rawEncoding` to interpret signed wire data. Account sends return base58 for Solana and hex for EVM, Bitcoin-family and Tron transactions. High-level transaction responses use hex or base64 and stored rows use base64. In Dart, `Transaction.rawBytes` decodes both high-level formats. Fiat amounts are optional and require a quote for the asset being shown.
