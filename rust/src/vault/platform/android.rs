@@ -37,7 +37,7 @@ pub extern "system" fn JNI_OnLoad(vm: *mut jni::sys::JavaVM, _reserved: *mut std
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_karpeleslabs_libwallet_VaultBridge_nativeInit(mut env: JNIEnv, class: JClass) {
+pub extern "system" fn Java_com_karpeleslabs_libwallet_VaultBridge_nativeInit(env: JNIEnv, class: JClass) {
     if VM.get().is_none() {
         if let Ok(vm) = env.get_java_vm() {
             let _ = VM.set(vm);
