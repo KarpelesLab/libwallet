@@ -8,6 +8,16 @@
 # Info:version for runtime mismatch detection.
 set -euo pipefail
 
+if [[ "${GITHUB_REF:-}" == refs/tags/v* ]]; then
+  version=${GITHUB_REF_NAME#v}
+  cargo_version=$(awk -F'"' '/^version = "/ {print $2; exit}' rust/Cargo.toml)
+  dart_version=$(awk '/^version:/ {print $2; exit}' dart/pubspec.yaml)
+  if [[ "$version" != "$cargo_version" || "$version" != "$dart_version" ]]; then
+    echo "Release version mismatch (tag $version, Rust $cargo_version, Dart $dart_version)" >&2
+    exit 1
+  fi
+fi
+
 {
   echo "LIBWALLET_GIT_TAG=$(git rev-parse --short HEAD)"
   echo "LIBWALLET_DATE_TAG=$(TZ=UTC git show -s --format=%cd --date=format-local:%Y%m%d%H%M%S HEAD)"
