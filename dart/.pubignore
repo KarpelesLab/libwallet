@@ -2,3 +2,6 @@ test_app/
 testserver/
 native/
 tools/
+build/
+ios/liblibwallet-*.a
+ios/libwallet.xcframework/

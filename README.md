@@ -155,6 +155,8 @@ make dart-native
 
 **Check the archive layout even when the dry run passes.** Keep only the build entry point `dart/hook/build.dart` in `hook/`. Put helper libraries in `dart/lib/src/`. Pub.dev rejected the extra `hook/native_asset.dart` in 0.5.18 during upload. Local analysis and packaging had accepted that file. The [layout regression test](dart/test/native_asset_test.dart) runs in the host suite. Keep development binaries and repository tools out of the package via [`.pubignore`](dart/.pubignore). The publish job generates `native_checksums.json` after GitHub hosts the binaries.
 
+Inspect the dry-run file list after Flutter tests. Exclude the generated `build/native_assets/` directory, locally staged iOS archives and the XCFramework. The Dart package downloads its native binaries at build time. Only the checksums belong in the published package.
+
 ### 2. Push and verify the release commit
 
 Commit any fixes separately. Review the five release files and push the version commit to `master`.
