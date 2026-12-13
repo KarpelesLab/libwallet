@@ -2,11 +2,16 @@ name: Deploy Wallet to Pages
 
 # Builds the browser WASM module from the Rust crate (wasm-pack, target=web) into
 # web/pkg/, then publishes the static client-side wallet in web/ to GitHub Pages.
-# The wasm exposes only the offline crypto (crate::wasm → crate::walletcore); all
-# networking happens in the page via JS fetch.
+# Pull requests run the same offline tests without publishing the site.
 
 on:
   push:
+    branches: [master]
+    paths:
+      - 'rust/**'
+      - 'web/**'
+      - '.github/workflows/pages.yml'
+  pull_request:
     branches: [master]
     paths:
       - 'rust/**'
@@ -18,9 +23,9 @@ on:
 permissions:
   contents: read
 
-# One Pages deploy at a time; a newer push supersedes an in-flight run.
+# A newer commit supersedes the previous run on this branch or PR.
 concurrency:
-  group: pages
+  group: pages-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -43,9 +48,15 @@ jobs:
         with:
           version: v0.15.0
 
+      # The headless-Chrome smoke test (web/tools/e2e/README.md) needs Node 22+
+      # (global WebSocket) and Chrome; it serves web/ itself, offline.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
       - name: Build WASM module
         working-directory: rust
-        run: wasm-pack build --release --target web --out-dir ../web/pkg --no-typescript
+        run: wasm-pack build --release --target web --out-dir ../web/pkg --no-typescript -- --locked
 
       - name: Drop wasm-pack scaffolding (keep only the ES module + .wasm)
         run: rm -f web/pkg/.gitignore web/pkg/package.json
@@ -83,12 +94,6 @@ jobs:
       - name: Check the key tool's EVM hosts and CSP against the built chain registry
         run: node web/tools/check-keytool-hosts.mjs web/pkg
 
-      # The headless-Chrome smoke test (web/tools/e2e/README.md) needs Node 22+
-      # (global WebSocket) and Chrome; it serves web/ itself, offline.
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-
       - name: Find the runner's Chrome
         run: |
           chrome="$(command -v google-chrome-stable || command -v google-chrome || true)"
@@ -114,11 +119,13 @@ jobs:
           if-no-files-found: ignore
 
       - name: Upload Pages artifact
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/master'
         uses: actions/upload-pages-artifact@v3
         with:
           path: web
 
   deploy:
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/master'
     needs: build
     runs-on: ubuntu-latest
     permissions:

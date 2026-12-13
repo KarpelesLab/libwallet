@@ -53,7 +53,7 @@ jobs:
       - name: Build FFI cdylib for host (Dart local-dev path)
         run: |
           mkdir -p dart/testserver
-          cd rust && cargo build --release
+          cd rust && cargo build --locked --release
           cp target/release/liblibwallet.dylib ../dart/testserver/liblibwallet.dylib
 
       - name: Install Dart dependencies
@@ -72,13 +72,9 @@ jobs:
         working-directory: dart
         run: dart run tools/bump_version.dart --check
 
-      - name: Run Dart unit tests
+      - name: Run all Dart tests including the host FFI suite
         working-directory: dart
-        run: flutter test test/amount_test.dart test/models_test.dart test/response_test.dart test/version_constant_test.dart test/clawdwallet_pair_test.dart
-
-      - name: Run FFI integration tests
-        working-directory: dart
-        run: flutter test --concurrency=1 test/ffi_integration_test.dart
+        run: flutter test --concurrency=1
 
   # iOS simulator integration tests (FFI via Rust static archive).
   # A passing run takes 25-29 minutes on the hosted runner (Rust archives
@@ -121,7 +117,7 @@ jobs:
         # overlaps those tails instead of running them back to back.
         run: |
           cd rust
-          cargo build --release \
+          cargo build --locked --release \
             --target aarch64-apple-ios \
             --target aarch64-apple-ios-sim \
             --target x86_64-apple-ios
@@ -306,7 +302,7 @@ jobs:
           # versioned name real apps load (liblibwallet-android-x64-v<ver>.so),
           # so Dart and the Kotlin vault bridge open this same build.
           mkdir -p ../dart/testserver
-          cargo ndk -t x86_64 build --release
+          cargo ndk -t x86_64 build --locked --release
           cp target/x86_64-linux-android/release/liblibwallet.so ../dart/testserver/liblibwallet.so
 
       - uses: actions/setup-java@v4

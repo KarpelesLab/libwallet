@@ -45,7 +45,7 @@ jobs:
       - name: Build cdylib for Linux (Dart FFI)
         working-directory: rust
         run: |
-          cargo build --release
+          cargo build --locked --release
           cp target/release/liblibwallet.so ../liblibwallet-linux-x64.so
 
       - name: Upload Dart FFI artifacts (Linux)
@@ -73,8 +73,8 @@ jobs:
       - name: Build cdylibs for macOS (Dart FFI)
         working-directory: rust
         run: |
-          cargo build --release --target aarch64-apple-darwin
-          cargo build --release --target x86_64-apple-darwin
+          cargo build --locked --release --target aarch64-apple-darwin
+          cargo build --locked --release --target x86_64-apple-darwin
           cp target/aarch64-apple-darwin/release/liblibwallet.dylib ../liblibwallet-macos-arm64.dylib
           cp target/x86_64-apple-darwin/release/liblibwallet.dylib ../liblibwallet-macos-x64.dylib
 
@@ -103,9 +103,9 @@ jobs:
       - name: Build static archives for iOS device + simulator (Dart FFI)
         working-directory: rust
         run: |
-          cargo build --release --target aarch64-apple-ios
-          cargo build --release --target aarch64-apple-ios-sim
-          cargo build --release --target x86_64-apple-ios
+          cargo build --locked --release --target aarch64-apple-ios
+          cargo build --locked --release --target aarch64-apple-ios-sim
+          cargo build --locked --release --target x86_64-apple-ios
           cp target/aarch64-apple-ios/release/liblibwallet.a ../liblibwallet-ios-arm64.a
           cp target/aarch64-apple-ios-sim/release/liblibwallet.a ../liblibwallet-iossimulator-arm64.a
           cp target/x86_64-apple-ios/release/liblibwallet.a ../liblibwallet-iossimulator-x64.a
@@ -149,7 +149,7 @@ jobs:
           # segments align below 16 KB — force the linker to 16 KB.
           RUSTFLAGS: "-C link-arg=-Wl,-z,max-page-size=16384"
         run: |
-          cargo ndk -t arm64-v8a -t x86_64 -t armeabi-v7a build --release
+          cargo ndk -t arm64-v8a -t x86_64 -t armeabi-v7a build --locked --release
           cp target/aarch64-linux-android/release/liblibwallet.so ../liblibwallet-android-arm64.so
           cp target/x86_64-linux-android/release/liblibwallet.so ../liblibwallet-android-x64.so
           cp target/armv7-linux-androideabi/release/liblibwallet.so ../liblibwallet-android-arm.so
