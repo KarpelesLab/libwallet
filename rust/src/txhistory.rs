@@ -1,146 +1,147 @@
-//! Transaction-history backfill (port of wltbase/tx_history.go). Sweeps a
-//! network's tx-history provider for an account and upserts the results as
-//! Transaction rows. Providers: `modchain_historyByAddress` for EVM and for the
-//! Bitcoin family (paginated, newest→oldest, stop at the first already-known
-//! tx), and `getSignaturesForAddress` for Solana.
+//! Transaction-history backfill (port of wltbase/tx_history.go). Modchain
+//! serves EVM and Bitcoin-family accounts, Solana uses signatures. A saved
+//! transaction may have come from signing or a partial sweep, so only a
+//! provider cursor, never the presence of a hash, determines the next page.
 
 use std::collections::{HashMap, HashSet};
 
 use num_bigint::BigInt;
 use serde_json::{json, Value};
 
-use crate::models::transaction::Transaction;
-use crate::{Amount, Env, Result};
+use crate::models::{network::Network, transaction::{self, Transaction}};
+use crate::{Amount, Env, Error, Result, SqlValue};
 
 /// Max pages per sweep (modchain returns 25/page → 40 pages ≈ 1000 txs).
 const MAX_PAGES: usize = 40;
 
-/// Backfill EVM history for `address` via `modchain_historyByAddress`. Returns
-/// the number of newly-stored transactions.
-pub fn backfill_evm_modchain(env: &Env, address: &str, net: &crate::models::network::Network, rpc: &str) -> Result<usize> {
-    let addr = address.to_lowercase();
-    let mut continue_key = String::new();
-    let mut total = 0usize;
-
-    for _page in 0..MAX_PAGES {
-        let resp = crate::rpc::call(rpc, "modchain_historyByAddress", json!([addr, continue_key]))?;
-        let results = match resp.get("results").and_then(Value::as_array) {
-            Some(r) if !r.is_empty() => r.clone(),
-            _ => break,
-        };
-        // Newest→oldest: stop once we hit a tx we already have.
-        let mut saw_known = false;
-        for r in &results {
-            // The hash ends up in the explorer URL and as the row's identity:
-            // skip anything that isn't shaped like an EVM tx hash.
-            let hash = r.get("tx").and_then(Value::as_str).unwrap_or("").to_lowercase();
-            if !is_evm_tx_hash(&hash) {
-                continue;
-            }
-            if existing_tx_by_hash(env, &hash, &net.id)? {
-                saw_known = true;
-                continue;
-            }
-            if let Some(tx) = build_evm_history_tx(net, &hash, r.get("data")) {
-                crate::models::transaction::persist(env, &tx)?;
-                total += 1;
-            }
-        }
-        let ck = resp.get("continueKey").and_then(Value::as_str).unwrap_or("");
-        if saw_known || ck.is_empty() {
+/// Persist only after a complete page. If fetching, decoding or storing a
+/// later page fails, retry from the last successful boundary. A finished
+/// sweep removes the checkpoint so a refresh can pick up newer transactions
+/// and rows that were unavailable or unconfirmed during the previous pass.
+fn sweep(
+    env: &Env,
+    net: &Network,
+    address: &str,
+    mut page: impl FnMut(&str) -> Result<(usize, String)>,
+) -> Result<usize> {
+    if address.is_empty() {
+        return Err(Error::Env("backfill: empty address".into()));
+    }
+    let key = vec![SqlValue::Text(net.key_prefix()), SqlValue::Text(address.to_owned())];
+    let rows = env.query(r#"SELECT "Cursor" FROM "HistoryCursor" WHERE "Chain" = ?1 AND "Address" = ?2"#, key.clone())?;
+    let mut cursor = rows.first().and_then(|r| r[0].as_text()).unwrap_or("").to_owned();
+    let mut visited = HashSet::new();
+    let mut total = 0;
+    for _ in 0..MAX_PAGES {
+        visited.insert(cursor.clone());
+        let (count, next) = page(&cursor)?;
+        total += count;
+        if next.is_empty() || visited.contains(&next) {
+            env.exec(r#"DELETE FROM "HistoryCursor" WHERE "Chain" = ?1 AND "Address" = ?2"#, key.clone())?;
             break;
         }
-        continue_key = ck.to_owned();
+        cursor = next;
+        let mut args = key.clone();
+        args.push(SqlValue::Text(cursor.clone()));
+        env.exec(r#"INSERT OR REPLACE INTO "HistoryCursor" ("Chain", "Address", "Cursor") VALUES (?1, ?2, ?3)"#, args)?;
     }
     Ok(total)
 }
 
-/// Backfill a Bitcoin-family account (BTC, LTC, DOGE, BCH, MONA) via
-/// `modchain_historyByAddress` — the same backend as the EVM provider. The
-/// account is an xpub, so every used receive/change address (found with
-/// `modchain_lookupTxoBIP32`, as `Account:allAddresses` does) is swept and the
-/// txids merged. Each confirmed tx becomes one row from the account's point of
-/// view: outgoing when it spends one of our outputs (amount = what left the
-/// account, fee when every input was ours), incoming otherwise (amount = what
-/// our addresses received). Unconfirmed txs are left for a later sweep, so the
-/// stop-at-known rule never freezes a row without its block time.
+fn network_ref(net: &Network) -> String {
+    if net.id.is_empty() { net.key_prefix() } else { net.id.clone() }
+}
+
+fn modchain_page(rpc: &str, address: &str, cursor: &str) -> Result<(Vec<Value>, String)> {
+    let mut resp = crate::rpc::call(rpc, "modchain_historyByAddress", json!([address, cursor]))?;
+    let results = resp.get_mut("results").and_then(Value::as_array_mut)
+        .ok_or_else(|| Error::Env("invalid modchain history response".into()))?;
+    let results = std::mem::take(results);
+    let next = resp.get("continueKey").and_then(Value::as_str).unwrap_or("");
+    Ok((results, next.to_owned()))
+}
+
+/// Backfill EVM history for `address` via `modchain_historyByAddress`. Returns
+/// the number of newly-stored transactions.
+pub fn backfill_evm_modchain(env: &Env, address: &str, net: &Network, rpc: &str) -> Result<usize> {
+    let addr = address.to_ascii_lowercase();
+    sweep(env, net, &addr, |cursor| {
+        let (results, next) = modchain_page(rpc, &addr, cursor)?;
+        let mut count = 0;
+        for r in results {
+            let hash = r.get("tx").and_then(Value::as_str).unwrap_or("").to_ascii_lowercase();
+            if !is_evm_tx_hash(&hash) || existing_tx_by_hash(env, &hash, net)? {
+                continue;
+            }
+            if let Some(tx) = build_evm_history_tx(net, &hash, r.get("data")) {
+                transaction::persist(env, &tx)?;
+                count += 1;
+            }
+        }
+        Ok((count, next))
+    })
+}
+
+/// Sweep receive and change addresses of HD accounts or all supported
+/// addresses of an imported Bitcoin key. Store confirmed transactions once
+/// per network and txid, even when multiple addresses were involved.
 pub fn backfill_bitcoin_modchain(
     env: &Env,
     account: &crate::models::account::Account,
-    net: &crate::models::network::Network,
+    net: &Network,
     rpc: &str,
 ) -> Result<usize> {
-    use base64::Engine;
-    let b64 = |s: &str| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(s).unwrap_or_default();
-    let xpub = account.xpub()?;
-    let pubkey: [u8; 33] = b64(&account.pubkey)
-        .try_into()
-        .map_err(|_| crate::Error::Env("account pubkey is not 33 bytes".into()))?;
-    let chaincode: [u8; 32] = b64(&account.chaincode)
-        .try_into()
-        .map_err(|_| crate::Error::Env("account chaincode is not 32 bytes".into()))?;
-    let mut addrs = crate::bitcoin::scan_chain(rpc, &xpub, &pubkey, &chaincode, &net.chain_id, false)?;
-    addrs.extend(crate::bitcoin::scan_chain(rpc, &xpub, &pubkey, &chaincode, &net.chain_id, true)?);
-    let ours: HashSet<String> = addrs.iter().map(|a| norm_btc_addr(&a.address)).collect();
-
-    // Newest→oldest per address; a txid touching several of our addresses is
-    // kept once.
-    let mut order: Vec<String> = Vec::new();
-    let mut fetched: HashMap<String, Value> = HashMap::new();
-    for a in &addrs {
-        let mut continue_key = String::new();
-        for _page in 0..MAX_PAGES {
-            let resp = crate::rpc::call(rpc, "modchain_historyByAddress", json!([a.address, continue_key]))?;
-            let results = match resp.get("results").and_then(Value::as_array) {
-                Some(r) if !r.is_empty() => r.clone(),
-                _ => break,
-            };
-            let mut saw_known = false;
-            for r in results {
-                let txid = r.get("tx").and_then(Value::as_str).unwrap_or("").to_lowercase();
-                if !is_hex_txid(&txid) || fetched.contains_key(&txid) {
-                    continue;
-                }
-                if existing_tx_by_hash(env, &txid, &net.id)? {
-                    saw_known = true;
-                    continue;
-                }
-                if let Some(data) = r.get("data") {
-                    order.push(txid.clone());
-                    fetched.insert(txid, data.clone());
-                }
-            }
-            let ck = resp.get("continueKey").and_then(Value::as_str).unwrap_or("");
-            if saw_known || ck.is_empty() {
-                break;
-            }
-            continue_key = ck.to_owned();
-        }
-    }
-
-    // Our inputs' values: the funding tx paid one of our addresses, so it is
-    // usually among `fetched`; otherwise (already stored, or past the page cap)
-    // fetch it once.
+    let addresses: Vec<String> = if account.is_single_key() {
+        crate::bitcoin::single_key_addresses(account, &net.chain_id)?
+            .into_iter().map(|(_, address)| address).collect()
+    } else {
+        let xpub = account.xpub()?;
+        let (pubkey, chaincode) = crate::bitcoin::account_keys(account)?;
+        let mut addrs = crate::bitcoin::scan_chain(rpc, &xpub, &pubkey, &chaincode, &net.chain_id, false)?;
+        addrs.extend(crate::bitcoin::scan_chain(rpc, &xpub, &pubkey, &chaincode, &net.chain_id, true)?);
+        addrs.into_iter().map(|a| a.address).collect()
+    };
+    let ours: HashSet<String> = addresses.iter().map(|a| norm_btc_addr(a)).collect();
+    let mut total = 0;
     let mut remote: HashMap<String, Option<Value>> = HashMap::new();
-    let mut total = 0usize;
-    for txid in &order {
-        let data = &fetched[txid];
-        let mut prevout = |prev: &str, n: u64| -> Option<u64> {
-            let prev = prev.to_lowercase();
-            let tx = match fetched.get(&prev) {
-                Some(t) => Some(t),
-                None => remote
-                    .entry(prev.clone())
-                    .or_insert_with(|| crate::rpc::call(rpc, "getrawtransaction", json!([prev, true])).ok())
-                    .as_ref(),
-            }?;
-            let out = tx.get("vout")?.as_array()?.iter().find(|o| o.get("n").and_then(Value::as_u64) == Some(n))?;
-            btc_value_sats(out.get("value")?)
-        };
-        if let Some(tx) = build_bitcoin_history_tx(net, &account.address, &ours, txid, data, &mut prevout) {
-            crate::models::transaction::persist(env, &tx)?;
-            total += 1;
-        }
+    for address in addresses {
+        total += sweep(env, net, &address, |cursor| {
+            let (results, next) = modchain_page(rpc, &address, cursor)?;
+            // A funding transaction in this page can supply prevout values
+            // even when it already exists in history.
+            let mut fetched = HashMap::new();
+            for mut r in results {
+                let txid = r.get("tx").and_then(Value::as_str).unwrap_or("").to_ascii_lowercase();
+                if is_hex_txid(&txid) && r["data"].is_object() {
+                    fetched.insert(txid, r["data"].take());
+                }
+            }
+            let mut count = 0;
+            for (txid, data) in &fetched {
+                if existing_tx_by_hash(env, txid, net)? {
+                    continue;
+                }
+                let mut prevout = |prev: &str, n: u64| -> Option<u64> {
+                    if !is_hex_txid(prev) {
+                        return None;
+                    }
+                    let prev = prev.to_ascii_lowercase();
+                    let tx = match fetched.get(&prev) {
+                        Some(t) => Some(t),
+                        None => remote.entry(prev.clone())
+                            .or_insert_with(|| crate::rpc::call(rpc, "getrawtransaction", json!([prev, true])).ok())
+                            .as_ref(),
+                    }?;
+                    let out = tx.get("vout")?.as_array()?.iter().find(|o| o.get("n").and_then(Value::as_u64) == Some(n))?;
+                    btc_value_sats(out.get("value")?)
+                };
+                if let Some(tx) = build_bitcoin_history_tx(net, &account.address, &ours, txid, data, &mut prevout) {
+                    transaction::persist(env, &tx)?;
+                    count += 1;
+                }
+            }
+            Ok((count, next))
+        })?;
     }
     Ok(total)
 }
@@ -224,7 +225,7 @@ fn build_bitcoin_history_tx(
         to,
         fee: fee.map(|f| Amount::new_raw(BigInt::from(f), decimals)),
         hash: txid.to_owned(),
-        network: net.id.clone(),
+        network: network_ref(net),
         amount: Some(Amount::new_raw(BigInt::from(amount), decimals)),
         url: net.transaction_url(txid),
         created,
@@ -242,10 +243,18 @@ fn vout_address(o: &Value) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// Compare addresses without the cashaddr `bitcoincash:` prefix or case.
+/// CashAddr and Bech32 can be upper or lower case. Base58 addresses,
+/// including the legacy and nested addresses of imported keys, are case-sensitive.
 fn norm_btc_addr(a: &str) -> String {
-    let a = a.to_ascii_lowercase();
-    a.strip_prefix("bitcoincash:").map(str::to_owned).unwrap_or(a)
+    let lower = a.to_ascii_lowercase();
+    if let Some(cash) = lower.strip_prefix("bitcoincash:") {
+        return cash.to_owned();
+    }
+    if ["bc1", "tb1", "ltc1", "tltc1", "mona1"].iter().any(|p| lower.starts_with(p))
+        || (lower.len() == 42 && lower.starts_with(['q', 'p'])) {
+        return lower;
+    }
+    a.to_owned()
 }
 
 /// The compressed pubkey that signed an input: the last witness item, else the
@@ -282,50 +291,33 @@ const SOLANA_PAGE_SIZE: u64 = 100;
 /// Backfill Solana history for `address` via `getSignaturesForAddress` +
 /// per-signature `getTransaction` (jsonParsed) condense. Returns the number of
 /// newly-stored transactions.
-pub fn backfill_solana_signatures(env: &Env, address: &str, net: &crate::models::network::Network, rpc: &str) -> Result<usize> {
-    if address.is_empty() {
-        return Err(crate::Error::Env("backfill: empty address".into()));
-    }
-    let mut before = String::new();
-    let mut total = 0usize;
-
-    for _page in 0..MAX_PAGES {
+pub fn backfill_solana_signatures(env: &Env, address: &str, net: &Network, rpc: &str) -> Result<usize> {
+    sweep(env, net, address, |before| {
         let mut opts = json!({ "limit": SOLANA_PAGE_SIZE });
         if !before.is_empty() {
             opts["before"] = json!(before);
         }
         let resp = crate::rpc::call(rpc, "getSignaturesForAddress", json!([address, opts]))?;
-        let sigs = match resp.as_array() {
-            Some(s) if !s.is_empty() => s.clone(),
-            _ => break,
-        };
-        let mut saw_known = false;
+        let sigs = resp.as_array().ok_or_else(|| Error::Env("invalid Solana signature page".into()))?;
+        let mut count = 0;
         let mut last_sig = String::new();
-        for s in &sigs {
+        for s in sigs {
             let signature = s.get("signature").and_then(Value::as_str).unwrap_or("");
             if !is_solana_signature(signature) {
                 continue;
             }
             last_sig = signature.to_owned();
-            if existing_tx_by_hash(env, signature, &net.id)? {
-                saw_known = true;
+            if existing_tx_by_hash(env, signature, net)? {
                 continue;
             }
             let block_time = s.get("blockTime").and_then(Value::as_i64);
-            match fetch_and_build_solana_tx(rpc, net, address, signature, block_time) {
-                Ok(Some(tx)) => {
-                    crate::models::transaction::persist(env, &tx)?;
-                    total += 1;
-                }
-                _ => continue, // per-tx decode failures are skipped, not fatal
+            if let Some(tx) = fetch_and_build_solana_tx(rpc, net, address, signature, block_time)? {
+                transaction::persist(env, &tx)?;
+                count += 1;
             }
         }
-        if saw_known || last_sig.is_empty() || last_sig == before {
-            break;
-        }
-        before = last_sig;
-    }
-    Ok(total)
+        Ok((count, last_sig))
+    })
 }
 
 /// Fetch one signature's parsed transaction and condense it into a Transaction
@@ -411,7 +403,7 @@ fn fetch_and_build_solana_tx(rpc: &str, net: &crate::models::network::Network, o
         from,
         to,
         hash: signature.to_owned(),
-        network: net.id.clone(),
+        network: network_ref(net),
         amount: Some(Amount::new_raw(amount, dec)),
         url: net.transaction_url(signature),
         created,
@@ -459,12 +451,12 @@ fn is_solana_signature(s: &str) -> bool {
 }
 
 /// Whether a Transaction row already exists for `(hash, network)`.
-fn existing_tx_by_hash(env: &Env, hash: &str, network_id: &str) -> Result<bool> {
-    let rows = env.query(
-        r#"SELECT "Id" FROM "Transaction" WHERE "Hash" = ?1 AND "Network" = ?2 LIMIT 1"#,
-        vec![crate::SqlValue::Text(hash.to_owned()), crate::SqlValue::Text(network_id.to_owned())],
-    )?;
-    Ok(!rows.is_empty())
+fn existing_tx_by_hash(env: &Env, hash: &str, net: &Network) -> Result<bool> {
+    let mut args = vec![SqlValue::Text(hash.to_owned())];
+    let network = transaction::network_condition(net, &mut args);
+    let col = if net.kind == "solana" { r#""Hash""# } else { r#"lower("Hash")"# };
+    let sql = format!(r#"SELECT "Id" FROM "Transaction" WHERE {col} = ?1 AND {network} LIMIT 1"#);
+    Ok(!env.query(&sql, args)?.is_empty())
 }
 
 /// Build a history Transaction from a modchain EVM summary (Go
@@ -472,11 +464,11 @@ fn existing_tx_by_hash(env: &Env, hash: &str, network_id: &str) -> Result<bool> 
 fn build_evm_history_tx(net: &crate::models::network::Network, hash: &str, data: Option<&Value>) -> Option<Transaction> {
     let s = data?;
     let str_of = |k: &str| s.get(k).and_then(Value::as_str).unwrap_or("").to_owned();
-    let decimals = if net.currency_decimals > 0 { net.currency_decimals } else { 18 };
+    let decimals = net.native_decimals();
     let value = parse_hex_big(&str_of("value")).unwrap_or_else(|| BigInt::from(0));
     let gas = parse_hex_big(&str_of("gas")).and_then(|n| u64::try_from(n).ok()).unwrap_or(0);
-    let created = parse_hex_big(&str_of("timestamp"))
-        .and_then(|n| i64::try_from(n).ok())
+    let created = s.get("timestamp").and_then(Value::as_i64)
+        .or_else(|| parse_hex_big(&str_of("timestamp")).and_then(|n| i64::try_from(n).ok()))
         .map(|secs| crate::db::unix_to_rfc3339(secs))
         .unwrap_or_default();
 
@@ -489,7 +481,7 @@ fn build_evm_history_tx(net: &crate::models::network::Network, hash: &str, data:
         gas,
         gas_price: str_of("gasPrice"),
         hash: hash.to_owned(),
-        network: net.id.clone(),
+        network: network_ref(net),
         amount: Some(Amount::new_raw(value, decimals)),
         url: net.transaction_url(hash),
         created,
@@ -499,18 +491,15 @@ fn build_evm_history_tx(net: &crate::models::network::Network, hash: &str, data:
 
 /// Parse a 0x-hex (or decimal) quantity into a BigInt.
 fn parse_hex_big(s: &str) -> Option<BigInt> {
-    let t = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")).unwrap_or(s);
-    if t.is_empty() {
-        return Some(BigInt::from(0));
+    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        BigInt::parse_bytes(hex.as_bytes(), 16)
+    } else if s.bytes().all(|b| b.is_ascii_digit()) {
+        BigInt::parse_bytes(s.as_bytes(), 10)
+    } else if s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        BigInt::parse_bytes(s.as_bytes(), 16)
+    } else {
+        None
     }
-    // Hex first (modchain quantities), else decimal (some timestamps).
-    if let Some(n) = BigInt::parse_bytes(t.as_bytes(), 16) {
-        // Only treat as hex when it's actually hex digits.
-        if t.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Some(n);
-        }
-    }
-    BigInt::parse_bytes(s.as_bytes(), 10)
 }
 
 #[cfg(test)]
@@ -640,6 +629,8 @@ mod tests {
         assert_eq!(btc_value_sats(&json!(0.00000001)), Some(1));
         assert_eq!(btc_value_sats(&json!(0.39986357)), Some(39_986_357));
         assert_eq!(norm_btc_addr("bitcoincash:QQgx34"), norm_btc_addr("qqgx34"));
+        assert_ne!(norm_btc_addr("1AbCd"), norm_btc_addr("1abcd"));
+        assert_eq!(norm_btc_addr("BC1ABC"), norm_btc_addr("bc1abc"));
         let doge = json!({"scriptPubKey": {"addresses": ["DMQK9fybTma5m4SiBcuriq9H55u7SkEShx"]}});
         assert_eq!(vout_address(&doge).as_deref(), Some("DMQK9fybTma5m4SiBcuriq9H55u7SkEShx"));
         let p2pkh = json!({"scriptSig": {"asm": "3044[ALL|FORKID] 02979b4911eb3077aa3abc76402f0da211711d7f0fb90d1ef14aeb3dd553f5c038"}});
