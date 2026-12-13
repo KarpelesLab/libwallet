@@ -425,13 +425,23 @@ pub fn max_sendable_sats(rpc: &str, xpub: &str, fee_rate: u64) -> Result<(u64, u
 
 /// [`max_sendable_sats`] of the coins `utxos`.
 pub fn max_sendable_of(utxos: Vec<DiscoveredUtxo>, fee_rate: u64) -> Result<(u64, u64, u64, Vec<String>)> {
+    max_sendable_on("bitcoin", utxos, fee_rate)
+}
+
+/// The same one-output spend as `Spend::Max`, without requiring a recipient.
+pub(crate) fn max_sendable_on(chain_id: &str, utxos: Vec<DiscoveredUtxo>, fee_rate: u64) -> Result<(u64, u64, u64, Vec<String>)> {
+    let (total, fee, max) = max_spend(chain_id, &utxos, fee_rate, 0)?;
+    Ok((total, fee, max, utxos.into_iter().map(|u| u.txo).collect()))
+}
+
+fn max_spend(chain_id: &str, utxos: &[DiscoveredUtxo], fee_rate: u64, memo_size: u64) -> Result<(u64, u64, u64)> {
     let total = utxos
         .iter()
         .try_fold(0u64, |acc, u| acc.checked_add(u.amount_sats))
         .ok_or_else(|| Error::Env("utxo total overflows".into()))?;
-    let fee = fee_sats(&utxos, 1, fee_rate)?; // one recipient, no change
-    let max = total.saturating_sub(fee);
-    Ok((total, fee, max, utxos.into_iter().map(|u| u.txo).collect()))
+    let fee = transfer_fee(chain_id, utxos, 1, fee_rate, memo_size)?;
+    let max = total.checked_sub(fee).filter(|a| *a > change_floor(chain_id)).unwrap_or(0);
+    Ok((total, fee, max))
 }
 
 /// Sum the NATIVE unspent balance (satoshi) from a decoded `modchain_assets`
@@ -509,6 +519,16 @@ pub(crate) fn fee_sats(ins: &[DiscoveredUtxo], outs: u64, fee_rate: u64) -> Resu
     estimate_vsize(ins, outs)
         .checked_mul(fee_rate)
         .ok_or_else(|| Error::Env(format!("fee overflows at {fee_rate} sat/vB")))
+}
+
+/// ZIP-317 counts logical actions on Zcash. Other chains charge per vbyte.
+fn transfer_fee(chain_id: &str, ins: &[DiscoveredUtxo], outs: u64, fee_rate: u64, memo_size: u64) -> Result<u64> {
+    if chain_id == crate::zcash::CHAIN_ID {
+        let output_bytes = outs.saturating_mul(crate::zcash::P2PKH_OUTPUT_BYTES).saturating_add(memo_size);
+        return Ok(crate::zcash::zip317_fee(ins.len() as u64, output_bytes));
+    }
+    let memo_fee = memo_size.checked_mul(fee_rate).ok_or_else(|| Error::Env("fee overflows".into()))?;
+    fee_sats(ins, outs, fee_rate)?.checked_add(memo_fee).ok_or_else(|| Error::Env("fee overflows".into()))
 }
 
 /// Greedy largest-first coin selection (Go `selectUTXOs`): add UTXOs until the
@@ -1055,16 +1075,7 @@ pub fn plan_transfer_with(
 ) -> Result<TransferPlan> {
     let memo = options.memo.as_deref().filter(|m| !m.is_empty());
     let memo_size = memo_vsize(memo)?;
-    let memo_fee = memo_size.checked_mul(fee_rate).ok_or_else(|| Error::Env("fee overflows".into()))?;
-    // Zcash's fee is ZIP-317's, by inputs and outputs; the rate does not apply.
-    let zcash = chain_id == crate::zcash::CHAIN_ID;
-    let fee_for = |ins: &[DiscoveredUtxo], outs: u64| -> Result<u64> {
-        if zcash {
-            let output_bytes = outs.saturating_mul(crate::zcash::P2PKH_OUTPUT_BYTES).saturating_add(memo_size);
-            return Ok(crate::zcash::zip317_fee(ins.len() as u64, output_bytes));
-        }
-        fee_sats(ins, outs, fee_rate)?.checked_add(memo_fee).ok_or_else(|| Error::Env("fee overflows".into()))
-    };
+    let fee_for = |ins: &[DiscoveredUtxo], outs: u64| transfer_fee(chain_id, ins, outs, fee_rate, memo_size);
     if acct.kind != "bitcoin" {
         return Err(Error::Env("account is not bitcoin".into()));
     }
@@ -1122,11 +1133,10 @@ pub fn plan_transfer_with(
     let (selected, mut outputs): (Vec<DiscoveredUtxo>, Vec<PlannedOutput>) = match spend {
         Spend::Max(to) => {
             let selected = utxos_of(&pool);
-            let fee = fee_for(&selected, 1)?;
-            let amount = total_of(&selected)?
-                .checked_sub(fee)
-                .filter(|a| *a > floor)
-                .ok_or_else(|| Error::Env("the balance does not cover the network fee".into()))?;
+            let (_, _, amount) = max_spend(chain_id, &selected, fee_rate, memo_size)?;
+            if amount == 0 {
+                return Err(Error::Env("the balance does not cover the network fee and minimum output".into()));
+            }
             (selected, vec![PlannedOutput { address: to.clone(), amount, path: None }])
         }
         Spend::Outputs(outs) => {
@@ -2453,7 +2463,7 @@ mod tests {
         assert!(!parsed.inputs[0].witnesses.is_empty(), "p2wpkh input carries a witness");
     }
 
-    /// One-shot mock serving a single modchain_assets JSON-RPC result.
+    /// One-shot mock serving a single JSON-RPC result.
     fn mock_rpc(result_json: &str) -> String {
         use std::io::{Read, Write};
         use std::net::TcpListener;
@@ -2861,6 +2871,43 @@ mod tests {
         // No memo: the plan is what it was before.
         let plain = plan_transfer(&a, "bitcoin", None, &spend, 4, &all, &CoinControl::default()).unwrap();
         assert_eq!((plain.fee, plain.memo.is_none(), plain.to_json().get("Memo").is_none()), ((11 + 62 + 68) * 4, true, true));
+    }
+
+    #[test]
+    fn zcash_maximum_prepares_with_the_quoted_inputs_and_fee() {
+        use crate::handlers::account::{max_sendable, prepare_transaction};
+        use serde_json::json;
+
+        let (env, a, _) = plan_account();
+        crate::models::network::init(&env).unwrap();
+        let to = hd_address(&account_keys(&a).unwrap().0, "zcash").unwrap();
+        let txo = format!("{}:0", "42".repeat(32));
+        let assets = json!({"assets":[{"asset":"NATIVE","txo":[
+            {"txo":txo, "amt":"0.00100000", "path":"m/0/0", "script":"p2pkh"}
+        ]}]});
+        for options in [json!({"FeeRate":1}), json!({"priority":"high"})] {
+            // The one-shot node only serves the coins. ZIP-317 needs no fee estimate.
+            let mut params = options;
+            params["from"] = json!(a.address);
+            params["asset"] = json!("bitcoin.zcash.NATIVE");
+            params["RPC"] = json!(mock_rpc(&assets.to_string()));
+            let quote = max_sendable(&env, &params).unwrap();
+            assert_eq!(quote["fee"]["v"], "10000");
+            assert_eq!(quote["max"]["v"], "90000");
+            assert_eq!(quote["bitcoinFeeRate"], 0);
+            assert_eq!(quote["bitcoinUtxos"], json!([txo]));
+
+            let rpc = mock_rpc(r#"{"blocks":3100000,"consensus":{"nextblock":"c8e71055"}}"#);
+            let plan = prepare_transaction(&env, &json!({
+                "Id":a.id, "Network":"bitcoin.zcash", "RPC":rpc, "Transaction":{
+                    "To":to, "Amount":quote["max"]["v"], "FeeRate":quote["bitcoinFeeRate"], "Inputs":quote["bitcoinUtxos"],
+                    "UTXOs":[{"txo":txo, "amount_sats":100_000, "path":"m/0/0", "script":"p2pkh"}]
+                }
+            })).unwrap();
+            assert_eq!(plan["Amount"], 90_000);
+            assert_eq!(plan["Fee"], 10_000);
+            assert_eq!(plan["Change"], 0);
+        }
     }
 
     #[test]
