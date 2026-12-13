@@ -23,6 +23,10 @@ class Transaction {
   /// Gas price as a decimal string (for legacy EVM transactions).
   final String? gasPrice;
 
+  /// EIP-1559 fee and tip caps in wei per gas (decimal strings).
+  final String? maxFeePerGas;
+  final String? maxPriorityFeePerGas;
+
   /// Transaction fee amount.
   final Amount? fee;
 
@@ -48,7 +52,8 @@ class Transaction {
   /// Token/asset transfer amount.
   final Amount? amount;
 
-  /// Native currency value attached to the transaction.
+  /// Native currency value attached to the transaction. EVM approvals
+  /// supply a quantity in wei, represented with exponent zero as in history.
   final Amount? value;
 
   /// Hex-encoded calldata (for smart contract calls).
@@ -71,6 +76,8 @@ class Transaction {
     required this.to,
     required this.gas,
     this.gasPrice,
+    this.maxFeePerGas,
+    this.maxPriorityFeePerGas,
     this.fee,
     required this.nonce,
     this.format,
@@ -87,14 +94,20 @@ class Transaction {
   });
 
   factory Transaction.fromJson(Map<String, dynamic> json) {
+    final type = json['type'] as String? ?? json['Type'] as String? ?? '';
+    final value = json['value'] ?? json['Value'];
     return Transaction(
       id: json['id'] as String? ?? json['Id'] as String? ?? '',
-      type: json['type'] as String? ?? json['Type'] as String? ?? '',
+      type: type,
       asset: json['asset'] as String? ?? json['Asset'] as String? ?? '',
       from: json['from'] as String? ?? json['From'] as String? ?? '',
       to: json['to'] as String? ?? json['To'] as String? ?? '',
       gas: json['gas'] as int? ?? json['Gas'] as int? ?? 0,
       gasPrice: json['gasPrice'] as String? ?? json['GasPrice'] as String?,
+      maxFeePerGas:
+          json['maxFeePerGas'] as String? ?? json['MaxFeePerGas'] as String?,
+      maxPriorityFeePerGas: json['maxPriorityFeePerGas'] as String? ??
+          json['MaxPriorityFeePerGas'] as String?,
       fee: json['fee'] != null
           ? Amount.fromJson(json['fee'])
           : json['Fee'] != null
@@ -112,11 +125,11 @@ class Transaction {
           : json['Amount'] != null
               ? Amount.fromJson(json['Amount'])
               : null,
-      value: json['value'] != null
-          ? Amount.fromJson(json['value'])
-          : json['Value'] != null
-              ? Amount.fromJson(json['Value'])
-              : null,
+      value: value == null
+          ? null
+          : type == 'evm' && value is String
+              ? Amount(BigInt.parse(value, radix: 10), 0)
+              : Amount.fromJson(value),
       data: json['data'] as String? ?? json['Data'] as String?,
       created: json['created'] != null
           ? DateTime.parse(json['created'] as String)

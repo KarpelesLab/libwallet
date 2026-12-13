@@ -40,15 +40,16 @@ import '../version.dart';
 import 'ffi_transport.dart';
 import 'transport.dart';
 
-/// Main client for interacting with the libwallet Go library.
+/// Main client for the libwallet Rust core.
 ///
 /// Provides typed API namespaces, event streams, and manages the underlying
-/// FFI transport (direct Go function calls via `dart:ffi`).
+/// FFI transport via `dart:ffi`.
 ///
 /// ## Usage
 ///
 /// ```dart
 /// final client = LibwalletClient.initialize('/path/to/data');
+/// await client.ready;
 /// final wallets = await client.wallets.list();
 /// ```
 class LibwalletClient {
@@ -123,10 +124,9 @@ class LibwalletClient {
   /// ```
   late final Future<void> ready;
 
-  /// Initialize the Go library via FFI.
+  /// Initialize the Rust library via FFI.
   ///
-  /// Loads the Go shared library and communicates via direct function
-  /// calls — no sockets, no background-disconnection issues, no IPC.
+  /// Loads the native library and calls its C ABI directly.
   ///
   /// If [library] is provided, uses that DynamicLibrary. Otherwise loads
   /// the default platform library (`liblibwallet.so` / `.dylib` /
@@ -144,7 +144,7 @@ class LibwalletClient {
     return LibwalletClient._(transport);
   }
 
-  /// Compare the loaded native binary's release tag (set by ldflags
+  /// Compare the loaded native binary's release tag (set by the build environment
   /// at build time) against the Dart package's `libwalletPackageVersion`
   /// constant. Same release → silent. Native version empty → dev/CI
   /// build, skip the check (the developer knows what they're loading).
@@ -193,11 +193,8 @@ class LibwalletClient {
   /// Stream of all server-pushed events.
   Stream<LibwalletEvent> get events => _transport.events;
 
-  /// Stream of log lines emitted by the Go side of libwallet.
-  ///
-  /// On Flutter+iOS the Go runtime's stderr is NOT captured by the
-  /// host app's logger, so every log line has to ride the event
-  /// channel. Wire this stream up early in your app startup:
+  /// Stream of log lines from the native library. Subscribe early to
+  /// forward them to your app's logger.
   ///
   /// ```dart
   /// import 'dart:developer' as developer;

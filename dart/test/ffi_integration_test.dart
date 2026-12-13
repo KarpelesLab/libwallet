@@ -2,6 +2,7 @@
 @Timeout(Duration(minutes: 10))
 library;
 
+import 'dart:async';
 import 'dart:ffi';
 import 'dart:io';
 import 'dart:typed_data';
@@ -10,19 +11,16 @@ import 'package:test/test.dart';
 import 'package:libwallet/libwallet.dart';
 
 /// Comprehensive integration tests using the FFI transport.
-/// Exercises all API endpoints against a real Go library.
-///
-/// Requires the c-shared library to be built first:
-///   cd .. && go build -buildmode=c-shared -o dart/testserver/liblibwallet.dylib ./cshared/
+/// Exercises the Rust shared library staged by `make dart-native`.
 void main() {
   late LibwalletClient client;
   late Directory tempDir;
 
   setUpAll(() {
-    final libPath = '${Directory.current.path}/testserver/liblibwallet.dylib';
+    final ext = Platform.isMacOS ? 'dylib' : 'so';
+    final libPath = '${Directory.current.path}/testserver/liblibwallet.$ext';
     if (!File(libPath).existsSync()) {
-      fail('liblibwallet.dylib not found at $libPath\n'
-          'Build it first: cd .. && go build -buildmode=c-shared -o dart/testserver/liblibwallet.dylib ./cshared/');
+      fail('Missing $libPath. Run make dart-native in the repository root.');
     }
 
     tempDir = Directory.systemTemp.createTempSync('libwallet-ffi-test-');
@@ -31,8 +29,6 @@ void main() {
   });
 
   tearDownAll(() async {
-    // Don't call client.dispose() in tests — Go c-shared runtime cleanup
-    // races with Dart isolate shutdown. In production apps this is fine.
     tempDir.deleteSync(recursive: true);
   });
 
@@ -45,16 +41,12 @@ void main() {
     });
 
     test('version', () async {
-      // The tagged release version is only set by ldflags on a `v*`
-      // tag build; under `dart test` from master / local dev it's
-      // legitimately empty. Just verify the wire shape.
+      // Untagged development builds can have an empty release version.
       final version = await client.info.version();
       expect(version, isA<String>());
 
       final info = await client.info.versionInfo();
-      // gitTag is set by CI's ldflag plumbing on every release build,
-      // and by the local Makefile when present. dart-test's test-host
-      // job builds without ldflags, so we only assert the wire shape.
+      // CI and Make can supply build metadata through the environment.
       expect(info, isA<VersionInfo>());
     });
 
@@ -441,6 +433,75 @@ void main() {
       });
 
       // ── Transaction validate ──────────────────────────────────────
+
+      test('native transfer factory produces a valid request', () async {
+        final result = await client.transactions.validate(
+          UnsignedTransaction.transfer(
+            from: account.id,
+            to: '0x000000000000000000000000000000000000dead',
+            amount: Amount(BigInt.one, 18),
+            network: 'evm.1',
+          ),
+        );
+        expect(result.type, 'transfer');
+      });
+
+      test('EVM approval stream handles successive wei values', () async {
+        const origin = 'https://approvals.example';
+        await client.web3.setSimulationTimeout(Duration.zero);
+        addTearDown(() async {
+          await client.web3.setSimulationTimeout(const Duration(milliseconds: 2500));
+        });
+        final events = StreamIterator(
+          client.pendingRequests.where((r) => r.host == origin),
+        );
+        addTearDown(events.cancel);
+        Future<PendingRequest> next() async {
+          expect(await events.moveNext().timeout(const Duration(seconds: 5)), true);
+          return events.current;
+        }
+
+        final prompt = next();
+        final connect = client.web3.request(
+          origin: origin,
+          query: {'method': 'eth_requestAccounts', 'params': []},
+        );
+        final req = await prompt;
+        expect(req, isA<ConnectRequest>());
+        await client.requests.approve(req.id, accounts: [account.id]);
+        await connect;
+
+        for (final wei in [1, 7]) {
+          final event = next();
+          final rejected = expectLater(
+            client.web3.request(origin: origin, query: {
+              'method': 'eth_sendTransaction',
+              'params': [
+                {
+                  'from': account.address,
+                  'to': '0x2222222222222222222222222222222222222222',
+                  'value': '0x$wei',
+                  'type': '0x2',
+                  'nonce': '0x0',
+                  'maxFeePerGas': '0x10',
+                  'maxPriorityFeePerGas': '0x1',
+                },
+              ],
+            }),
+            throwsA(isA<LibwalletException>()),
+          );
+          final request = await event as TransactionSignRequest;
+          await client.requests.reject(request.id);
+          await rejected;
+          for (final tx in [request.transaction!, request.evmTransaction!]) {
+            expect(tx.value!.value, BigInt.from(wei));
+            expect(tx.nonce, 0);
+            expect(tx.format, 'eip1559');
+            expect(tx.maxFeePerGas, '16');
+            expect(tx.maxPriorityFeePerGas, '1');
+          }
+        }
+      });
 
       test('Transaction validate (missing fields returns error)', () async {
         try {
@@ -860,8 +921,7 @@ void main() {
       final addr = await getAddressFuture;
       expect(addr as String, startsWith('mona1'));
 
-      // Fire the signMessage call — routing check. Actual signature-
-      // correctness is covered by a Go unit test.
+      // Verify the routing of the signMessage approval.
       final signReqFuture = client.pendingRequests
           .firstWhere((r) =>
               r is MessageSignRequest && r.method == 'mpurse_signMessage')

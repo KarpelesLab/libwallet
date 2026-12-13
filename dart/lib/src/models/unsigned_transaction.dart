@@ -29,7 +29,7 @@ class UnsignedTransaction {
   /// transfers). Most users want [amount] instead.
   final Amount? value;
 
-  /// Asset ID. For ERC-20 this is the token XUID; omit for native transfers.
+  /// Asset key or token XUID. Use `NATIVE` for a native transfer.
   final String? asset;
 
   /// Network ID (defaults to current network).
@@ -195,6 +195,7 @@ class UnsignedTransaction {
   }) =>
       UnsignedTransaction(
         type: 'transfer',
+        asset: 'NATIVE',
         to: to,
         from: from,
         amount: amount,

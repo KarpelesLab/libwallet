@@ -64,8 +64,9 @@ class TransactionApi {
     return Transaction.fromJson(data as Map<String, dynamic>);
   }
 
-  /// Validate a transaction without signing. Returns the transaction
-  /// with backend-filled fields (gas estimate, fee, nonce, etc.).
+  /// Validate a transaction without signing. Invalid input throws a
+  /// [LibwalletException]. For EVM the result contains the validated
+  /// transaction type. Use [simulate] to estimate gas and fees.
   ///
   /// On Solana the unsigned transfer is built: the result carries the
   /// resolved `amount`, the `fee`, and `raw` — the base64 wire tx with an

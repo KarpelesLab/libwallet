@@ -541,6 +541,44 @@ void main() {
   });
 
   group('Pending request enrichment', () {
+    test('EVM approvals preserve decimal wei and both fee caps', () {
+      // Rust includes the normalized call in both parts of the prompt.
+      final tx = {
+        'type': 'evm',
+        'from': '0x1111111111111111111111111111111111111111',
+        'to': '0x2222222222222222222222222222222222222222',
+        'network': 'evm.1',
+        'value': '1',
+        'maxFeePerGas': '16',
+        'maxPriorityFeePerGas': '1',
+      };
+      final req = PendingRequest.fromJson({
+        'Id': 'r1',
+        'Type': 'transaction_sign',
+        'Status': 'pending',
+        'Host': 'https://dapp.example',
+        'Transaction': tx,
+        'Value': {
+          'chain': 'evm',
+          'method': 'eth_sendTransaction',
+          'evmTransaction': tx,
+        },
+      }) as TransactionSignRequest;
+      for (final parsed in [req.transaction!, req.evmTransaction!]) {
+        expect(parsed.value!.value, BigInt.one);
+        expect(parsed.value!.exp, 0);
+        expect(parsed.maxFeePerGas, '16');
+        expect(parsed.maxPriorityFeePerGas, '1');
+      }
+      final large = Transaction.fromJson({...tx, 'value': '9007199254740993'});
+      expect(large.value!.value, BigInt.parse('9007199254740993'));
+      final row = Transaction.fromJson({
+        ...tx,
+        'value': {'v': '12', 'e': 2},
+      });
+      expect(row.value!.exp, 2);
+    });
+
     test('transaction_sign: simulation fields and effectsUnavailable', () {
       final ok = PendingRequest.fromJson({
         'Id': 'r1',

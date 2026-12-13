@@ -1,7 +1,7 @@
 name: libwallet
 description: >-
   Multi-chain TSS cryptocurrency wallet client. Supports EVM, Bitcoin, Solana
-  and Monacoin via direct FFI to the Go libwallet core.
+  and Monacoin via direct FFI to the Rust libwallet core.
 version: 0.5.17
 repository: https://github.com/KarpelesLab/libwallet
 issue_tracker: https://github.com/KarpelesLab/libwallet/issues

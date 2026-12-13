@@ -1,19 +1,16 @@
-/// Fixed-point decimal amount matching Go's wltobj.Amount.
+/// Fixed-point decimal amount used by the Rust core.
 ///
 /// Wire format: `{"v": "12345", "e": 2, "f": 123.45}`
 /// - `v`: significand as a string (big integer)
 /// - `e`: exponent (number of decimal places)
 /// - `f`: float approximation
 ///
-/// **MAX sentinel** — see [Amount.max] / [isMax]. A deferred "use the
-/// maximum sendable amount" marker that the libwallet build path
-/// resolves at the last possible moment using the actual tx contents
-/// (recipient, calldata, gas estimate). Send a MAX-Amount in
-/// `Transaction.amount` and trust libwallet to compute `balance -
-/// actual-fee` at signAndSend time. Eliminates the
-/// `transactions.maxSendable` → `transactions.signAndSend` race where
-/// the gas price or balance can drift between the two calls. Wire
-/// form: `{"v": "MAX", "e": <decimals>}`.
+/// [Amount.max] defers a supported native transfer amount until the
+/// backend prepares it. Native EVM sends reserve the gas limit times
+/// the gas price or EIP-1559 fee cap. Omit the separate transaction
+/// value. Preview and signing each use the then-current balance and
+/// fees. For ERC-20 transfers use an explicit token amount.
+/// Wire form `{"v": "MAX", "e": <decimals>}`.
 class Amount {
   /// Significand of the decimal value as a big integer. Zero (default)
   /// when [isMax] is true; the build path will replace it.

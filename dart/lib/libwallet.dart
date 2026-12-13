@@ -1,8 +1,7 @@
 /// Pure Dart client for the libwallet cryptocurrency wallet library.
 ///
-/// Communicates with the Go library via direct FFI calls
-/// (`NativeCallable.listener`) — no sockets, no background-disconnection
-/// issues, no IPC.
+/// Calls the Rust library via FFI and receives callbacks through
+/// `NativeCallable.listener`.
 ///
 /// ## Quick Start
 ///
@@ -10,6 +9,7 @@
 /// import 'package:libwallet/libwallet.dart';
 ///
 /// final client = LibwalletClient.initialize('/path/to/data');
+/// await client.ready;
 ///
 /// // Check connectivity
 /// await client.info.ping();

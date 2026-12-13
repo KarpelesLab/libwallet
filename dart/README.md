@@ -16,10 +16,9 @@ Dart client for [libwallet](https://github.com/KarpelesLab/libwallet) — a mult
 
 - **Multi-chain support**: EVM chains (Ethereum, Polygon, BNB, etc.), Bitcoin-family chains, and Solana
 - **TSS key management**: Threshold signatures with distributed key storage — no single point of failure
-- **Direct FFI**: Communicates with the Go library via direct function calls, no sockets or HTTP
-- **Async callbacks**: Go goroutines call back into Dart via `NativeCallable.listener`
-- **Typed API**: 17 API classes covering wallets, accounts, networks, transactions, tokens, NFTs, contacts, and Web3
-- **Event streams**: Real-time events for Web3 requests, network status, and chain changes
+- **Direct FFI** connects Dart to the Rust core. Native worker threads deliver callbacks through `NativeCallable.listener`.
+- **Typed APIs** cover wallets, accounts, networks, transactions, tokens, NFTs, contacts and Web3.
+- **Event streams** deliver Web3 requests, network status and chain changes.
 
 ## Supported Networks
 
@@ -31,52 +30,47 @@ Dart client for [libwallet](https://github.com/KarpelesLab/libwallet) — a mult
 
 ## Quick Start
 
+Pass a writable data directory and the three key descriptions your app has prepared for a 2-of-3 wallet. Keep the shares independently recoverable. This example creates a wallet and an Ethereum account, then closes the client. A long-running app can keep the client open for the lifetime of its session.
+
 ```dart
 import 'package:libwallet/libwallet.dart';
 
-// Initialize via FFI (loads the Go shared library)
-final client = LibwalletClient.initialize('/path/to/data');
-
-// Check connectivity
-await client.info.ping();
-
-// List wallets
-final wallets = await client.wallets.list();
-
-// Create a wallet with TSS key shares
-await for (final event in client.wallets.create(
-  name: 'My Wallet',
-  keys: [
-    KeyDescription.storeKey(storeKeyPublic),
-    KeyDescription.remoteKey(remoteKeyPublic),
-    KeyDescription.password('user-password'),
-  ],
-)) {
-  switch (event) {
-    case Progress(:final count, :final running):
-      print('Key generation: ${running}/${count + 1}');
-    case Complete(:final value):
-      print('Wallet created: ${value.id}');
+Future<String> createAddress(String dataDir, List<KeyDescription> keys) async {
+  final client = LibwalletClient.initialize(dataDir);
+  try {
+    await client.ready;
+    await for (final event in client.wallets.create(
+      name: 'My Wallet',
+      curve: 'secp256k1',
+      keys: keys,
+    )) {
+      switch (event) {
+        case Progress(:final fraction):
+          print('Key generation ${(fraction * 100).round()}%');
+        case Complete(:final value):
+          final account = await client.accounts.create(
+            name: 'Main',
+            wallet: value.id,
+            type: 'ethereum',
+            index: 0,
+          );
+          return account.address;
+      }
+    }
+    throw StateError('Wallet creation ended before completion');
+  } finally {
+    client.dispose();
   }
 }
-
-// Create an account (derives address from wallet)
-final account = await client.accounts.create(
-  name: 'Main',
-  wallet: wallets.first.id,
-  type: 'ethereum',
-  index: 0,
-);
-print('Address: ${account.address}');
-
-// Listen for Web3 events
-client.requestEvents.listen((event) {
-  print('Web3 request: ${event.requestId}');
-});
-
-// Clean up
-client.dispose();
 ```
+
+### Transfer amounts and networks
+
+Set `from` to the sending account ID or address. Pin `network` to a network ID or a key such as `evm.1`. A qualified asset key such as `evm.1.NATIVE` must agree with the network. Use `UnsignedTransaction.transfer` for native transfers and `UnsignedTransaction.erc20Transfer` for a registered ERC-20 token. The latter accepts a token ID or a qualified contract address and builds the transfer calldata in Rust.
+
+An `Amount` carries an integer significand and a decimal exponent. For example, `Amount(BigInt.from(1500000), 6)` represents 1.5 tokens. For native EVM transfers, `Amount.max(18)` requests the pending balance less the gas limit times the gas price or EIP-1559 fee cap. Omit the separate `value` field. Each preview and send resolves the amount independently. To confirm an exact amount, submit a fixed amount and the reviewed gas and fee fields. An explicit nonce of zero is preserved.
+
+Use `client.transactions.simulate` for a fee preview. A Web3 approval exposes the requested EVM value in wei at exponent zero, plus any requested fee caps. Keep large wire quantities as decimal strings. For account-level SOL transfers, supply a positive integer `value` in lamports. Use a decimal string when the number may exceed JavaScript's safe integer range.
 
 ## API Overview
 
@@ -221,12 +215,12 @@ Full guidance for implementors:
 
 ## Native Library
 
-**No Go toolchain required.** This package ships with a Dart build hook
-(`hook/build.dart`) that automatically downloads the matching pre-built
+The Dart build hook
+(`hook/build.dart`) downloads the matching pre-built
 native binary from the [libwallet GitHub Release](https://github.com/KarpelesLab/libwallet/releases)
 for your target platform at build time.
 
-Supported targets:
+Supported targets
 
 | Platform | Binary |
 |----------|--------|
@@ -236,37 +230,22 @@ Supported targets:
 | iOS device arm64 | static `.a` (linked into the app) |
 | iOS simulator arm64 / x64 | static `.a` (linked into the app) |
 
-The downloaded binary is cached per-version in the Dart build cache, so
-subsequent builds are instant. The Dart package version and native library
-version are locked together — `libwallet 0.3.1` always downloads the
-`v0.3.1` GitHub Release binaries.
+The hook caches binaries by package version. iOS links the static archive through the Flutter plugin's CocoaPods specification.
 
-### Building from source (advanced / local development)
+### Building from source
 
-If you need to build the native library yourself (for example, to develop
-libwallet locally or to use an unreleased version), clone the repo and run:
+Install Rust, Make and Flutter. Linux builds also need `pkg-config` and the libudev development headers for Ledger USB support (`libudev-dev` on Debian and Ubuntu). From the repository root on Linux or macOS, run
 
 ```bash
-# macOS (host platform)
-CGO_ENABLED=1 CGO_LDFLAGS="-Wl,-headerpad_max_install_names" \
-  go build -buildmode=c-shared -o dart/testserver/liblibwallet.dylib ./cshared/
-
-# Linux
-CGO_ENABLED=1 go build -buildmode=c-shared \
-  -o dart/testserver/liblibwallet.so ./cshared/
-
-# Android (with NDK)
-CGO_ENABLED=1 GOOS=android GOARCH=arm64 \
-  CC=$NDK/.../aarch64-linux-android21-clang \
-  go build -buildmode=c-shared -o liblibwallet.so ./cshared/
-
-# iOS (static archive)
-CGO_ENABLED=1 GOOS=ios GOARCH=arm64 \
-  go build -buildmode=c-archive -o liblibwallet.a ./cshared/
+make dart-native
+cd dart
+flutter pub get
+flutter test --concurrency=1
 ```
 
-When a local `dart/testserver/liblibwallet.<ext>` exists, the build hook
-uses it instead of downloading — useful during development.
+The Make target expects Cargo's default `rust/target` output directory. If you use a custom Cargo target directory, run `CARGO_TARGET_DIR="$PWD/rust/target" make dart-native` from the root. The FFI tests load `dart/testserver/liblibwallet.so` on Linux and `dart/testserver/liblibwallet.dylib` on macOS.
+
+The build hook prefers a staged library with the target file extension. Move the Linux `.so` out of `testserver` before building for Android, which also uses `.so`. For mobile builds from source, follow the target-specific commands in the [native release workflow](https://github.com/KarpelesLab/libwallet/blob/master/.github/workflows/build.yml).
 
 ## License
 
