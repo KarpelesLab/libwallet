@@ -72,6 +72,14 @@ An `Amount` carries an integer significand and a decimal exponent. For example, 
 
 Use `client.transactions.simulate` for a fee preview. A Web3 approval exposes the requested EVM value in wei at exponent zero, plus any requested fee caps. Keep large wire quantities as decimal strings. For account-level SOL transfers, supply a positive integer `value` in lamports. Use a decimal string when the number may exceed JavaScript's safe integer range.
 
+### Validation, receipts and history
+
+Use `client.transactions.validateDetailed(tx)` for warnings and the chain-specific validation result. A successful EVM validation checks the request shape. Use simulation to obtain fees.
+
+After a send, keep the returned hash. A non-null `persistenceWarning` means the node accepted the transaction but the local record could not be saved after a retry. Check the hash on that network and refresh history. Repeating the send could make a second payment.
+
+`Transaction.rawBytes` decodes the tagged `rawEncoding` on send responses and stored rows. EVM send responses use hex and stored rows use base64. When paging `client.transactions.list`, pass the last row's `cursor` unchanged as `before` and keep the same sender and network filters. Pages default to 50 and are capped at 200. Using a rounded timestamp can skip tied rows.
+
 ## API Overview
 
 | Namespace | Description |
@@ -245,7 +253,9 @@ flutter test --concurrency=1
 
 The Make target expects Cargo's default `rust/target` output directory. If you use a custom Cargo target directory, run `CARGO_TARGET_DIR="$PWD/rust/target" make dart-native` from the root. The FFI tests load `dart/testserver/liblibwallet.so` on Linux and `dart/testserver/liblibwallet.dylib` on macOS.
 
-The build hook prefers a staged library with the target file extension. Move the Linux `.so` out of `testserver` before building for Android, which also uses `.so`. For mobile builds from source, follow the target-specific commands in the [native release workflow](https://github.com/KarpelesLab/libwallet/blob/master/.github/workflows/build.yml).
+The build hook first looks for a local binary named like its release asset in `dart/testserver/`. Desktop development also accepts `liblibwallet.so` on Linux, `liblibwallet.dylib` on macOS and `libwallet.dll` on Windows x64. Both downloaded and local desktop libraries are bundled under these runtime names.
+
+For Android, stage `liblibwallet-android-arm64.so`, `liblibwallet-android-x64.so` or `liblibwallet-android-arm.so` for each ABI you build. The hook checks ELF architecture and the Android NDK identification note and ignores the desktop `.so`. It downloads the matching release for any ABI without a local build. The [native release workflow](https://github.com/KarpelesLab/libwallet/blob/master/.github/workflows/build.yml) has the target-specific commands. iOS uses the CocoaPods bridge and static archives.
 
 ## License
 

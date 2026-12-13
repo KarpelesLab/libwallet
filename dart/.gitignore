@@ -2,6 +2,8 @@
 pubspec.lock
 testserver/testserver
 testserver/liblibwallet.*
+testserver/liblibwallet-*
+testserver/libwallet.dll
 native/
 ios/liblibwallet-*.a
 ios/libwallet.xcframework/
