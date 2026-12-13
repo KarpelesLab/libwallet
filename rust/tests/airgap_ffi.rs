@@ -910,6 +910,26 @@ fn bitcoin_prepared_transaction_goes_to_the_device_as_planned() {
     assert_eq!(summary["inputs"], 2, "{summary}");
     assert_eq!(summary["outputs"], 2);
     assert_eq!(summary["fee_sats"], fee);
+    assert_eq!(summary["amount_sats"], plan["Amount"]);
+    assert_eq!(summary["change_sats"], plan["Change"]);
+    let refused = |tx: serde_json::Value| {
+        let reply = request(h, &serde_json::json!({ "path":"Airgap:signRequest", "params":{
+            "Account":btc, "Offline":true, "Transaction":tx
+        }}).to_string());
+        assert_eq!(reply["result"], "error", "{reply}");
+    };
+    let mut edited = plan["Transaction"].clone();
+    edited["Fee"] = serde_json::json!(fee + 1);
+    refused(edited);
+    let mut duplicate = plan["Transaction"].clone();
+    duplicate["UTXOs"][1]["txo"] = duplicate["UTXOs"][0]["txo"].clone();
+    refused(duplicate);
+    let mut bad_path = plan["Transaction"].clone();
+    bad_path["UTXOs"][0]["path"] = serde_json::json!("m/4/0");
+    refused(bad_path);
+    let mut restricted = plan["Transaction"].clone();
+    restricted["Exclude"] = serde_json::json!([restricted["UTXOs"][0]["txo"]]);
+    refused(restricted);
     let psbt = base64::engine::general_purpose::STANDARD.decode(req["payload"]["psbt"].as_str().unwrap()).unwrap();
     let needle = [&XFP.to_be_bytes()[..], &(84u32 | HARDENED).to_le_bytes(), &HARDENED.to_le_bytes(), &HARDENED.to_le_bytes(), &1u32.to_le_bytes(), &0u32.to_le_bytes()].concat();
     assert!(psbt.windows(needle.len()).any(|w| w == needle.as_slice()), "change derivation missing");

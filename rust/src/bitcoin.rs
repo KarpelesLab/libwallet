@@ -487,17 +487,6 @@ impl DiscoveredUtxo {
         }
         parse_hd_path(&self.path)
     }
-    /// The HD chain (0=receive, 1=change) from the UTXO's path. An invalid
-    /// path reads as `m/0/0` — [`parse_native_utxos`] never yields one; code
-    /// that must not guess uses [`Self::hd_path`].
-    pub(crate) fn chain(&self) -> u32 {
-        self.hd_path().map(|(chain, _)| chain).unwrap_or(0)
-    }
-    /// The HD child index from the UTXO's path (last segment); see
-    /// [`Self::chain`] for an invalid path.
-    pub(crate) fn child_index(&self) -> u32 {
-        self.hd_path().map(|(_, index)| index).unwrap_or(0)
-    }
     /// Per-input virtual size (Go `bitcoinTxo.vsize`) for fee estimation.
     fn vsize(&self) -> u64 {
         match self.script.as_str() {
@@ -2662,15 +2651,13 @@ mod tests {
         let no_path = parse_native_utxos(&assets("")).unwrap();
         assert_eq!(no_path[0].hd_path().unwrap(), (0, 0));
 
-        // A hand-built UTXO with a bad path never moves the change index, and
-        // the accessors don't hand its numbers out.
+        // A hand-built UTXO with a bad path never moves the change index.
         let utxo = |path: &str| DiscoveredUtxo { txo: "aa:0".into(), amount_sats: 1, height: 0, path: path.into(), script: String::new() };
         assert_eq!(next_change_index(&[utxo("m/1/2"), utxo("m/0/9")]), 3);
         assert_eq!(next_change_index(&[utxo("m/1/2"), utxo("m/1/2000000000"), utxo("m/1/4294967295")]), 3);
         assert_eq!(next_change_index(&[]), 0);
         let hostile = utxo("m/1/2000000000");
         assert!(hostile.hd_path().is_err());
-        assert_eq!((hostile.chain(), hostile.child_index()), (0, 0));
     }
 
     #[test]

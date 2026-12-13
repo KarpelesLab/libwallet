@@ -441,6 +441,9 @@ fn build_bitcoin(env: &Env, account: &Account, info: &AccountKeyInfo, tx: &Json,
             })
             .collect::<Result<_>>()?,
         _ => {
+            if tx.get("Outputs").and_then(Json::as_array).is_some_and(|a| !a.is_empty()) {
+                return Err(Error::Env("explicit Outputs need UTXOs (use Account:prepareTransaction)".into()));
+            }
             let url = rpc.ok_or_else(|| Error::Env("no RPC: pass Transaction.UTXOs or an RPC/network to discover them".into()))?;
             crate::bitcoin::parse_native_utxos(&node_call(url, "modchain_assets", json!([account.xpub()?]))?)?
         }
@@ -492,9 +495,14 @@ fn build_bitcoin(env: &Env, account: &Account, info: &AccountKeyInfo, tx: &Json,
         scheme: String,
     }
     let mut ins = Vec::with_capacity(selected.len());
+    let mut seen = std::collections::HashSet::new();
     for u in &selected {
         let (txid, vout) = crate::bitcoin::parse_txo_ref(&u.txo)?;
-        let (child_pub, _) = crate::hdderive::derive_pub_tweak(&account_pub, &account_cc, &[u.chain(), u.child_index()]).map_err(|e| Error::Env(e.to_string()))?;
+        if !seen.insert((txid, vout)) {
+            return Err(Error::Env(format!("input {} is spent twice", u.txo)));
+        }
+        let (branch, index) = u.hd_path()?;
+        let (child_pub, _) = crate::hdderive::derive_pub_tweak(&account_pub, &account_cc, &[branch, index]).map_err(|e| Error::Env(e.to_string()))?;
         let scheme = if u.script.is_empty() { script.to_owned() } else { u.script.clone() };
         if !segwit && scheme != "p2pkh" {
             return Err(Error::Env(format!("input {}: {scheme} on {chain_id}, which has no segwit", u.txo)));
@@ -504,7 +512,7 @@ fn build_bitcoin(env: &Env, account: &Account, info: &AccountKeyInfo, tx: &Json,
         let script_pubkey = s.out(&scheme).map_err(|e| Error::Env(format!("script {scheme}: {e}")))?.bytes().to_vec();
         let redeem = if scheme == "p2sh:p2wpkh" { Some(s.out("p2wpkh").map_err(|e| Error::Env(format!("{e}")))?.bytes().to_vec()) } else { None };
         let mut path = origin.components.clone();
-        path.extend([u.chain(), u.child_index()]);
+        path.extend([branch, index]);
         ins.push(In { txid, vout, amount: u.amount_sats, child_pub, path, script_pubkey, redeem, scheme });
     }
 
