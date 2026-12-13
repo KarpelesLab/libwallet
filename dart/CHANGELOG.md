@@ -1,4 +1,4 @@
-## Unreleased
+## 0.5.18
 
 - **History pagination changes.** `transactions.list` applies the sender and network filters and returns 50 rows by default, up to 200 per request. Use the last row's `cursor` as `before` to continue. Backfill resumes incomplete pages and includes imported Bitcoin keys.
 - `Transaction.rawBytes` decodes signed bytes from send and history responses. Check `persistenceWarning` after broadcast. The account methods `signAndSendPreparedWithReceipt` and `signAndSendTransactionWithReceipt` return the ID with any warning. The existing methods still return the ID.
