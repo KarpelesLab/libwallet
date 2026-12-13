@@ -11,7 +11,7 @@ set -euo pipefail
 if [[ "${GITHUB_REF:-}" == refs/tags/v* ]]; then
   version=${GITHUB_REF_NAME#v}
   cargo_version=$(awk -F'"' '/^version = "/ {print $2; exit}' rust/Cargo.toml)
-  dart_version=$(awk '/^version:/ {print $2; exit}' dart/pubspec.yaml)
+  dart_version=$(awk '/^version:/ {sub(/\r$/, "", $2); print $2; exit}' dart/pubspec.yaml)
   if [[ "$version" != "$cargo_version" || "$version" != "$dart_version" ]]; then
     echo "Release version mismatch (tag $version, Rust $cargo_version, Dart $dart_version)" >&2
     exit 1
