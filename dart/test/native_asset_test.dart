@@ -1,9 +1,8 @@
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:libwallet/src/native_asset.dart';
 import 'package:test/test.dart';
-
-import '../hook/native_asset.dart';
 
 // A small ELF64 with one program header. Android NDK builds include an
 // NT_VERSION note whose owner is "Android".
@@ -27,6 +26,12 @@ Uint8List library({required bool android, int machine = 62}) {
 }
 
 void main() {
+  test('pub.dev hook directory contains only the build entry point', () {
+    // pub publish --dry-run does not catch extra helper files in hook/.
+    final hooks = Directory('hook').listSync().whereType<File>();
+    expect(hooks.map((file) => file.uri.pathSegments.last), ['build.dart']);
+  });
+
   late Directory root;
   File stage(String name, Uint8List data) =>
       File.fromUri(root.uri.resolve('testserver/$name'))

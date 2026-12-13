@@ -11,8 +11,7 @@ import 'dart:io';
 import 'package:code_assets/code_assets.dart';
 import 'package:crypto/crypto.dart';
 import 'package:hooks/hooks.dart';
-
-import 'native_asset.dart';
+import 'package:libwallet/src/native_asset.dart';
 
 const _repo = 'KarpelesLab/libwallet';
 
