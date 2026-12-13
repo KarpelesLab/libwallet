@@ -65,9 +65,15 @@ function kt(action, params = {}) {
 
 async function openSession() {
   session = (await call('KeyTool:open')).Session;
+  if (!session) throw new Error('The key engine returned no session.');
+  $('fatal').textContent = '';
+  $('keyLoading').hidden = true;
+  $('keyWorkspace').hidden = false;
 }
 
 function closeSession() {
+  $('keyWorkspace').hidden = true;
+  $('keyLoading').hidden = false;
   if (!session) return;
   const params = { Session: session };
   session = null;
@@ -1046,7 +1052,11 @@ function wire() {
 
   $('confirmOk').addEventListener('click', () => confirmDone(true));
   $('confirmCancel').addEventListener('click', () => confirmDone(false));
-  $('confirmDialog').addEventListener('close', () => confirmDone(false));
+  $('confirmDialog').addEventListener('close', event => {
+    // close() queues the event. A second prompt may already be using
+    // this dialog when the previous prompt's close event arrives.
+    if (!event.currentTarget.open) confirmDone(false);
+  });
 
   $('forgetAll').addEventListener('click', forgetAll);
 

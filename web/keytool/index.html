@@ -41,7 +41,9 @@
   </section>
 
   <p class="err-inline" id="fatal" role="alert"></p>
+  <p class="kt-hint" role="status" id="keyLoading">Opening the key tool…</p>
 
+  <div id="keyWorkspace" hidden>
   <div class="tabs kt-tabs" role="tablist" aria-label="Key tool sections" id="mainTabs">
     <button type="button" role="tab" id="tab-keys" aria-controls="panel-keys" aria-selected="true" class="on">Keys</button>
     <button type="button" role="tab" id="tab-messages" aria-controls="panel-messages" aria-selected="false" tabindex="-1">Messages</button>
@@ -381,6 +383,7 @@
     <button class="btn danger" id="forgetAll" type="button">Forget everything</button>
     <p class="kt-hint">Wipes every key from memory and clears this page. Same as closing the tab.</p>
   </footer>
+  </div>
 </main>
 
 <!-- QR code of an address -->

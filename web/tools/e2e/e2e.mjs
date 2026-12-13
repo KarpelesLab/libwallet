@@ -929,6 +929,12 @@ async function tourScenario(page, check, origin) {
 
 // ── Scenario: KeyTool, offline signing ──────────────────────────────────────
 
+// Document load can finish before the dynamic import and KeyTool:open.
+async function ktReady(page) {
+  const result = await page.until(`return $('#fatal').textContent || shown($('#pkSubmit'))`, 'key tool ready');
+  if (result !== true) throw new Error(result);
+}
+
 // Import a 64-hex private key on the Keys tab, picking the reading `reading`
 // (a RegExp source matched against the candidate's heading).
 async function ktImportKey(page, hex, reading) {
@@ -1000,7 +1006,7 @@ function edSign(seedHex, message) {
 
 async function keytoolScenario(page, check, origin) {
   await page.goto(origin + '/keytool/');
-  await page.until(`return !$('#pkSubmit').disabled`, 'key tool ready');
+  await ktReady(page);
   // Three keys: one secp256k1, two Ed25519 seeds (sender and fee payer).
   for (const [hex, reading] of [['11'.repeat(32), /^secp256k1/], ['22'.repeat(32), /^Ed25519 seed/], ['33'.repeat(32), /^Ed25519 seed/]]) {
     await ktImportKey(page, hex, reading);
@@ -1077,10 +1083,17 @@ async function keytoolScenario(page, check, origin) {
   const text = await page.ev(`return $('#confirmText').textContent`);
   check(/rpc\.modchain\.net/.test(text) && /api\.mycryptoapi\.com/.test(text), 'go-online dialog names rpc.modchain.net and the EVM node', text);
   check(/custom node you set: 127\.0\.0\.1:8545/.test(text), 'go-online dialog names the custom node', text);
-  await page.ev(`$('#confirmCancel').click(); return 1`);
-  check(await page.ev(`return !$('#confirmDialog').open && /Offline/.test($('#netLabel').textContent)`), 'Cancel keeps the page offline');
-  await page.ev(`$('#netToggle').click(); return 1`);
-  await page.until(`return $('#confirmDialog').open`, 'go-online confirmation again');
+  const reopened = await page.ev(`
+    const dialog = $('#confirmDialog');
+    const closed = new Promise(resolve => dialog.addEventListener('close', resolve, { once: true }));
+    $('#confirmCancel').click();
+    const offline = !dialog.open && /Offline/.test($('#netLabel').textContent);
+    $('#netToggle').click();
+    await closed;
+    return { offline, open: dialog.open };
+  `);
+  check(reopened.offline, 'Cancel keeps the page offline');
+  check(reopened.open, 'the previous close event leaves the next confirmation open');
   await page.ev(`$('#confirmOk').click(); return 1`);
   check(await page.ev(`return /Online/.test($('#netLabel').textContent) && $('#netToggle').textContent === 'Go offline'`), 'confirming turns the network on');
   await page.ev(`$('#netToggle').click(); return 1`);
@@ -1091,7 +1104,7 @@ async function keytoolScenario(page, check, origin) {
 
 async function ktTypesScenario(page, check, origin) {
   await page.goto(origin + '/keytool/');
-  await page.until(`return !$('#pkSubmit').disabled`, 'key tool ready');
+  await ktReady(page);
   const node = await otherSigner();
   const a1 = (await node('import', { Key: '11'.repeat(32), Curve: 'secp256k1' })).Keys[0].Addresses.evm;
   const a2 = (await node('import', { Key: '66'.repeat(32), Curve: 'secp256k1' })).Keys[0].Addresses.evm;
@@ -1214,8 +1227,23 @@ async function ktTypesScenario(page, check, origin) {
 // ── Scenario: KeyTool, watch-only EVM sender and Solana fee payer ───────────
 
 async function ktWatchScenario(page, check, origin) {
-  await page.goto(origin + '/keytool/');
-  await page.until(`return !$('#pkSubmit').disabled`, 'key tool ready');
+  // Hold the engine fetch until we can verify the loading state, even on
+  // a fast machine with the module already in Chrome's cache.
+  await page.send('Page.addScriptToEvaluateOnNewDocument', { source: `
+    const originalFetch = window.fetch;
+    window.fetch = async function (...args) {
+      if (String(args[0]?.url ?? args[0]).endsWith('/libwallet_bg.wasm')) {
+        await new Promise(resolve => { window.releaseKeyEngine = resolve; });
+      }
+      return originalFetch.apply(window, args);
+    };
+  ` });
+  await page.send('Page.navigate', { url: origin + '/keytool/' });
+  await page.until(`return !!window.releaseKeyEngine`, 'delayed key engine');
+  check(await page.ev(`return shown($('#keyLoading')) && !shown($('#pkSubmit')) && !shown($('#mainTabs'))`),
+    'key inputs and watch-only controls wait for a session');
+  await page.ev(`window.releaseKeyEngine(); return true`);
+  await ktReady(page);
   const node = await otherSigner();
   const owner = (await node('import', { Key: '11'.repeat(32), Curve: 'secp256k1' })).Keys[0];
   const stranger = (await node('import', { Key: '66'.repeat(32), Curve: 'secp256k1' })).Keys[0];

@@ -8,6 +8,8 @@
   gap: 24px;
 }
 .kt [hidden], .kt-dialog [hidden] { display: none !important; }
+#keyWorkspace { display: contents; }
+#fatal:not(:empty) + #keyLoading { display: none; }
 .gap-6 { --gap: 6px; }
 .gap-8 { --gap: 8px; }
 .gap-12 { --gap: 12px; }
