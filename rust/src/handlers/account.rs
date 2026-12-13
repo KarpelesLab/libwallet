@@ -563,7 +563,7 @@ pub(crate) fn coin_control(tx: &Value) -> Result<crate::bitcoin::CoinControl, Ap
 /// The address kind of a hardware wallet's account (`p2wpkh`, `p2sh:p2wpkh`,
 /// `p2pkh`, …), which decides its change address; `None` for a software
 /// account, whose kind is the chain's usual one.
-fn own_script(env: &Env, account: &crate::models::account::Account) -> Option<String> {
+pub(crate) fn own_script(env: &Env, account: &crate::models::account::Account) -> Option<String> {
     super::signer::hardware_protocol(env, account)?;
     crate::airgap::import::account_key_info(env, &account.id).ok().flatten().map(|i| i.script).filter(|s| !s.is_empty())
 }
@@ -1574,32 +1574,26 @@ pub fn max_sendable(env: &Env, params: &Value) -> ApiResult {
         "bitcoin" => {
             // max = sum(UTXOs) − fee to spend them all into one output. The
             // inputs + rate are returned so the send can pin them.
-            // A single-key account's coins are at its own addresses.
-            let single_chain = match account.is_single_key() {
-                true => Some(net.chain_id.clone()),
-                false => None,
-            };
-            let xpub = match single_chain {
-                Some(_) => String::new(),
-                None => account.xpub().map_err(ApiError::internal)?,
-            };
             let fee_rate = match params.get("FeeRate").and_then(Value::as_u64).filter(|r| *r > 0) {
+                _ if net.chain_id == crate::zcash::CHAIN_ID => 0,
                 Some(r) => r,
                 None => bitcoin_priority_fee_rate(&rpc, p(&["priority", "Priority"])),
             };
-            let (total, fee, max, utxos) = match &single_chain {
-                Some(chain_id) => crate::bitcoin::list_account_utxos(&rpc, &account, chain_id)
-                    .and_then(|all| crate::bitcoin::max_sendable_of(all, fee_rate))
-                    .map_err(ApiError::internal)?,
-                None => crate::bitcoin::max_sendable_sats(&rpc, &xpub, fee_rate).map_err(ApiError::internal)?,
-            };
+            let mut all = crate::bitcoin::list_account_utxos(&rpc, &account, &net.chain_id).map_err(ApiError::internal)?;
+            // Match the planner's fallback for a node that omits script kinds.
+            let (default, _) = crate::bitcoin::hd_address_kind(&net.chain_id).map_err(ApiError::internal)?;
+            let script = own_script(env, &account);
+            for u in all.iter_mut().filter(|u| u.script.is_empty()) {
+                u.script = script.as_deref().unwrap_or(default).to_owned();
+            }
+            let (total, fee, max, utxos) = crate::bitcoin::max_sendable_on(&net.chain_id, all, fee_rate).map_err(ApiError::internal)?;
             let amt = |v: u64| crate::Amount::new_raw(BigInt::from(v), 8);
             Ok(serde_json::json!({
                 "chain": "bitcoin",
                 "balance": amt(total),
                 "fee": amt(fee),
                 "max": amt(max),
-                "reason": if max == 0 { "balance does not cover the network fee" } else { "" },
+                "reason": if max == 0 { "balance does not cover the network fee and minimum output" } else { "" },
                 "bitcoinUtxos": utxos,
                 "bitcoinFeeRate": fee_rate,
             }))
