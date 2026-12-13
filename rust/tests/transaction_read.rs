@@ -168,3 +168,37 @@ fn history_caps_page_size() {
     }
     assert_eq!(tx::list_page(&env, None, None, None, u64::MAX).unwrap().len(), 200);
 }
+
+#[test]
+fn conversion_scales_wei_once_and_prices_only_identified_tokens() {
+    use libwallet::{Amount, quote::CACHE_KEY};
+    use std::time::Duration;
+    let env = env();
+    env.cache_store(CACHE_KEY, br#"[
+        {"symbol":"ETH","quote":{"USD":{"price":3000}}},
+        {"symbol":"USDC","quote":{"USD":{"price":1}}}
+    ]"#, Duration::from_secs(300)).unwrap();
+    let mut t = tx::Transaction {
+        network: "evm.1".into(),
+        value: Some(Amount::new_raw(1_000_000_000_000_000_000u64.into(), 0)),
+        ..Default::default()
+    };
+    assert!(t.convert_to(&env, "USD").unwrap());
+    assert_eq!(t.fiat_amount.as_ref().unwrap().to_display_string(), "3000.00000000");
+    t.asset = "evm.1.0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48".into();
+    assert!(!t.convert_to(&env, "USD").unwrap(), "do not substitute native value for a token");
+    for exp in [0, 6] {
+        t.amount = Some(Amount::new_raw(2_000_000.into(), exp));
+        assert!(t.convert_to(&env, "USD").unwrap());
+        assert_eq!(t.fiat_amount.as_ref().unwrap().to_display_string(), "2.00000000");
+    }
+    t.asset = "evm.1.0x0000000000000000000000000000000000000001".into();
+    assert!(!t.convert_to(&env, "USD").unwrap());
+    assert!(t.fiat_amount.is_none() && t.fiat_currency.is_empty() && t.fiat_quote.is_none());
+    t.asset = "evm.137.NATIVE".into();
+    assert!(!t.convert_to(&env, "USD").unwrap());
+    t.network.clear();
+    t.asset = "evm.1.NATIVE".into();
+    assert!(t.convert_to(&env, "USD").unwrap(), "legacy row with asset but empty network");
+    assert_eq!(t.fiat_amount.as_ref().unwrap().to_display_string(), "6000.00000000");
+}

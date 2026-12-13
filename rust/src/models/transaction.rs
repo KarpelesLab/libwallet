@@ -65,49 +65,77 @@ pub struct Transaction {
 }
 
 impl Transaction {
-    /// The native symbol for pricing this tx: resolve the network (the tx's own,
-    /// else the current network) and take its native currency. Mirrors Go
-    /// `Transaction.getSymbol` (native-only for now).
-    fn symbol(&self, env: &Env) -> Result<String> {
-        let id = if self.network.is_empty() { "@" } else { &self.network };
-        match crate::models::network::fetch(env, id)? {
-            Some(n) => n.native_symbol(),
-            None => Err(crate::Error::Env("no network for transaction".into())),
+    /// Resolve the asset on its original chain. A locally supplied token
+    /// symbol is insufficient to identify a quote, so require a curated
+    /// address/mint and use the registry's symbol and precision.
+    fn priced_amount(&self, env: &Env) -> Option<(String, Amount)> {
+        let chain = if self.network.is_empty() {
+            self.asset.rsplit_once('.')?.0
+        } else {
+            &self.network
+        };
+        let net = super::network::fetch(env, chain).ok()??;
+        if net.testnet {
+            return None;
         }
+        let key = net.key_prefix();
+        let asset = self.asset.strip_prefix(&format!("{key}.")).unwrap_or(&self.asset);
+        let amount = self.amount.as_ref().filter(|a| a.sign() > 0);
+        let (symbol, decimals, amount) = if matches!(asset, "" | "NATIVE") {
+            if matches!(self.kind.as_str(), "erc20_transfer" | "trc20_transfer" | "solana_spl_transfer" | "spl-token") {
+                return None;
+            }
+            let amount = amount.or_else(|| self.value.as_ref().filter(|a| a.sign() > 0))?;
+            (net.native_symbol().ok()?, net.native_decimals(), amount)
+        } else {
+            let amount = amount?;
+            let address = if asset.starts_with("tok-") {
+                let token = super::token::fetch(env, asset).ok()??;
+                if token.network.is_empty() || (token.network != net.id && token.network != key
+                    && token.network != super::network::network_id_for(&net.kind, &net.chain_id)) {
+                    return None;
+                }
+                token.address
+            } else {
+                asset.to_owned()
+            };
+            let token = crate::curated::for_chain(&key).into_iter().find(|t| {
+                t["address"].as_str().is_some_and(|a| {
+                    if net.kind == "evm" { a.eq_ignore_ascii_case(&address) } else { a == address }
+                })
+            })?;
+            (token["symbol"].as_str()?.to_owned(), token["decimals"].as_i64()?, amount)
+        };
+        // As in the signer, exponent zero denotes unscaled base units. All
+        // positive exponents already carry the intended decimal scale.
+        let amount = if amount.exp() == 0 {
+            Amount::new_raw(amount.value()?.clone(), decimals)
+        } else {
+            amount.clone()
+        };
+        Some((symbol, amount))
     }
 
-    /// Port of Go `Transaction.convertTo`: price the tx's amount (or value) in
-    /// `currency` from the quote table and set the fiat_* fields. `Ok(false)`
-    /// when no symbol/quote/amount applies.
+    /// Populate fiat fields only when the quote table uniquely identifies
+    /// this asset and contains a positive price in the requested currency.
     pub fn convert_to(&mut self, env: &Env, currency: &str) -> Result<bool> {
-        let symbol = match self.symbol(env) {
-            Ok(s) => s,
-            Err(_) => return Ok(false),
-        };
-        let quote = match crate::quote::get_quotes_for_token(env, &symbol)? {
-            Some(q) => q,
-            None => return Ok(false),
-        };
-        let entry = match quote.quote.get(currency) {
-            Some(e) => e.clone(),
-            None => return Ok(false),
-        };
-        // Prefer amount, else value; skip when neither is positive.
-        let amt = self
-            .amount
-            .as_ref()
-            .filter(|a| a.sign() > 0)
-            .or_else(|| self.value.as_ref().filter(|a| a.sign() > 0));
-        let amt = match amt {
-            Some(a) => a.clone(),
-            None => return Ok(false),
-        };
+        self.fiat_amount = None;
+        self.fiat_currency.clear();
+        self.fiat_quote = None;
+        let Some((symbol, amt)) = self.priced_amount(env) else { return Ok(false) };
+        let mut quotes = crate::quote::get_quotes_data(env, crate::rest::DEFAULT_HOST)?
+            .into_iter().filter(|q| q.symbol == symbol);
+        let Some(quote) = quotes.next() else { return Ok(false) };
+        let Some(entry) = quote.quote.get(currency) else { return Ok(false) };
+        if quotes.next().is_some() || entry.price <= 0.0 {
+            return Ok(false);
+        }
         let price = Amount::from_float64(entry.price, 8);
         let mut fiat = Amount::new(0, 8);
         fiat.mul(&amt, &price);
         self.fiat_amount = Some(fiat);
         self.fiat_currency = currency.to_owned();
-        self.fiat_quote = Some(entry);
+        self.fiat_quote = Some(entry.clone());
         Ok(true)
     }
 }
