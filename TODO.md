@@ -8,4 +8,3 @@
   quantity, recipient) so the prompt shows and checks what is signed, scale
   Mpurse's display-unit `amount` by asset divisibility, validate `create_send`
   against a live node and settle the default endpoint
-* Author Rust cross-compile release steps for any remaining targets (Windows)

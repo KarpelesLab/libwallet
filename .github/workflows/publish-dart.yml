@@ -36,6 +36,7 @@ jobs:
       # (.github/workflows/build.yml). Keep in sync with it.
       EXPECTED_ASSETS: >-
         liblibwallet-linux-x64.so
+        liblibwallet-windows-x64.dll
         liblibwallet-macos-arm64.dylib
         liblibwallet-macos-x64.dylib
         liblibwallet-ios-arm64.a
