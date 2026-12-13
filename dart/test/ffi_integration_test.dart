@@ -3,6 +3,7 @@
 library;
 
 import 'dart:async';
+import 'dart:convert';
 import 'dart:ffi';
 import 'dart:io';
 import 'dart:typed_data';
@@ -18,7 +19,8 @@ void main() {
 
   setUpAll(() {
     final ext = Platform.isMacOS ? 'dylib' : 'so';
-    final libPath = '${Directory.current.path}/testserver/liblibwallet.$ext';
+    final name = Platform.isWindows ? 'libwallet.dll' : 'liblibwallet.$ext';
+    final libPath = '${Directory.current.path}/testserver/$name';
     if (!File(libPath).existsSync()) {
       fail('Missing $libPath. Run make dart-native in the repository root.');
     }
@@ -427,15 +429,77 @@ void main() {
         expect(txs, isEmpty);
       });
 
-      test('Transaction list filtered by account', () async {
-        final txs = await client.transactions.list(from: account.id);
-        expect(txs, isEmpty);
+      test('page tied transactions by sender and network through FFI', () async {
+        final eth = (await client.networks.list()).firstWhere(
+          (n) => n.type == NetworkType.evm && n.chainId == '1',
+        );
+        final current = await client.networks.getCurrent();
+        await client.networks.setCurrent(eth.id);
+        addTearDown(() => client.networks.setCurrent(current.id));
+        final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+        addTearDown(() => server.close(force: true));
+        server.listen((request) async {
+          final body = jsonDecode(await utf8.decoder.bind(request).join());
+          const peer = '0x000000000000000000000000000000000000dead';
+          request.response.headers.contentType = ContentType.json;
+          request.response.write(jsonEncode({
+            'jsonrpc': '2.0',
+            'id': body['id'],
+            'result': {
+              'results': [
+                for (var i = 1; i <= 3; i++)
+                  {
+                    'tx': '0x${i.toString().padLeft(64, '0')}',
+                    'data': {
+                      'from': i == 3 ? peer : account.address,
+                      'to': i == 3 ? account.address : peer,
+                      'value': '0x1',
+                      'timestamp': '0x60000000',
+                    },
+                  },
+              ],
+            },
+          }));
+          await request.response.close();
+        });
+        final sweep = await client.transactions.backfill(
+          rpc: 'http://127.0.0.1:${server.port}',
+        );
+        expect(sweep['count'], 3);
+        addTearDown(() => client.transactions.delete(network: eth.id));
+        expect(await client.transactions.list(), hasLength(3));
+        expect(await client.transactions.list(network: 'evm.137'), isEmpty);
+        expect(await client.transactions.list(from: 'acct-missing'), isEmpty);
+        expect(
+          await client.transactions.list(before: '2020-01-01T00:00:00Z'),
+          isEmpty,
+        );
+        final first = (await client.transactions.list(
+          from: account.id,
+          network: 'evm.1',
+          limit: 1,
+        )).single;
+        expect(first.cursor, isNotNull);
+        final second = (await client.transactions.list(
+          from: account.address,
+          network: eth.id,
+          before: first.cursor,
+          limit: 1,
+        )).single;
+        expect(first.created, second.created);
+        expect(first.id, isNot(second.id));
+        expect(
+          await client.transactions.list(from: account.id, before: second.cursor),
+          isEmpty,
+        );
+        await client.transactions.delete(from: account.id, network: eth.id);
+        expect(await client.transactions.list(), hasLength(1));
       });
 
       // ── Transaction validate ──────────────────────────────────────
 
       test('native transfer factory produces a valid request', () async {
-        final result = await client.transactions.validate(
+        final result = await client.transactions.validateDetailed(
           UnsignedTransaction.transfer(
             from: account.id,
             to: '0x000000000000000000000000000000000000dead',
@@ -443,7 +507,9 @@ void main() {
             network: 'evm.1',
           ),
         );
+        expect(result.valid, isTrue);
         expect(result.type, 'transfer');
+        expect(result.warnings.map((w) => w.code), contains('recipient_no_checksum'));
       });
 
       test('EVM approval stream handles successive wei values', () async {

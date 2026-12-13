@@ -1,4 +1,8 @@
+import 'dart:convert';
+import 'dart:typed_data';
+
 import 'amount.dart';
+import 'transaction_simulation.dart' show Warning;
 
 /// A blockchain transaction.
 class Transaction {
@@ -37,8 +41,39 @@ class Transaction {
   /// access list) or `eip1559`.
   final String? format;
 
-  /// Raw signed transaction bytes (hex-encoded).
+  /// Wire data. Software EVM sends use 0x-prefixed hex. History, Solana
+  /// validation and other sends use base64. Prefer [rawBytes] for decoding.
   final String? raw;
+
+  /// Either `hex` or `base64` when the backend specifies the wire encoding.
+  final String? rawEncoding;
+
+  /// A broadcast succeeded but saving it to local history failed. Use [hash]
+  /// to track the payment and avoid broadcasting it again.
+  final String? persistenceWarning;
+
+  /// Decoded wire bytes. Absent when the provider has no raw transaction.
+  Uint8List? get rawBytes {
+    final encoded = raw;
+    if (encoded == null || encoded.isEmpty) return null;
+    final prefixed = encoded.startsWith('0x') || encoded.startsWith('0X');
+    switch (rawEncoding ?? (prefixed ? 'hex' : 'base64')) {
+      case 'base64':
+        return base64Decode(encoded);
+      case 'hex':
+        final hex = prefixed ? encoded.substring(2) : encoded;
+        if (hex.length.isOdd || hex.contains(RegExp(r'[^a-fA-F0-9]'))) {
+          throw const FormatException('Invalid transaction hex');
+        }
+        final bytes = Uint8List(hex.length ~/ 2);
+        for (var i = 0; i < bytes.length; i++) {
+          bytes[i] = int.parse(hex.substring(2 * i, 2 * i + 2), radix: 16);
+        }
+        return bytes;
+      default:
+        throw FormatException('Unknown transaction encoding $rawEncoding');
+    }
+  }
 
   /// On-chain transaction hash.
   final String? hash;
@@ -62,6 +97,10 @@ class Transaction {
   /// Timestamp when the transaction was created.
   final DateTime? created;
 
+  /// Opaque position in history. Pass the last row's cursor as `before`
+  /// when requesting the next page, even when timestamps are identical.
+  final String? cursor;
+
   /// Transaction amount converted to fiat currency.
   final Amount? fiatAmount;
 
@@ -82,6 +121,9 @@ class Transaction {
     required this.nonce,
     this.format,
     this.raw,
+    this.rawEncoding,
+    this.persistenceWarning,
+    this.cursor,
     this.hash,
     this.url,
     this.network,
@@ -116,6 +158,9 @@ class Transaction {
       nonce: json['nonce'] as int? ?? json['Nonce'] as int? ?? 0,
       format: json['format'] as String? ?? json['Format'] as String?,
       raw: json['raw'] as String? ?? json['Raw'] as String?,
+      rawEncoding: json['rawEncoding'] as String?,
+      persistenceWarning: json['persistenceWarning'] as String?,
+      cursor: json['cursor'] as String?,
       hash: json['hash'] as String? ?? json['Hash'] as String?,
       url: json['url'] as String? ?? json['URL'] as String?,
       network:
@@ -145,4 +190,34 @@ class Transaction {
           json['FiatCurrency'] as String?,
     );
   }
+}
+
+
+/// Structural validation result. [transaction] contains the validated type
+/// and any fields filled by the builder, including unsigned bytes on Solana.
+class TransactionValidation {
+  final bool valid;
+  final List<Warning> warnings;
+  final Transaction transaction;
+  final String? recentBlockhash;
+
+  String get type => transaction.type;
+
+  const TransactionValidation({
+    required this.valid,
+    required this.warnings,
+    required this.transaction,
+    this.recentBlockhash,
+  });
+
+  factory TransactionValidation.fromJson(Map<String, dynamic> json) =>
+      TransactionValidation(
+        valid: json['valid'] == true,
+        warnings: [
+          for (final warning in json['warnings'] as List? ?? const [])
+            Warning.fromJson(Map<String, dynamic>.from(warning as Map)),
+        ],
+        transaction: Transaction.fromJson(json),
+        recentBlockhash: json['recentBlockhash'] as String?,
+      );
 }

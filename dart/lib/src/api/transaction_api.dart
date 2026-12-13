@@ -15,26 +15,23 @@ class TransactionApi {
 
   /// List transactions, newest first.
   ///
-  /// Filter by [from] (account) and / or [network]. Set [convert] to
-  /// a fiat currency code (e.g. `"USD"`) to attach `fiatAmount` and
-  /// `fiatCurrency` on each row.
+  /// Filter by sender [from] (account ID or address) or [network] (network
+  /// ID or chain key), or combine both. Set [convert] to a fiat currency
+  /// code such as `USD` for rows with an identifiable asset and a quote.
   ///
-  /// Paging is cursor-based on the `Created` timestamp. Pass
-  /// [before] = the previous page's last item's `created` field
-  /// (formatted as RFC3339Nano) to fetch the next page. [limit]
-  /// caps the page size — defaults to 50, capped at 200.
-  ///
-  /// Example infinite-scroll pattern:
+  /// Pass the last row's [Transaction.cursor] as [before] to continue.
+  /// An RFC3339 timestamp is also accepted as an exclusive cutoff. A cursor
+  /// preserves equal timestamps and nanosecond precision. [limit] defaults
+  /// to 50 and is capped at 200.
   ///
   /// ```dart
-  /// var page = await client.transactions.list(limit: 50);
-  /// while (page.length == 50) {
-  ///   final next = await client.transactions.list(
-  ///     limit: 50,
-  ///     before: page.last.created!.toIso8601String(),
-  ///   );
-  ///   page.addAll(next);
-  ///   if (next.length < 50) break;
+  /// final history = <Transaction>[];
+  /// String? before;
+  /// while (true) {
+  ///   final page = await client.transactions.list(limit: 50, before: before);
+  ///   history.addAll(page);
+  ///   if (page.length < 50 || page.last.cursor == null) break;
+  ///   before = page.last.cursor;
   /// }
   /// ```
   Future<List<Transaction>> list({
@@ -71,9 +68,16 @@ class TransactionApi {
   /// On Solana the unsigned transfer is built: the result carries the
   /// resolved `amount`, the `fee`, and `raw` — the base64 wire tx with an
   /// empty signature slot.
-  Future<Transaction> validate(UnsignedTransaction tx) async {
+  ///
+  /// Use [validateDetailed] to inspect warnings and the recent blockhash.
+  Future<Transaction> validate(UnsignedTransaction tx) async =>
+      (await validateDetailed(tx)).transaction;
+
+  /// Validate and keep any warnings, including missing EVM checksums.
+  /// Invalid input throws a [LibwalletException].
+  Future<TransactionValidation> validateDetailed(UnsignedTransaction tx) async {
     final data = await _conn.request('Transaction:validate', 'POST', tx.toJson());
-    return Transaction.fromJson(data as Map<String, dynamic>);
+    return TransactionValidation.fromJson(data as Map<String, dynamic>);
   }
 
   /// Simulate a transaction — returns a structured preview the approval
@@ -150,40 +154,20 @@ class TransactionApi {
     return Transaction.fromJson(data as Map<String, dynamic>);
   }
 
-  /// Force a tx-history backfill sweep for the current
-  /// (account, network) without waiting for the implicit
-  /// `setCurrent`-side-effect path.
+  /// Refresh history for the current account and network. The request
+  /// completes after the sweep and reports `started`, `provider`, and the
+  /// number of new rows in `count`, or a `reason` when no sweep ran.
   ///
-  /// libwallet already kicks one of these off whenever the current
-  /// account or network changes, so most hosts never need to call
-  /// this directly. Reach for it when:
+  /// Each call processes up to 40 pages per address. Another call resumes
+  /// a longer or interrupted sweep. A completed sweep starts from the
+  /// newest page on the next refresh. Bitcoin scans receive and change
+  /// addresses, or the supported addresses of an imported single key.
   ///
-  ///   - **Pull-to-refresh in the transactions tab** — the user
-  ///     expects an immediate sweep, but the active (account,
-  ///     network) hasn't actually changed.
-  ///   - **Post-import** — `Wallet:restore` or device-transfer
-  ///     just landed a wallet, and you want to populate the
-  ///     transactions list before the user navigates into it.
-  ///   - **Recovering from a network blip** — an earlier sweep
-  ///     failed (no rows landed, no `tx:history_updated` fired);
-  ///     this lets you retry without touching the current pointer.
-  ///
-  /// The call returns immediately with `{started, provider, …}`:
-  ///
-  ///   - `started: true` — a fresh sweep is now running in the
-  ///     background. Watch [LibwalletClient.txHistoryUpdates] for
-  ///     the resulting `tx:history_updated` event when it lands.
-  ///   - `started: false` — either a sweep was already in flight
-  ///     for this (account, network) (idempotent dedup), OR the
-  ///     network has no tx-history provider implemented (check
-  ///     `Network.txHistoryProvider` to disambiguate; the
-  ///     response carries a `reason` field on the no-provider
-  ///     path).
-  ///   - `provider` — the same string [Network.txHistoryProvider]
-  ///     returns; mirrored back so the caller doesn't need a
-  ///     separate fetch.
-  Future<Map<String, dynamic>> backfill() async {
-    final data = await _conn.request('Transaction:backfill', 'POST', {});
+  /// [rpc] optionally selects a history endpoint for this request only.
+  Future<Map<String, dynamic>> backfill({String? rpc}) async {
+    final data = await _conn.request('Transaction:backfill', 'POST', {
+      if (rpc != null) 'RPC': rpc,
+    });
     return Map<String, dynamic>.from(data as Map);
   }
 

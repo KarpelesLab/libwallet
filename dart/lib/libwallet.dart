@@ -54,7 +54,7 @@ export 'src/models/wallet.dart' show Wallet, WalletKey;
 export 'src/models/account.dart' show Account;
 export 'src/models/network.dart' show Network, NetworkType;
 export 'src/models/asset.dart' show Asset, FiatQuote;
-export 'src/models/transaction.dart' show Transaction;
+export 'src/models/transaction.dart' show Transaction, TransactionValidation;
 export 'src/models/contact.dart' show Contact;
 export 'src/models/token.dart' show Token, DiscoveredToken;
 export 'src/models/curated_token.dart' show CuratedToken;
