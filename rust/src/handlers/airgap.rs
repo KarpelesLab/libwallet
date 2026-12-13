@@ -602,10 +602,11 @@ mod tests {
     /// alone (no node is contacted).
     #[test]
     fn prefill_keeps_supplied_utxos() {
+        let env = Env::init_memory().unwrap();
         let account: crate::models::account::Account = serde_json::from_value(json!({ "Id": "acct-x", "Type": "bitcoin" })).unwrap();
         let tx = json!({ "To": "bc1q", "Amount": 1, "UTXOs": [{ "txo": "00:0", "amount_sats": 5 }] });
-        let out = crate::rt::block_on(prefill_bitcoin(&account, &tx, "http://127.0.0.1:1")).unwrap();
+        let out = crate::rt::block_on(prefill_bitcoin(&env, &account, &tx, "http://127.0.0.1:1")).unwrap();
         assert_eq!(out, tx);
-        assert!(crate::rt::block_on(prefill_bitcoin(&account, &json!("nope"), "http://127.0.0.1:1")).is_err());
+        assert!(crate::rt::block_on(prefill_bitcoin(&env, &account, &json!("nope"), "http://127.0.0.1:1")).is_err());
     }
 }
