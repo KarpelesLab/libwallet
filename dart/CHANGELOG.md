@@ -1,4 +1,4 @@
-## Unreleased
+## 0.5.20
 
 - **Fix restored wallets stuck behind the password policy.** A wallet
   restored from a backup could not be reshared (to give the new device its
