@@ -8,6 +8,7 @@ use num_bigint::BigInt;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use crate::error::Refusal;
 use crate::{Amount, Env, Error, Result};
 
 /// Default platform fee (bps), matching Go `DefaultFeeBps`.
@@ -452,13 +453,25 @@ impl ExecuteGuard {
         okx_assert_min_receive(self.min_amount_out.as_ref(), slippage_bps, &field("minReceiveAmount"))?;
         if let Some(sp) = &self.spender {
             if !field("to").eq_ignore_ascii_case(sp.trim()) {
-                return Err(Error::Env(format!("okx: swap tx.to {:?} does not match approved spender {sp:?}", field("to"))));
+                return Err(Refusal::new(
+                    "evm.spender_mismatch",
+                    format!("okx: refusing to sign: the swap transaction calls {:?}, not the contract {sp:?} approved with the quote", field("to")),
+                )
+                .with("to", field("to"))
+                .with("approvedSpender", sp.clone())
+                .into());
             }
         }
         if let Some(want) = &self.value {
             let got = BigInt::parse_bytes(field("value").as_bytes(), 10).unwrap_or_else(|| BigInt::from(0));
             if &got != want {
-                return Err(Error::Env(format!("okx: swap tx.value {got} does not match expected native-in amount {want}")));
+                return Err(Refusal::new(
+                    "evm.value_mismatch",
+                    format!("okx: refusing to sign: the swap transaction sends {got} wei of the native coin, the quote approved {want}"),
+                )
+                .with("value", got.to_string())
+                .with("expectedValue", want.to_string())
+                .into());
             }
         }
         Ok(())
@@ -534,20 +547,37 @@ pub fn execute_evm_guarded(
     if to.is_empty() || tx_data.is_empty() {
         return Err(Error::Env("okx: evm swap returned empty tx".into()));
     }
+    // A refusal reports the transaction it refused, as the provider sent it.
+    let with_tx = |e: Error| e.refusal_context(|r| r.with("transaction", tx.clone()));
     // Tripwires: the /swap tx is signed as-is, so it must still match the quote.
-    guard.check(tx, slippage_bps)?;
+    guard.check(tx, slippage_bps).map_err(with_tx)?;
     // ...and it must call OKX's router, whatever the input token: native-in
     // swaps have no approved spender in the quote, so look it up here and
     // refuse to sign when it can't be confirmed.
     let router = okx_approve_address(client_id, base, &chain_index).map_err(|e| {
-        Error::Env(format!("okx: cannot confirm the swap router for chain {chain_index} ({e}); refusing to sign"))
+        Error::from(
+            Refusal::new(
+                "evm.router_unconfirmed",
+                format!("okx: refusing to sign: cannot confirm OKX's swap contract for chain {chain_index} ({e}), so the transaction's target {to:?} can't be checked"),
+            )
+            .with("to", to)
+            .with("lookupError", e.to_string())
+            .with("transaction", tx.clone()),
+        )
     })?;
     if !to.trim().eq_ignore_ascii_case(router.trim()) {
-        return Err(Error::Env(format!("okx: swap tx.to {to:?} is not OKX's router {router:?} for chain {chain_index}")));
+        return Err(Refusal::new(
+            "evm.router_mismatch",
+            format!("okx: refusing to sign: the swap transaction calls {to:?}, which is not OKX's swap contract {router:?} for chain {chain_index}"),
+        )
+        .with("to", to)
+        .with("expectedRouter", router)
+        .with("transaction", tx.clone())
+        .into());
     }
     let value =tx.get("value").and_then(Value::as_str).unwrap_or("0").to_owned();
     // The provider's gas / gasPrice are untrusted: bound both before signing.
-    let gas = okx_checked_gas(chain_id, tx.get("gas").and_then(Value::as_str).unwrap_or(""))?;
+    let gas = okx_checked_gas(chain_id, tx.get("gas").and_then(Value::as_str).unwrap_or("")).map_err(with_tx)?;
     let provider_gas_price = tx.get("gasPrice").and_then(Value::as_str).unwrap_or("0");
 
     // 2. Nonce.
@@ -562,7 +592,7 @@ pub fn execute_evm_guarded(
         .filter(|h| !h.is_empty() && h.bytes().all(|b| b.is_ascii_hexdigit()))
         .and_then(|h| BigInt::parse_bytes(h.as_bytes(), 16))
         .ok_or_else(|| Error::Env("okx: node returned no usable eth_gasPrice".into()))?;
-    let gas_price = okx_checked_gas_price(provider_gas_price, &node_gp)?;
+    let gas_price = okx_checked_gas_price(provider_gas_price, &node_gp).map_err(with_tx)?;
 
     // 3. Build + sign a legacy tx.
     let data_hex = tx_data.strip_prefix("0x").unwrap_or(tx_data);
@@ -650,9 +680,14 @@ pub fn okx_checked_gas(chain_id: &str, provider_gas: &str) -> Result<u64> {
         .map(|v| v / 2)
         .ok_or_else(|| Error::Env(format!("okx: swap tx gas {g:?} is not a usable gas limit")))?;
     if gas > OKX_EVM_MAX_GAS && !okx_gas_cap_exempt(chain_id) {
-        return Err(Error::Env(format!(
-            "okx: swap tx gas limit {gas} exceeds the {OKX_EVM_MAX_GAS} sanity ceiling"
-        )));
+        return Err(Refusal::new(
+            "evm.gas_limit",
+            format!("okx: refusing to sign: swap tx gas limit {gas} (provider's {g} plus 50% headroom) exceeds the {OKX_EVM_MAX_GAS} sanity ceiling"),
+        )
+        .with("gasLimit", gas)
+        .with("providerGas", g)
+        .with("maxGasLimit", OKX_EVM_MAX_GAS)
+        .into());
     }
     Ok(gas)
 }
@@ -672,9 +707,14 @@ pub fn okx_checked_gas_price(provider_gas_price: &str, node_gas_price: &BigInt) 
         .ok_or_else(|| Error::Env(format!("okx: swap tx gasPrice {p:?} is not a decimal wei amount")))?;
     let limit = node_gas_price * BigInt::from(OKX_EVM_GAS_PRICE_NODE_MULTIPLE);
     if got > limit {
-        return Err(Error::Env(format!(
-            "okx: swap tx gasPrice {got} exceeds {OKX_EVM_GAS_PRICE_NODE_MULTIPLE}x the node gas price {node_gas_price}"
-        )));
+        return Err(Refusal::new(
+            "evm.gas_price",
+            format!("okx: refusing to sign: swap tx gasPrice {got} wei exceeds {OKX_EVM_GAS_PRICE_NODE_MULTIPLE}x the node gas price {node_gas_price} wei (limit {limit})"),
+        )
+        .with("gasPrice", got.to_string())
+        .with("nodeGasPrice", node_gas_price.to_string())
+        .with("maxGasPrice", limit.to_string())
+        .into());
     }
     Ok(got.to_string())
 }
@@ -727,11 +767,16 @@ pub fn okx_check_solana_message(message: &[u8], user: &[u8; 32]) -> Result<()> {
     use crate::solana::read_compact_u16;
     use crate::solana_spl::{program_id, SPL_TOKEN_PROGRAM_B58, TOKEN_2022_PROGRAM_B58};
     let bad = || Error::Env("okx solana tx: malformed message".into());
-    let refuse = |what: &str| Err(Error::Env(format!("okx solana tx: refusing to sign: {what}")));
     let mut pos = 0usize;
     if *message.first().ok_or_else(bad)? & 0x80 != 0 {
         if message[0] & 0x7f != 0 {
-            return refuse("unsupported transaction version");
+            let version = message[0] & 0x7f;
+            return Err(Refusal::new(
+                "solana.unsupported_version",
+                format!("okx solana tx: refusing to sign: unsupported transaction version {version} (only legacy and v0 can be checked)"),
+            )
+            .with("version", version)
+            .into());
         }
         pos = 1;
     }
@@ -758,7 +803,9 @@ pub fn okx_check_solana_message(message: &[u8], user: &[u8; 32]) -> Result<()> {
 
     let (nix, c) = read_compact_u16(message.get(pos..).ok_or_else(bad)?).ok_or_else(bad)?;
     pos += c;
-    let mut ixs: Vec<(&[u8; 32], &[u8], &[u8])> = Vec::new();
+    // Each instruction: its program, account indexes and data.
+    type Ix<'a> = (&'a [u8; 32], &'a [u8], &'a [u8]);
+    let mut ixs: Vec<Ix> = Vec::new();
     for _ in 0..nix {
         let prog = *message.get(pos).ok_or_else(bad)? as usize;
         pos += 1;
@@ -806,6 +853,37 @@ pub fn okx_check_solana_message(message: &[u8], user: &[u8; 32]) -> Result<()> {
         })
     };
 
+    let b58 = |k: &[u8; 32]| bs58::encode(k).into_string();
+    // An account as a report names it: its address, or where it comes from
+    // when the message doesn't carry it.
+    let name = |k: Option<&[u8; 32]>| k.map(b58).unwrap_or_else(|| "an account loaded from a lookup table".into());
+    // Refuse instruction `at`: `what` says what it does, `extra` adds the
+    // values the rule looked at to the instruction itself.
+    let refuse = |at: usize, rule: &'static str, what: String, extra: Value| -> Result<()> {
+        let (program, accts, data) = ixs[at];
+        let accounts: Vec<String> = accts
+            .iter()
+            .map(|&a| keys.get(a as usize).map(b58).unwrap_or_else(|| format!("lookup-table account #{}", a as usize - keys.len())))
+            .collect();
+        let mut r = Refusal::new(rule, format!("okx solana tx: refusing to sign: {what} (instruction {at} of {})", ixs.len()))
+            .with("wallet", b58(user))
+            .with(
+                "instruction",
+                json!({
+                    "index": at,
+                    "program": b58(program),
+                    "accounts": accounts,
+                    "data": data.iter().map(|b| format!("{b:02x}")).collect::<String>(),
+                }),
+            );
+        if let Value::Object(extra) = extra {
+            for (k, v) in extra {
+                r = r.with(&k, v);
+            }
+        }
+        Err(r.into())
+    };
+
     for (at, &(program, accts, data)) in ixs.iter().enumerate() {
         if *program == system {
             match data.get(..4).map(|d| u32::from_le_bytes([d[0], d[1], d[2], d[3]])) {
@@ -815,7 +893,24 @@ pub fn okx_check_solana_message(message: &[u8], user: &[u8; 32]) -> Result<()> {
                     let own = is_user(to)
                         || to.is_some_and(|t| Some(*t) == wsol_ata || is_temp_token_account(at, t));
                     if is_user(key(accts, 0)) && !own {
-                        return refuse("a SOL transfer from the wallet to an account that is not its own");
+                        let lamports = data.get(4..12).map(|d| u64::from_le_bytes(d.try_into().unwrap_or([0; 8])));
+                        let amount = lamports
+                            .map(|l| format!("{l} lamports ({}.{:09} SOL)", l / 1_000_000_000, l % 1_000_000_000))
+                            .unwrap_or_else(|| "an unreadable amount".into());
+                        return refuse(
+                            at,
+                            "solana.sol_transfer_foreign",
+                            format!(
+                                "a SOL transfer from the wallet to an account that is not its own: {amount} to {}, \
+                                 which is not the wallet, its wSOL token account, or a token account this transaction sets up for it",
+                                name(to)
+                            ),
+                            json!({
+                                "destination": to.map(b58),
+                                "lamports": lamports,
+                                "walletWsolAccount": wsol_ata.as_ref().map(b58),
+                            }),
+                        );
                     }
                 }
                 // CreateAccount / CreateAccountWithSeed: the owner program is
@@ -823,42 +918,102 @@ pub fn okx_check_solana_message(message: &[u8], user: &[u8; 32]) -> Result<()> {
                 Some(0) | Some(3) => {
                     let owner = data.len().checked_sub(32).and_then(|o| data.get(o..)).ok_or_else(bad)?;
                     if is_user(key(accts, 0)) && owner != spl.as_slice() && owner != t22.as_slice() {
-                        return refuse("a wallet-funded account owned by a program other than the token program");
+                        let owner = bs58::encode(owner).into_string();
+                        return refuse(
+                            at,
+                            "solana.create_account_foreign_owner",
+                            format!("a wallet-funded account owned by a program other than the token program: {} would belong to program {owner}", name(key(accts, 1))),
+                            json!({ "newAccount": key(accts, 1).map(b58), "ownerProgram": owner }),
+                        );
                     }
                 }
-                _ => return refuse("a System instruction other than Transfer / CreateAccount"),
+                op => {
+                    return refuse(
+                        at,
+                        "solana.system_instruction",
+                        format!("a System instruction other than Transfer / CreateAccount (System instruction {})", op.map(|o| o.to_string()).unwrap_or_else(|| "with no opcode".into())),
+                        json!({ "opcode": op }),
+                    )
+                }
             }
         } else if *program == spl || *program == t22 {
-            match data.first().copied() {
+            let op = data.first().copied();
+            match op {
                 // InitializeAccount: [account, mint, owner, rent].
                 Some(1) => {
                     if !is_user(key(accts, 2)) {
-                        return refuse("a token account initialized for an owner other than the wallet");
+                        return refuse(
+                            at,
+                            "solana.token_init_foreign_owner",
+                            format!("a token account initialized for an owner other than the wallet: {} for owner {}", name(key(accts, 0)), name(key(accts, 2))),
+                            json!({ "tokenAccount": key(accts, 0).map(b58), "owner": key(accts, 2).map(b58) }),
+                        );
                     }
                 }
                 // InitializeAccount2 / 3: the owner is in the data.
                 Some(16) | Some(18) => {
                     if data.get(1..33) != Some(user.as_slice()) {
-                        return refuse("a token account initialized for an owner other than the wallet");
+                        let owner = data.get(1..33).map(|o| bs58::encode(o).into_string());
+                        return refuse(
+                            at,
+                            "solana.token_init_foreign_owner",
+                            format!("a token account initialized for an owner other than the wallet: {} for owner {}", name(key(accts, 0)), owner.as_deref().unwrap_or("(missing)")),
+                            json!({ "tokenAccount": key(accts, 0).map(b58), "owner": owner }),
+                        );
                     }
                 }
                 // CloseAccount: [account, destination, owner].
                 Some(9) => {
                     if !is_user(key(accts, 1)) {
-                        return refuse("a token account closed to an account that is not the wallet");
+                        return refuse(
+                            at,
+                            "solana.token_close_foreign",
+                            format!("a token account closed to an account that is not the wallet: {} would pay its SOL to {}", name(key(accts, 0)), name(key(accts, 1))),
+                            json!({ "tokenAccount": key(accts, 0).map(b58), "destination": key(accts, 1).map(b58) }),
+                        );
                     }
                 }
                 // Transfer [src, dst, auth], Burn / BurnChecked [acct, mint,
                 // auth], TransferChecked [src, mint, dst, auth].
                 Some(op @ (3 | 8 | 12 | 15)) => {
                     if is_user(key(accts, if op == 12 { 3 } else { 2 })) {
-                        return refuse("a token transfer or burn under the wallet's authority outside the swap");
+                        let what = if matches!(op, 8 | 15) { "burn" } else { "transfer" };
+                        let amount = data.get(1..9).map(|d| u64::from_le_bytes(d.try_into().unwrap_or([0; 8])));
+                        return refuse(
+                            at,
+                            "solana.token_transfer_by_wallet",
+                            format!(
+                                "a token transfer or burn under the wallet's authority outside the swap: a {what} of {} base units from {}",
+                                amount.map(|a| a.to_string()).unwrap_or_else(|| "unreadable".into()),
+                                name(key(accts, 0))
+                            ),
+                            json!({
+                                "operation": what,
+                                "source": key(accts, 0).map(b58),
+                                "destination": if what == "transfer" { key(accts, if op == 12 { 2 } else { 1 }).map(b58) } else { None },
+                                "amount": amount.map(|a| a.to_string()),
+                            }),
+                        );
                     }
                 }
                 // Revoke, SyncNative, GetAccountDataSize, InitializeImmutableOwner,
                 // AmountToUiAmount, UiAmountToAmount.
                 Some(5 | 17 | 21 | 22 | 23 | 24) => {}
-                _ => return refuse("a token instruction that can hand over the wallet's tokens or authority"),
+                _ => {
+                    let label = match op {
+                        Some(4) => "Approve".to_owned(),
+                        Some(13) => "ApproveChecked".to_owned(),
+                        Some(6) => "SetAuthority".to_owned(),
+                        Some(o) => format!("token instruction {o}"),
+                        None => "a token instruction with no opcode".to_owned(),
+                    };
+                    return refuse(
+                        at,
+                        "solana.token_instruction",
+                        format!("a token instruction that can hand over the wallet's tokens or authority: {label} on {}", name(key(accts, 0))),
+                        json!({ "opcode": op, "operation": label, "tokenAccount": key(accts, 0).map(b58) }),
+                    );
+                }
             }
         }
     }
@@ -936,7 +1091,7 @@ pub fn execute_solana_guarded(
         // OKX echoes the minReceiveAmount it baked into the router call —
         // refuse to sign below the floor the user approved.
         if let Some(tx) = entry.get("tx") {
-            guard.check(tx, slippage_bps)?;
+            guard.check(tx, slippage_bps).map_err(|e| e.refusal_context(|r| r.with("transaction", tx.clone())))?;
         }
 
         let raw_tx = decode_solana_tx_data(tx_data, &signer)?;
@@ -945,7 +1100,14 @@ pub fn execute_solana_guarded(
             .to_vec();
         // The body is otherwise signed as-is: refuse anything that uses the
         // user's authority outside the swap itself.
-        okx_check_solana_message(&message, &signer)?;
+        // A refusal reports the unsigned transaction it refused.
+        okx_check_solana_message(&message, &signer).map_err(|e| {
+            e.refusal_context(|r| {
+                use base64::Engine as _;
+                r.with("transaction", base64::engine::general_purpose::STANDARD.encode(&raw_tx))
+                    .with("transactionEncoding", "base64, unsigned")
+            })
+        })?;
 
         // FROST-sign the message and self-verify under the fee-payer key.
         let sig64: [u8; 64] = match signer_keys {
@@ -1302,10 +1464,17 @@ pub fn okx_assert_min_receive(
         .ok_or_else(|| {
             // Worded without the field name: this is a malformed provider
             // response, not the slippage breach the handler keys on.
-            Error::Env(format!(
-                "okx: swap response carries no usable min-receive amount ({mr:?}); \
-                 refusing to sign without the approved floor {min_out} being checked"
-            ))
+            Error::from(
+                Refusal::new(
+                    "swap.min_receive_missing",
+                    format!(
+                        "okx: swap response carries no usable min-receive amount ({mr:?}); \
+                         refusing to sign without the approved floor {min_out} being checked"
+                    ),
+                )
+                .with("minReceive", mr)
+                .with("approvedMinimum", min_out.to_string()),
+            )
         })?;
     // floor = MinAmountOut × (10_000 − slippageBps) / 10_000 — relax the
     // approved minimum by one slippage band to absorb quote→execute drift.

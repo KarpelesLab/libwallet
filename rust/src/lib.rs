@@ -41,7 +41,7 @@ pub mod models;
 
 pub use db::{now_rfc3339, SqlValue};
 pub use env::Env;
-pub use error::{Error, Result};
+pub use error::{Error, Refusal, Result};
 
 // wasm-bindgen bindings for the browser wallet (thin wrappers over walletcore).
 #[cfg(target_arch = "wasm32")]

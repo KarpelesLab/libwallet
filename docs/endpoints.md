@@ -30,3 +30,53 @@ Keep the transaction hash as soon as the node accepts a transaction. On native s
 For `GET Transaction`, use `From` (sender account ID or address), `Network` (ID or network key) and a positive `limit` (default 50, maximum 200). To fetch the next page, pass the last row's `cursor` back as `before` with the same filters. An RFC 3339 cutoff is also accepted. The cursor preserves rows with equal timestamps. The local page cursor is separate from the progress saved by `Transaction:backfill`.
 
 Use `rawEncoding` to interpret signed wire data. Account sends return base58 for Solana and hex for EVM, Bitcoin-family and Tron transactions. High-level transaction responses use hex or base64 and stored rows use base64. In Dart, `Transaction.rawBytes` decodes both high-level formats. Fiat amounts are optional and require a quote for the asset being shown.
+
+## Errors and security refusals
+
+An error response is `{"result": "error", "error": <message>, "code": <number>}`.
+In Dart it is thrown as a `LibwalletException`.
+
+When libwallet declines to sign a transaction because a safety check on it
+failed, the response also carries `details`, and the swap endpoints prefix the
+message with `security_refused:` (code 403) instead of `provider_unavailable:`.
+A refusal is not an outage: retrying the same request gives the same answer.
+
+`details` is a JSON object:
+
+| Field | Meaning |
+| --- | --- |
+| `kind` | `"security_refusal"` |
+| `rule` | Stable id of the check that failed. Branch on this, not on the message. |
+| `reason` | The message, in English, naming the amounts and addresses involved. |
+| `libwallet` | Library version. |
+| `transaction` | The transaction that was refused, unsigned: base64 on Solana, the provider's `{to, value, data, gas, gasPrice}` object on EVM. |
+| `provider`, `chain`, `chainId`, `account`, `quoteId`, `tokenIn`, `tokenOut`, `amountIn`, `slippageBps` | The swap being executed. |
+| others | What the check looked at, e.g. `instruction`, `destination` and `lamports` on Solana, `to` and `expectedRouter` on EVM. |
+
+Rules today, all on `Swap:execute`:
+
+| Rule | Refused because |
+| --- | --- |
+| `solana.sol_transfer_foreign` | SOL would leave the wallet for an account that is not its own. |
+| `solana.create_account_foreign_owner` | The wallet would fund an account owned by a program other than the token program. |
+| `solana.system_instruction` | A System instruction a swap has no use for (Assign, Allocate, nonce operations...). |
+| `solana.token_init_foreign_owner` | A token account would be initialized for another owner. |
+| `solana.token_close_foreign` | A token account would be closed with its SOL paid to someone else. |
+| `solana.token_transfer_by_wallet` | Tokens would be transferred or burned under the wallet's authority outside the swap. |
+| `solana.token_instruction` | An approval, authority change or other token instruction that can hand over the wallet's tokens. |
+| `solana.unsupported_version` | A transaction version that cannot be checked. |
+| `evm.router_mismatch` | The transaction does not call OKX's swap contract for the chain. |
+| `evm.router_unconfirmed` | OKX's swap contract for the chain could not be looked up. |
+| `evm.spender_mismatch` | The transaction calls a contract other than the one approved with the quote. |
+| `evm.value_mismatch` | The native amount sent differs from the quote. |
+| `evm.gas_limit`, `evm.gas_price` | The fee the provider set is far above what the network asks. |
+| `swap.min_receive_missing` | The provider did not state a usable minimum amount to check against the quote. |
+
+More rules may be added; treat an unknown `rule` like any other refusal.
+
+**For wallet UIs.** Show the message, and give the user a "copy details"
+button: `LibwalletException.supportReport` returns the message, code and
+details as one block of text. The details hold public data only (no keys, no
+passwords), but they do include the user's wallet address and the transaction,
+so say what is being copied. With that report your support team, or a
+libwallet bug report, has everything needed to reproduce the case.

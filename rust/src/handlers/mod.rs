@@ -106,11 +106,19 @@ pub fn init_models(env: &Env) -> crate::Result<()> {
 pub struct ApiError {
     pub message: String,
     pub code: i64,
+    /// Technical details for a support report, sent as the response's
+    /// `details`. Public data only: never key material.
+    pub details: Option<Value>,
 }
 
 impl ApiError {
     pub fn new(code: i64, message: impl Into<String>) -> Self {
-        ApiError { message: message.into(), code }
+        ApiError { message: message.into(), code, details: None }
+    }
+
+    pub fn with_details(mut self, details: Value) -> Self {
+        self.details = Some(details);
+        self
     }
 
     pub fn not_found(path: &str) -> Self {

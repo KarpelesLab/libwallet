@@ -1,5 +1,19 @@
 ## Unreleased
 
+- **(new) Security refusals explain themselves.** When libwallet declines to
+  sign a swap transaction, the error now says what was refused, with the
+  amounts and addresses involved, and carries technical details for support.
+  - `LibwalletException.details` holds the failed check (`rule`), the values
+    it looked at, the quote and the refused unsigned transaction.
+    `isSecurityRefusal` and `rule` let a UI branch on it.
+  - `LibwalletException.supportReport` renders all of it as one block of
+    text for a "copy details" button. Public data only, but it includes the
+    wallet address.
+  - **(change)** These errors are now `security_refused:` with code 403
+    instead of `provider_unavailable:` with code 502, so they can be told
+    apart from an outage. Their wording changed too; match on `rule`.
+  - See "Errors and security refusals" in `docs/endpoints.md` for the fields
+    and the list of rules.
 - **Fix OKX Solana swaps refused over the router's temporary wSOL account.**
   Routes that wrap SOL into a temporary account instead of the wallet's
   associated token account (seen on SOL to PumpSwap tokens) failed with

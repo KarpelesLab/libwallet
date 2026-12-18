@@ -535,7 +535,7 @@ fn execute_evm_native_in_refuses_tx_to_other_than_router() {
     // from supportedChains at execute time.
     let tx = r#"{"to":"0x9999999999999999999999999999999999999999","value":"1000000000000000000","data":"0xabcdef","gas":"120000","gasPrice":"20000000000"}"#;
     let err = execute_evm_with_tx("1", tx).unwrap_err().to_string();
-    assert!(err.contains("is not OKX's router"), "{err}");
+    assert!(err.contains("is not OKX's swap contract"), "{err}");
 }
 
 #[test]
@@ -553,7 +553,7 @@ fn execute_evm_refuses_when_router_lookup_fails() {
     )
     .unwrap_err()
     .to_string();
-    assert!(err.contains("cannot confirm the swap router"), "{err}");
+    assert!(err.contains("cannot confirm OKX's swap contract"), "{err}");
 }
 
 // ── audit: the OKX Solana swap tx is no longer signed blind ─────────────────

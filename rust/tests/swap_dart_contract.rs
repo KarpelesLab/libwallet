@@ -601,6 +601,65 @@ fn solana_non_max_or_opted_out_sell_keeps_token_account() {
     LibwalletDestroy(h);
 }
 
+// ── a refused swap transaction explains itself ──────────────────────────────
+
+#[test]
+fn refused_swap_reports_what_it_refused() {
+    let h = new_env();
+    let w = create_wallet(h, "ed25519", "solana");
+    // The provider answers with a transaction paying 5 SOL to a stranger.
+    let from = libwallet::solana::pubkey_from_b64url(&w.pubkey).unwrap();
+    let mut raw = vec![1u8];
+    raw.extend_from_slice(&[0u8; 64]);
+    raw.extend_from_slice(&libwallet::solana::build_transfer_message(&from, &[9u8; 32], 5_000_000_000, &[1u8; 32]));
+    let (mock, seen) = solana_mock(bs58::encode(&raw).into_string());
+    use_network(h, "solana", "mainnet", &mock);
+    let q = ok(request(
+        h,
+        "Swap:quote",
+        json!({
+            "tokenIn": { "address": "NATIVE", "decimals": 9 },
+            "tokenOut": { "address": USDC, "decimals": 6 },
+            "amountIn": "1000000",
+            "Backend": mock,
+        }),
+    ));
+    let r = request(h, "Swap:execute", json!({ "quoteId": q["quoteId"], "Keys": w.keys, "Backend": mock }));
+    assert_eq!(r["result"], "error", "{r}");
+    assert_eq!(r["code"], 403, "{r}");
+    let stranger = bs58::encode([9u8; 32]).into_string();
+    let msg = r["error"].as_str().unwrap();
+    assert!(msg.starts_with("security_refused:"), "{msg}");
+    // The message alone names the amount and where it would have gone.
+    assert!(msg.contains("5000000000 lamports (5.000000000 SOL)") && msg.contains(&stranger), "{msg}");
+
+    let d = &r["details"];
+    assert_eq!(d["kind"], "security_refusal");
+    assert_eq!(d["rule"], "solana.sol_transfer_foreign");
+    assert_eq!(d["libwallet"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(d["destination"], stranger);
+    assert_eq!(d["lamports"], 5_000_000_000u64);
+    assert_eq!(d["wallet"], bs58::encode(from).into_string());
+    assert_eq!(d["instruction"]["index"], 0);
+    assert_eq!(d["instruction"]["program"], "11111111111111111111111111111111");
+    assert_eq!(d["instruction"]["accounts"][1], stranger);
+    assert_eq!(d["quoteId"], q["quoteId"]);
+    assert_eq!(d["chain"], "solana");
+    assert_eq!(d["provider"], q["provider"]);
+    assert_eq!(d["amountIn"], "1000000");
+    // The unsigned transaction itself, to replay the case.
+    use base64::Engine as _;
+    assert_eq!(d["transaction"], base64::engine::general_purpose::STANDARD.encode(&raw));
+    // Key material never goes into a report.
+    let dump = d.to_string();
+    for k in w.keys.as_array().unwrap() {
+        assert!(!dump.contains(k["Key"].as_str().unwrap_or("\u{0}")), "{dump}");
+    }
+    // Nothing was broadcast.
+    assert!(seen_for(&seen, "Crypto/Okx:broadcastTransaction").is_empty());
+    LibwalletDestroy(h);
+}
+
 // ── errors the Dart docs name ───────────────────────────────────────────────
 
 #[test]
@@ -754,7 +813,10 @@ fn evm_execute_rejects_swap_tx_to_unapproved_router() {
     assert_eq!(q["requiresApproval"], false);
     let r = request(h, "Swap:execute", json!({ "quoteId": q["quoteId"], "Keys": w.keys, "Backend": mock }));
     assert_eq!(r["result"], "error");
-    assert!(r["error"].as_str().unwrap().contains("does not match approved spender"), "{r}");
+    assert!(r["error"].as_str().unwrap().starts_with("security_refused:"), "{r}");
+    assert_eq!(r["details"]["rule"], "evm.spender_mismatch", "{r}");
+    assert_eq!(r["details"]["transaction"]["to"], r["details"]["to"], "{r}");
+    assert!(r["details"]["approvedSpender"].is_string(), "{r}");
     assert!(seen_for(&seen, "Crypto/Okx:broadcastTransaction").is_empty(), "nothing may be broadcast");
     LibwalletDestroy(h);
 }
@@ -828,7 +890,11 @@ fn evm_native_in_execute_rejects_swap_tx_to_unknown_contract() {
     assert!(q.get("approvalSpender").is_none(), "native-in has no spender: {q}");
     let r = request(h, "Swap:execute", json!({ "quoteId": q["quoteId"], "Keys": w.keys, "Backend": mock }));
     assert_eq!(r["result"], "error");
-    assert!(r["error"].as_str().unwrap().contains("is not OKX's router"), "{r}");
+    assert!(r["error"].as_str().unwrap().contains("is not OKX's swap contract"), "{r}");
+    assert_eq!(r["code"], 403, "{r}");
+    assert_eq!(r["details"]["rule"], "evm.router_mismatch", "{r}");
+    assert!(r["details"]["expectedRouter"].is_string() && r["details"]["transaction"]["data"].is_string(), "{r}");
+    assert_eq!(r["details"]["chain"], "evm", "{r}");
     assert!(seen_for(&seen, "Crypto/Okx:broadcastTransaction").is_empty(), "nothing may be broadcast");
     LibwalletDestroy(h);
 }

@@ -31,6 +31,44 @@ void main() {
       expect(resp.code, 400);
     });
 
+    test('carries the details of a security refusal', () {
+      final resp = LibwalletResponse.fromJson({
+        'result': 'error',
+        'error': 'security_refused: okx solana tx: refusing to sign: a SOL '
+            'transfer from the wallet to an account that is not its own',
+        'code': 403,
+        'details': {
+          'kind': 'security_refusal',
+          'rule': 'solana.sol_transfer_foreign',
+          'libwallet': '0.5.19',
+          'lamports': 849349824,
+          'transaction': 'AQAB',
+        },
+      });
+      final e = LibwalletException.fromResponse(resp);
+      expect(e.isSecurityRefusal, true);
+      expect(e.rule, 'solana.sol_transfer_foreign');
+      expect(e.details!['lamports'], 849349824);
+      final report = e.supportReport;
+      expect(report, contains('Error: security_refused:'));
+      expect(report, contains('Code: 403'));
+      expect(report, contains('Rule: solana.sol_transfer_foreign'));
+      expect(report, contains('"transaction": "AQAB"'));
+    });
+
+    test('an ordinary error is not a security refusal', () {
+      final e = LibwalletException.fromResponse(LibwalletResponse.fromJson({
+        'result': 'error',
+        'error': 'insufficient balance',
+        'code': 400,
+      }));
+      expect(e.isSecurityRefusal, false);
+      expect(e.rule, isNull);
+      expect(e.details, isNull);
+      expect(e.supportReport,
+          'libwallet error report\nError: insufficient balance\nCode: 400');
+    });
+
     test('parses progress response', () {
       final resp = LibwalletResponse.fromJson({
         'query_id': 'q_2',

@@ -726,7 +726,7 @@ class SwapError implements Exception {
   /// `"provider_unavailable"`, `"provider_bad_request"`,
   /// `"unsupported_chain"`, `"unsupported_token_pair"`,
   /// `"missing_api_key"`, `"invalid_request"`,
-  /// `"quote_expired"`, `"quote_not_found"`.
+  /// `"quote_expired"`, `"quote_not_found"`, `"security_refused"`.
   final String code;
 
   /// Human-readable description. English; not localised.

@@ -81,7 +81,7 @@ fn route_bound(handle: &Handle, req: &Request) -> String {
     let verb = if req.verb.is_empty() { "GET" } else { req.verb.as_str() };
     match handlers::route(handle, &req.path, verb, &req.params) {
         Ok(data) => response::success(data),
-        Err(e) => response::error(&e.message, e.code),
+        Err(e) => response::error_with(&e.message, e.code, e.details.as_ref()),
     }
 }
 
@@ -199,6 +199,6 @@ async fn handle_parsed_async(handle: &Handle, req: &mut Request) -> String {
     };
     match out {
         Ok(d) => response::success(d),
-        Err(e) => response::error(&e.message, e.code),
+        Err(e) => response::error_with(&e.message, e.code, e.details.as_ref()),
     }
 }

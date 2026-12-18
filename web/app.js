@@ -2426,7 +2426,7 @@ async function backendRequest(path, verb = 'GET', params) {
   catch { bkLog('err', 'unparseable response'); throw new Error('Backend returned invalid JSON.'); }
   if (env.result === 'error') {
     bkLog('err', `${env.code || ''} ${env.error || 'error'}`.trim());
-    const e = new Error(env.error || 'Backend error'); e.code = env.code; throw e;
+    const e = new Error(env.error || 'Backend error'); e.code = env.code; e.details = env.details; throw e;
   }
   bkLog('res', `${path} · ${typeof env.data === 'object' ? 'ok' : String(env.data)}`);
   return env.data;
@@ -3763,7 +3763,7 @@ async function qrScan(title) {
 // A backend call that stays off the event tape (one per camera frame).
 async function backendRequestQuiet(path, params) {
   const env = JSON.parse(await wasm.libwallet_request(backend.handle, JSON.stringify({ path, verb: 'POST', params })));
-  if (env.result === 'error') { const e = new Error(env.error || 'Backend error'); e.code = env.code; throw e; }
+  if (env.result === 'error') { const e = new Error(env.error || 'Backend error'); e.code = env.code; e.details = env.details; throw e; }
   return env.data;
 }
 

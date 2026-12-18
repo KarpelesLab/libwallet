@@ -255,6 +255,13 @@ class SwapApi {
   /// - `slippage_exceeded` — price moved; re-quote with tighter
   ///   slippage or accept more
   /// - `provider_unavailable` — aggregator or chain RPC failure
+  /// - `security_refused` — the provider's transaction failed a safety
+  ///   check and was not signed (it calls the wrong contract, pays someone
+  ///   else, sets an absurd fee...). Retrying will not help. The
+  ///   [LibwalletException] has `isSecurityRefusal` true, `rule` naming the
+  ///   check and `details` with the values and the refused transaction;
+  ///   offer the user a "copy details" action with its `supportReport`.
+  ///
   /// [mevProtection] toggles OKX's MEV-protected broadcast for EVM swaps.
   /// Leave `null` to use the default (on); pass `false` to opt out (e.g.
   /// when the protected mempool is landing slowly). Ignored on Solana.

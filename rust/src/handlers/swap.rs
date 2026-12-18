@@ -576,6 +576,12 @@ fn unlock_keys(params: &Value) -> Vec<(String, String)> {
 
 /// Map an execute failure onto its Go `SwapError` code.
 fn execute_error(e: crate::Error) -> ApiError {
+    // A swap transaction libwallet would not sign: not a provider outage, and
+    // not worth retrying as is. The details go to the host for its support
+    // report.
+    if let crate::Error::Refused(r) = &e {
+        return swap_err(403, "security_refused", &r.message).with_details(r.report());
+    }
     let msg = e.to_string();
     if msg.contains("minReceiveAmount") {
         swap_err(409, "slippage_exceeded", msg)
@@ -639,7 +645,20 @@ pub fn execute(env: &Env, params: &Value) -> ApiResult {
         }
         other => return Err(swap_err(400, "unsupported_chain", format!("swap not supported on {other} networks"))),
     }
-    .map_err(execute_error)?;
+    .map_err(|e| {
+        // What was being swapped, for the report of a refusal.
+        execute_error(e.refusal_context(|r| {
+            r.with("provider", q.provider.clone())
+                .with("chain", net.kind.clone())
+                .with("chainId", net.chain_id.clone())
+                .with("account", account.address.clone())
+                .with("quoteId", q.quote_id.clone())
+                .with("tokenIn", q.token_in.address.clone())
+                .with("tokenOut", q.token_out.address.clone())
+                .with("amountIn", amount_in.clone())
+                .with("slippageBps", q.slippage_bps)
+        }))
+    })?;
 
     let hash = res.get("hash").and_then(Value::as_str).unwrap_or("").to_owned();
     let mut out = json!({
