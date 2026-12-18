@@ -1,3 +1,15 @@
+## Unreleased
+
+- **Fix OKX Solana swaps refused over the router's temporary wSOL account.**
+  Routes that wrap SOL into a temporary account instead of the wallet's
+  associated token account (seen on SOL to PumpSwap tokens) failed with
+  "a SOL transfer from the wallet to an account that is not its own". The
+  check now also accepts that account when the transaction itself sets it up
+  for the wallet: either it is initialized with the wallet as token owner
+  before being funded, or it is the router's per-wallet wSOL address,
+  re-derived from the wallet and the seed in the router call. SOL sent
+  anywhere else is still refused.
+
 ## 0.5.19
 
 - Fix publication by moving the native asset helper to `lib/src/`. The package now keeps only `build.dart` in the hook directory.

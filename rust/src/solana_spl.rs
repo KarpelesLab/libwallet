@@ -84,6 +84,21 @@ pub fn derive_ata(owner: &[u8; 32], mint: &[u8; 32], token_program: &[u8; 32]) -
     None
 }
 
+/// The Program-Derived Address of `program` for `seeds`, the last of which is
+/// by convention the bump (Solana `Pubkey::create_program_address`). `None`
+/// when the seeds are over the runtime's limits (16 seeds, 32 bytes each) or
+/// hash to a point on the curve, which is not a PDA.
+pub fn create_program_address(seeds: &[&[u8]], program: &[u8; 32]) -> Option<[u8; 32]> {
+    if seeds.len() > 16 || seeds.iter().any(|s| s.len() > 32) {
+        return None;
+    }
+    let mut h = seeds.concat();
+    h.extend_from_slice(program);
+    h.extend_from_slice(b"ProgramDerivedAddress");
+    let cand = purecrypto::hash::sha256(&h);
+    purecrypto::ec::edwards25519::hazmat::EdwardsPoint::decompress(&cand).is_none().then_some(cand)
+}
+
 /// `SetComputeUnitLimit` instruction body: `[0x02, u32 LE]` (Go `computeBudgetSetLimit`).
 pub(crate) fn compute_budget_set_limit(cu: u32) -> Vec<u8> {
     let mut d = vec![0x02u8];

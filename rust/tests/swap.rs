@@ -644,6 +644,58 @@ fn okx_solana_message_check_refuses_authority_grabs() {
     create.extend_from_slice(&router);
     refused(&[(3, vec![0, 2], sys_ix(0, &create))], "CreateAccount owned by a foreign program");
 
+    // A temporary wSOL account outside the ATA. `other` is one the message
+    // itself initializes for the user before funding it.
+    let init = (4u8, vec![2, 1, 0, 3], vec![1u8]);
+    let init3 = (4u8, vec![2, 1], [vec![18], user.to_vec()].concat());
+    let fund = (3u8, vec![0, 2], sys_ix(2, &lamports));
+    let close = (4u8, vec![2, 0, 0], vec![9u8]);
+    check(&[init.clone(), fund.clone(), (4, vec![2], vec![17]), close.clone()]).unwrap();
+    check(&[init3, fund.clone(), close.clone()]).unwrap();
+    refused(&[fund.clone(), init.clone()], "SOL sent before the account is initialized");
+    refused(&[init.clone(), close, fund.clone()], "SOL sent to an account closed again");
+    refused(&[(4, vec![2, 1, 6, 3], vec![1]), fund.clone()], "SOL sent to an account initialized for another owner");
+    refused(&[(4, vec![1, 1, 0, 3], vec![1]), fund.clone()], "SOL sent next to an unrelated initialize");
+
+    // The OKX router's per-wallet wSOL PDA, [wSOL mint, user, seed, bump],
+    // which the router's create_token_account_with_seed sets up for the user.
+    let wsol = program_id("So11111111111111111111111111111111111111112");
+    let seed = 0x1234_5678u32.to_le_bytes();
+    let pda_of = |owner: &[u8; 32]| {
+        (0u8..=255)
+            .rev()
+            .find_map(|b| libwallet::solana_spl::create_program_address(&[&wsol, owner, &seed, &[b]], &router).map(|a| (b, a)))
+            .unwrap()
+    };
+    let (bump, pda) = pda_of(&user);
+    // The helper agrees with the ATA derivation, itself a PDA.
+    let ata_program = program_id("ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL");
+    let via_helper = (0u8..=255).rev().find_map(|b| libwallet::solana_spl::create_program_address(&[&user, &spl, &wsol, &[b]], &ata_program));
+    assert_eq!(via_helper, Some(ata));
+    let create = |bump: u8, seed: &[u8]| {
+        let mut d = vec![125u8, 191, 239, 140, 66, 8, 9, 228, bump];
+        d.extend_from_slice(seed);
+        (6u8, vec![0, 0, 2, 1, 4, 3], d)
+    };
+    let with_dest = |dest: [u8; 32], ixs: &[(u8, Vec<u8>, Vec<u8>)]| {
+        swap::okx_check_solana_message(&sol_msg(false, &[user, ata, dest, system, spl, t22, router], ixs), &user)
+    };
+    let lamports_849 = 849_349_824u64.to_le_bytes();
+    let fund = (3u8, vec![0, 2], sys_ix(2, &lamports_849));
+    with_dest(pda, &[fund.clone(), create(bump, &seed), (4, vec![2], vec![17]), (6, vec![0, 2], vec![1, 2, 3]), (4, vec![2, 0, 0], vec![9])]).unwrap();
+    with_dest(pda, &[create(bump, &seed), fund.clone()]).unwrap();
+    // The destination has to be that derived address: not another account
+    // passed to the call, another wallet's PDA, or a different seed.
+    assert!(with_dest(other, &[fund.clone(), create(bump, &seed)]).is_err());
+    let (other_bump, other_pda) = pda_of(&other);
+    assert!(with_dest(other_pda, &[fund.clone(), create(other_bump, &seed)]).is_err());
+    assert!(with_dest(pda, &[fund.clone(), create(bump, &[1, 0, 0, 0])]).is_err());
+    assert!(with_dest(pda, &[fund.clone()]).is_err());
+    // Without the call's discriminator the instruction says nothing.
+    let mut wrong = create(bump, &seed);
+    wrong.2[0] ^= 1;
+    assert!(with_dest(pda, &[fund, wrong]).is_err());
+
     // v0: a transfer whose destination comes from a lookup table can't be
     // shown to be the user's own, so it is refused.
     let m = sol_msg(true, &keys, &[(3, vec![0, 7], sys_ix(2, &lamports))]);

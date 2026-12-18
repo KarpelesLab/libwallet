@@ -692,7 +692,8 @@ pub fn decode_solana_tx_data(s: &str, signer: &[u8; 32]) -> Result<Vec<u8>> {
 /// fee payer and the echoed minReceive checked). The router call itself is
 /// left to OKX, but around it only the plumbing a swap needs is accepted:
 ///
-/// - System: `Transfer` from the user only to the user or their wSOL ATA;
+/// - System: `Transfer` from the user only to the user, their wSOL ATA, or a
+///   temporary token account this same message sets up for them (below);
 ///   `CreateAccount[WithSeed]` funded by the user only for a token-program
 ///   owned account. Every other System instruction (Assign, Allocate*,
 ///   TransferWithSeed, the nonce family) is refused.
@@ -701,6 +702,21 @@ pub fn decode_solana_tx_data(s: &str, signer: &[u8; 32]) -> Result<Vec<u8>> {
 ///   `Burn[Checked]` not under the user's authority; Approve / ApproveChecked /
 ///   SetAuthority and every other instruction refused (SyncNative, Revoke and
 ///   the read-only helpers pass).
+///
+/// A temporary token account counts as the user's in two shapes, both seen
+/// on OKX routes that wrap SOL outside the canonical ATA:
+///
+/// - an earlier top-level `InitializeAccount[2|3]` names it with the user as
+///   token owner (the `CreateAccountWithSeed` + `InitializeAccount` wrap),
+///   and no `CloseAccount` on it sits between that and the transfer;
+/// - it is the router's own per-wallet wSOL account: a top-level
+///   `create_token_account_with_seed(bump, seed)` call to some program whose
+///   PDA for `[wSOL mint, user, seed LE, bump]` is exactly that account. The
+///   router allocates and initializes it for the user inside that call and
+///   leaves the funding to a plain `Transfer`. The address is re-derived
+///   here, never taken from the instruction's account list, so a destination
+///   that merely sits next to such a call is still refused. The program is
+///   not pinned (see below): it already runs with the user's signature.
 ///
 /// Accounts loaded through a v0 address-lookup table can't be resolved here;
 /// where the check needs one to be the user, it fails closed. Programs other
@@ -742,6 +758,7 @@ pub fn okx_check_solana_message(message: &[u8], user: &[u8; 32]) -> Result<()> {
 
     let (nix, c) = read_compact_u16(message.get(pos..).ok_or_else(bad)?).ok_or_else(bad)?;
     pos += c;
+    let mut ixs: Vec<(&[u8; 32], &[u8], &[u8])> = Vec::new();
     for _ in 0..nix {
         let prog = *message.get(pos).ok_or_else(bad)? as usize;
         pos += 1;
@@ -753,14 +770,51 @@ pub fn okx_check_solana_message(message: &[u8], user: &[u8; 32]) -> Result<()> {
         pos += c;
         let data = message.get(pos..pos + nd as usize).ok_or_else(bad)?;
         pos += nd as usize;
-        let program = keys.get(prog).ok_or_else(bad)?;
+        ixs.push((keys.get(prog).ok_or_else(bad)?, accts, data));
+    }
 
+    // Whether `to`, the destination of the SOL transfer at instruction `at`,
+    // is a temporary token account this message sets up for the user.
+    let wsol_mint = program_id(WRAPPED_SOL_MINT);
+    let is_temp_token_account = |at: usize, to: &[u8; 32]| {
+        ixs.iter().enumerate().any(|(i, &(program, accts, data))| {
+            if *program == spl || *program == t22 {
+                // Initialized for the user before the transfer, and not closed
+                // again since: a closed account is a plain system account
+                // that whoever holds its key can empty.
+                let closed = ixs[i..at.max(i)].iter().any(|&(p, a, d)| {
+                    (*p == spl || *p == t22) && d.first() == Some(&9) && key(a, 0) == Some(to)
+                });
+                if closed {
+                    return false;
+                }
+                let owner_is_user = match data.first().copied() {
+                    Some(1) => is_user(key(accts, 2)),
+                    Some(16) | Some(18) => data.get(1..33) == Some(user.as_slice()),
+                    _ => false,
+                };
+                i < at && owner_is_user && key(accts, 0) == Some(to)
+            } else {
+                // The router's per-wallet wSOL PDA: [disc, bump u8, seed u32 LE].
+                data.len() == 13
+                    && data[..8] == OKX_CREATE_TOKEN_ACCOUNT_WITH_SEED
+                    && crate::solana_spl::create_program_address(
+                        &[&wsol_mint, user, &data[9..13], &data[8..9]],
+                        program,
+                    ) == Some(*to)
+            }
+        })
+    };
+
+    for (at, &(program, accts, data)) in ixs.iter().enumerate() {
         if *program == system {
             match data.get(..4).map(|d| u32::from_le_bytes([d[0], d[1], d[2], d[3]])) {
                 // Transfer: from the user only to the user's own accounts.
                 Some(2) => {
                     let to = key(accts, 1);
-                    if is_user(key(accts, 0)) && !is_user(to) && (to.is_none() || to.copied() != wsol_ata) {
+                    let own = is_user(to)
+                        || to.is_some_and(|t| Some(*t) == wsol_ata || is_temp_token_account(at, t));
+                    if is_user(key(accts, 0)) && !own {
                         return refuse("a SOL transfer from the wallet to an account that is not its own");
                     }
                 }
@@ -810,6 +864,11 @@ pub fn okx_check_solana_message(message: &[u8], user: &[u8; 32]) -> Result<()> {
     }
     Ok(())
 }
+
+/// Anchor discriminator of the OKX Solana router's
+/// `create_token_account_with_seed(bump: u8, seed: u32)`:
+/// `sha256("global:create_token_account_with_seed")[..8]`.
+const OKX_CREATE_TOKEN_ACCOUNT_WITH_SEED: [u8; 8] = [125, 191, 239, 140, 66, 8, 9, 228];
 
 /// Bounds the Solana fetch→sign→broadcast retries (Go `okxSolanaBroadcastAttempts`).
 const OKX_SOLANA_BROADCAST_ATTEMPTS: u32 = 3;
