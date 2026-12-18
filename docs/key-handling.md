@@ -140,8 +140,23 @@ derivation. Every place a Password share is *created* uses it: wallet
 creation, reshare, promote, import and the target side of `recrypt`. Sealing
 refuses passwords shorter than **8 characters**, and passwords the password
 policy refuses (a common password, a trivial pattern such as `12345678` or
-`qwertyui`): check one first with `Password:check`. `recrypt` to the *same*
-password (a KDF upgrade) is the exception: that password isn't new.
+`qwertyui`): check one first with `Password:check`.
+
+Those rules are for **new** passwords. A password that has just opened the
+share it protects is not new, and is kept as it is, even if it is shorter
+than 8 characters or the policy would refuse it today:
+
+- `recrypt` to the *same* password (a KDF upgrade);
+- a **reshare** whose new committee keeps the password of one of the old
+  Password shares it was unlocked with;
+- **promote**, for the password the imported key is already under.
+
+This is what lets a wallet restored from a backup, whose password may predate
+the policy, be reshared to give the new device its share. The kept password
+must be passed exactly as it was used to unlock (`Old` and `New` carry the
+same `Key`); any other password in `New` is new and must pass the policy. To
+move the user to a better password, offer it as a separate, optional step
+(`recrypt` to a new password) once the wallet works.
 
 Shares without the header predate it, and still open:
 

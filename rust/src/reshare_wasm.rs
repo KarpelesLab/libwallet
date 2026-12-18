@@ -410,7 +410,7 @@ pub async fn reshare(env: &Env, wallet_id: &str, old_keys: &[KeyDescription], ne
             let rounds = start_remotes(env, &plan, threshold, "ed25519", "frost").await?;
             let parties = start_frost_parties(&plan, &wallet, old_keys, threshold)?;
             let shares = run_rounds(&plan, rounds, parties).await?;
-            crate::models::wallet::persist_reshared_frost_async(env, &wallet, new_keys, &plan.new_wk_ids, &plan.new_parties, &shares).await
+            crate::models::wallet::persist_reshared_frost_async(env, &wallet, old_keys, new_keys, &plan.new_wk_ids, &plan.new_parties, &shares).await
         }
         "secp256k1" => {
             let threshold = check_reshare(&wallet, "secp256k1", "dkls23", old_keys, new_keys)?;
@@ -418,7 +418,7 @@ pub async fn reshare(env: &Env, wallet_id: &str, old_keys: &[KeyDescription], ne
             let rounds = start_remotes(env, &plan, threshold, "secp256k1", "dkls23").await?;
             let parties = start_dkls_parties(&plan, &wallet, old_keys, threshold)?;
             let shares = run_rounds(&plan, rounds, parties).await?;
-            crate::models::wallet::persist_reshared_dkls_async(env, &wallet, new_keys, &plan.new_wk_ids, &plan.new_parties, &shares).await
+            crate::models::wallet::persist_reshared_dkls_async(env, &wallet, old_keys, new_keys, &plan.new_wk_ids, &plan.new_parties, &shares).await
         }
         other => Err(Error::Env(format!("reshare unsupported for curve {other}"))),
     }

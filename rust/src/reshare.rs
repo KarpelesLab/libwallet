@@ -496,7 +496,7 @@ pub fn reshare_frost(
     drop(tx);
 
     let new_shares = collect_reshared(&guard, &cx.hub, &cx.new_sorted, rx, total)?;
-    crate::models::wallet::persist_reshared_frost(env, &wallet, new_keys, &cx.new_wk_ids, &cx.new_parties, &new_shares)?;
+    crate::models::wallet::persist_reshared_frost(env, &wallet, old_keys, new_keys, &cx.new_wk_ids, &cx.new_parties, &new_shares)?;
     Ok(())
 }
 
@@ -557,7 +557,7 @@ pub fn reshare_dkls(
     drop(tx);
 
     let new_shares = collect_reshared(&guard, &cx.hub, &cx.new_sorted, rx, total)?;
-    crate::models::wallet::persist_reshared_dkls(env, &wallet, new_keys, &cx.new_wk_ids, &cx.new_parties, &new_shares)?;
+    crate::models::wallet::persist_reshared_dkls(env, &wallet, old_keys, new_keys, &cx.new_wk_ids, &cx.new_parties, &new_shares)?;
     Ok(())
 }
 

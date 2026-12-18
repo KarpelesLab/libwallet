@@ -162,8 +162,9 @@ pub fn recrypt_key(env: &Env, key_id: &str, old: &KeyDescription, new: &KeyDescr
             let (pub_key, kdf) = if new.kind == "StoreKey" && crate::vault::session::is_token(&new.key) {
                 (keystore::public_key_from_pkix_b64(&new.key).map_err(|e| Error::Env(e.to_string()))?, None)
             } else if new.kind == "Password" && old.kind == "Password" && new.key == old.key {
-                // Same password (a KDF upgrade): not a new password, so the
-                // password policy doesn't apply. It just opened the share.
+                // Same password (a KDF upgrade): not a new password, so neither
+                // the password policy nor the length floor for new passwords
+                // applies. It just opened the share.
                 let k = keystore::password_to_ed25519_reseal(&new.key, &uuid).map_err(|e| Error::Env(e.to_string()))?;
                 (k.public(), Some(keystore::PasswordKdf::CURRENT))
             } else {
@@ -341,7 +342,7 @@ pub fn create_at(env: &Env, name: &str, curve: &str, key_descs: &[KeyDescription
             .map(|(_, j)| j.clone())
             .ok_or_else(|| Error::Env("share/party mismatch".into()))?;
 
-        let (data, key_field) = seal_share_full(env, curve_out, protocol, kd, uuid_bytes, json.as_bytes())?;
+        let (data, key_field) = seal_share_full(env, curve_out, protocol, kd, uuid_bytes, json.as_bytes(), false)?;
 
         wkeys.push(WalletKey {
             id: wk_ids[i].to_string(),
@@ -919,7 +920,12 @@ pub fn promote(
             .map(|(_, k)| k)
             .ok_or_else(|| Error::Env("reshare produced no share for a new key".into()))?;
         let share_json = key.to_json().map_err(|e| Error::Env(format!("{e:?}")))?;
-        pending.push(PendingShare { id: wk_id.to_string(), uuid: uuid_bytes.to_vec(), kd, json: share_json });
+        // The imported key's own password, which opened it above, may stay.
+        let kept_password = kd.kind == "Password"
+            && !kd.key.is_empty()
+            && wallet.keys.iter().any(|wk| wk.kind == "Password")
+            && old_unlock.iter().any(|(_, secret)| *secret == kd.key);
+        pending.push(PendingShare { id: wk_id.to_string(), uuid: uuid_bytes.to_vec(), kd, json: share_json, kept_password });
     }
     let wkeys = seal_committee(env, &wallet.id, "secp256k1", "dkls23", wallet.generation + 1, &pending)?;
 
@@ -977,7 +983,12 @@ fn promote_frost(
             .map(|(_, k)| k)
             .ok_or_else(|| Error::Env("split produced no share for a new key".into()))?;
         let share_json = key.to_json().map_err(|e| Error::Env(format!("{e:?}")))?;
-        pending.push(PendingShare { id: wk_id.to_string(), uuid: uuid_bytes.to_vec(), kd, json: share_json });
+        // The imported key's own password, which opened it above, may stay.
+        let kept_password = kd.kind == "Password"
+            && !kd.key.is_empty()
+            && wallet.keys.iter().any(|wk| wk.kind == "Password")
+            && old_unlock.iter().any(|(_, secret)| *secret == kd.key);
+        pending.push(PendingShare { id: wk_id.to_string(), uuid: uuid_bytes.to_vec(), kd, json: share_json, kept_password });
     }
     let wkeys = seal_committee(env, &wallet.id, "ed25519", "frost", wallet.generation + 1, &pending)?;
 
@@ -1003,7 +1014,7 @@ pub fn persist_agent_keygen(
     let wk_id = Xuid::new("wkey");
     let share_json = Zeroizing::new(share.to_json().map_err(|e| Error::Env(format!("{e:?}")))?);
     let kd = KeyDescription { kind: "RemoteKey".into(), key: remote_key.to_string(), id: String::new() };
-    let (data, key_field) = seal_share_full(env, "ed25519", "frost", &kd, wk_id.uuid().as_bytes(), share_json.as_bytes())?;
+    let (data, key_field) = seal_share_full(env, "ed25519", "frost", &kd, wk_id.uuid().as_bytes(), share_json.as_bytes(), false)?;
     let now = crate::now_rfc3339();
     let wallet = Wallet {
         id: wallet_id.clone(),
@@ -1430,8 +1441,11 @@ pub(crate) fn seal_share_full(
     kd: &KeyDescription,
     uuid_bytes: &[u8],
     share: &[u8],
+    kept_password: bool,
 ) -> Result<(Vec<u8>, String)> {
-    match kd.resolve(uuid_bytes).map_err(|e| Error::Env(e.to_string()))? {
+    // A password kept from the share this one replaces is not a new password.
+    let recipient = if kept_password { kd.resolve_kept(uuid_bytes) } else { kd.resolve(uuid_bytes) };
+    match recipient.map_err(|e| Error::Env(e.to_string()))? {
         Recipient::Encrypt(pk, kdf) => {
             let sealed = keystore::seal_to(share, &pk, kdf).map_err(|e| Error::Env(e.to_string()))?;
             let pkix = keystore::public_key_to_pkix_b64(&pk).map_err(|e| Error::Env(e.to_string()))?;
@@ -1486,6 +1500,22 @@ struct PendingShare<'a> {
     kd: &'a KeyDescription,
     /// The share's JSON (the plaintext to seal).
     json: String,
+    /// A Password share whose password already protected a share of the
+    /// committee this one replaces, and opened it: not a new password, so
+    /// the password policy doesn't apply ([`kept_passwords`]).
+    kept_password: bool,
+}
+
+/// The passwords a reshare may keep without the password policy: those of
+/// the old committee's Password shares. Call once the ceremony has run: every
+/// old local share was opened to take part in it, so each of these passwords
+/// is verified, and a wrong one never gets this far.
+fn kept_passwords<'a>(wallet: &Wallet, old_keys: &'a [KeyDescription]) -> Vec<&'a str> {
+    old_keys
+        .iter()
+        .filter(|kd| !kd.key.is_empty() && wallet.keys.iter().any(|wk| wk.id == kd.id && wk.kind == "Password"))
+        .map(|kd| kd.key.as_str())
+        .collect()
 }
 
 /// Seal a whole new committee into WalletKey rows of `wallet_id`, in the order
@@ -1513,7 +1543,7 @@ fn seal_committee(
             if (p.kd.kind == "RemoteKey") != remote_pass {
                 continue;
             }
-            *slot = Some(seal_share_full(env, curve_out, protocol, p.kd, &p.uuid, p.json.as_bytes())?);
+            *slot = Some(seal_share_full(env, curve_out, protocol, p.kd, &p.uuid, p.json.as_bytes(), p.kept_password)?);
         }
     }
     let mut wkeys: Vec<WalletKey> = Vec::with_capacity(pending.len());
@@ -1547,7 +1577,7 @@ async fn seal_committee_async(
     let mut sealed: Vec<Option<(Vec<u8>, String)>> = vec![None; pending.len()];
     for (slot, p) in sealed.iter_mut().zip(pending) {
         if p.kd.kind != "RemoteKey" {
-            *slot = Some(seal_share_full(env, curve_out, protocol, p.kd, &p.uuid, p.json.as_bytes())?);
+            *slot = Some(seal_share_full(env, curve_out, protocol, p.kd, &p.uuid, p.json.as_bytes(), p.kept_password)?);
         }
     }
     if pending.iter().any(|p| p.kd.kind == "RemoteKey") {
@@ -1753,6 +1783,7 @@ pub fn repair_remote_key(env: &Env, wallet_id: &str, session_key: &str) -> Resul
 /// descriptors, ready to seal. Each must still derive the stored group pubkey.
 fn reshared_frost_pending<'a>(
     wallet: &Wallet,
+    old_keys: &[KeyDescription],
     new_keys: &'a [KeyDescription],
     new_wk_ids: &[Xuid],
     new_parties: &[PartyId],
@@ -1773,7 +1804,8 @@ fn reshared_frost_pending<'a>(
             return Err(Error::Env("reshare produced a share with a different group pubkey".into()));
         }
         let json = share.to_json().map_err(|e| Error::Env(format!("{e:?}")))?;
-        pending.push(PendingShare { id: new_wk_ids[i].to_string(), uuid: new_wk_ids[i].uuid().as_bytes().to_vec(), kd, json });
+        let kept_password = kd.kind == "Password" && kept_passwords(wallet, old_keys).contains(&kd.key.as_str());
+        pending.push(PendingShare { id: new_wk_ids[i].to_string(), uuid: new_wk_ids[i].uuid().as_bytes().to_vec(), kd, json, kept_password });
     }
     Ok(pending)
 }
@@ -1782,6 +1814,7 @@ fn reshared_frost_pending<'a>(
 /// must still derive the 33-byte compressed group pubkey.
 fn reshared_dkls_pending<'a>(
     wallet: &Wallet,
+    old_keys: &[KeyDescription],
     new_keys: &'a [KeyDescription],
     new_wk_ids: &[Xuid],
     new_parties: &[PartyId],
@@ -1801,7 +1834,8 @@ fn reshared_dkls_pending<'a>(
             return Err(Error::Env("reshare produced a share with a different group pubkey".into()));
         }
         let json = share.to_json().map_err(|e| Error::Env(format!("{e:?}")))?;
-        pending.push(PendingShare { id: new_wk_ids[i].to_string(), uuid: new_wk_ids[i].uuid().as_bytes().to_vec(), kd, json });
+        let kept_password = kd.kind == "Password" && kept_passwords(wallet, old_keys).contains(&kd.key.as_str());
+        pending.push(PendingShare { id: new_wk_ids[i].to_string(), uuid: new_wk_ids[i].uuid().as_bytes().to_vec(), kd, json, kept_password });
     }
     Ok(pending)
 }
@@ -1810,15 +1844,21 @@ fn reshared_dkls_pending<'a>(
 /// KeyDescription, replace the wallet's WalletKey rows, bump generation, and
 /// keep the group pubkey (which reshare preserves). Verifies each new share
 /// still derives the stored pubkey before writing.
+///
+/// `old_keys` are the descriptors the ceremony ran with: a new Password share
+/// that keeps the password of an old one is sealed without the password
+/// policy ([`kept_passwords`]), so a wallet whose password predates the policy
+/// can still be reshared. Any other password is new and must pass it.
 pub fn persist_reshared_frost(
     env: &Env,
     wallet: &Wallet,
+    old_keys: &[KeyDescription],
     new_keys: &[KeyDescription],
     new_wk_ids: &[Xuid],
     new_parties: &[PartyId],
     new_shares: &std::collections::HashMap<String, Key>,
 ) -> Result<()> {
-    let pending = reshared_frost_pending(wallet, new_keys, new_wk_ids, new_parties, new_shares)?;
+    let pending = reshared_frost_pending(wallet, old_keys, new_keys, new_wk_ids, new_parties, new_shares)?;
     let wkeys = seal_committee(env, &wallet.id, &wallet.curve, "frost", wallet.generation + 1, &pending)?;
     replace_wallet_keys(env, wallet, &wkeys)
 }
@@ -1827,12 +1867,13 @@ pub fn persist_reshared_frost(
 pub fn persist_reshared_dkls(
     env: &Env,
     wallet: &Wallet,
+    old_keys: &[KeyDescription],
     new_keys: &[KeyDescription],
     new_wk_ids: &[Xuid],
     new_parties: &[PartyId],
     new_shares: &std::collections::HashMap<String, tsslib::dklstss::Key>,
 ) -> Result<()> {
-    let pending = reshared_dkls_pending(wallet, new_keys, new_wk_ids, new_parties, new_shares)?;
+    let pending = reshared_dkls_pending(wallet, old_keys, new_keys, new_wk_ids, new_parties, new_shares)?;
     let wkeys = seal_committee(env, &wallet.id, &wallet.curve, "dkls23", wallet.generation + 1, &pending)?;
     replace_wallet_keys(env, wallet, &wkeys)
 }
@@ -1843,12 +1884,13 @@ pub fn persist_reshared_dkls(
 pub async fn persist_reshared_frost_async(
     env: &Env,
     wallet: &Wallet,
+    old_keys: &[KeyDescription],
     new_keys: &[KeyDescription],
     new_wk_ids: &[Xuid],
     new_parties: &[PartyId],
     new_shares: &std::collections::HashMap<String, Key>,
 ) -> Result<()> {
-    let pending = reshared_frost_pending(wallet, new_keys, new_wk_ids, new_parties, new_shares)?;
+    let pending = reshared_frost_pending(wallet, old_keys, new_keys, new_wk_ids, new_parties, new_shares)?;
     let wkeys = seal_committee_async(env, &wallet.id, &wallet.curve, "frost", wallet.generation + 1, &pending).await?;
     replace_wallet_keys(env, wallet, &wkeys)
 }
@@ -1858,12 +1900,13 @@ pub async fn persist_reshared_frost_async(
 pub async fn persist_reshared_dkls_async(
     env: &Env,
     wallet: &Wallet,
+    old_keys: &[KeyDescription],
     new_keys: &[KeyDescription],
     new_wk_ids: &[Xuid],
     new_parties: &[PartyId],
     new_shares: &std::collections::HashMap<String, tsslib::dklstss::Key>,
 ) -> Result<()> {
-    let pending = reshared_dkls_pending(wallet, new_keys, new_wk_ids, new_parties, new_shares)?;
+    let pending = reshared_dkls_pending(wallet, old_keys, new_keys, new_wk_ids, new_parties, new_shares)?;
     let wkeys = seal_committee_async(env, &wallet.id, &wallet.curve, "dkls23", wallet.generation + 1, &pending).await?;
     replace_wallet_keys(env, wallet, &wkeys)
 }

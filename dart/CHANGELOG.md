@@ -1,5 +1,18 @@
 ## Unreleased
 
+- **Fix restored wallets stuck behind the password policy.** A wallet
+  restored from a backup could not be reshared (to give the new device its
+  share) when its original password did not meet the password policy: the
+  reshare ran, then failed sealing the new share. A password that has just
+  unlocked an old share is now kept as it is. The policy applies only to
+  passwords that are new to the wallet.
+  - Applies to `Wallet:reshare`, to promoting an imported key, and to
+    `recrypt` with the same password, on native and web.
+  - **(change)** This includes passwords under 8 characters that a share is
+    already sealed with: `recrypt` to the same 6 or 7 character password used
+    to be refused and now upgrades the share's KDF.
+  - Pass the kept password identically in `Old` and `New`. Any other password
+    in `New` must still pass the policy.
 - **(new) Security refusals explain themselves.** When libwallet declines to
   sign a swap transaction, the error now says what was refused, with the
   amounts and addresses involved, and carries technical details for support.

@@ -868,10 +868,10 @@ mod driver_tests {
         }
         if protocol == "frost" {
             let shares = drive!(start_frost_parties(&plan, &wallet, &old, threshold).unwrap());
-            crate::models::wallet::persist_reshared_frost(&env, &wallet, &plain, &plan.new_wk_ids, &plan.new_parties, &shares).unwrap();
+            crate::models::wallet::persist_reshared_frost(&env, &wallet, &old, &plain, &plan.new_wk_ids, &plan.new_parties, &shares).unwrap();
         } else {
             let shares = drive!(start_dkls_parties(&plan, &wallet, &old, threshold).unwrap());
-            crate::models::wallet::persist_reshared_dkls(&env, &wallet, &plain, &plan.new_wk_ids, &plan.new_parties, &shares).unwrap();
+            crate::models::wallet::persist_reshared_dkls(&env, &wallet, &old, &plain, &plan.new_wk_ids, &plan.new_parties, &shares).unwrap();
         }
         assert!(plan.hub.inbound_frames() > 0);
 
@@ -963,10 +963,10 @@ mod driver_tests {
         }
         if protocol == "frost" {
             let shares = drive!(start_frost_parties(&plan, &wallet, &old, threshold).unwrap());
-            crate::models::wallet::persist_reshared_frost(&env, &wallet, &plain, &plan.new_wk_ids, &plan.new_parties, &shares).unwrap();
+            crate::models::wallet::persist_reshared_frost(&env, &wallet, &[], &plain, &plan.new_wk_ids, &plan.new_parties, &shares).unwrap();
         } else {
             let shares = drive!(start_dkls_parties(&plan, &wallet, &old, threshold).unwrap());
-            crate::models::wallet::persist_reshared_dkls(&env, &wallet, &plain, &plan.new_wk_ids, &plan.new_parties, &shares).unwrap();
+            crate::models::wallet::persist_reshared_dkls(&env, &wallet, &[], &plain, &plan.new_wk_ids, &plan.new_parties, &shares).unwrap();
         }
         // Nothing of ours went unanswered; the only strangers are the other
         // revision's opening messages when the peer ran both.
@@ -1222,6 +1222,81 @@ mod driver_tests {
         // A reason from the remote participant wins over the deadline.
         let s = rounds_error(Some("stale share".into()), true, Some(&mid), String::new()).to_string();
         assert!(s.contains("remote participant reported: stale share"), "{s}");
+    }
+
+    /// A wallet restored from a backup keeps the password it was backed up
+    /// with, which may be one the password policy now refuses (here six
+    /// characters and common, sealed with the pre-0.5.11 KDF). Resharing it,
+    /// which is how the restored wallet gets a share for the new device,
+    /// keeps that password: it opened the old share, so it isn't new. A
+    /// password that IS new still has to pass the policy.
+    #[test]
+    fn reshare_keeps_a_verified_password_the_policy_refuses() {
+        use crate::keystore;
+        const OLD_PW: &str = "abc123";
+        assert!(keystore::password_to_ed25519(OLD_PW, b"salt").is_err(), "the policy refuses it as a new password");
+
+        let env = crate::Env::init_memory().unwrap();
+        crate::handlers::init_models(&env).unwrap();
+        let initial = keys(json!([{"Type": "Password", "Key": "first seal password"}, {"Type": "Plain"}, {"Type": "Plain"}]));
+        let created = crate::models::wallet::create(&env, "t", "ed25519", &initial).unwrap();
+        // Re-seal the Password share the way an old libwallet did, under OLD_PW.
+        let k0 = &created.keys[0];
+        let payload = open_local_share(k0, "first seal password").unwrap();
+        let uuid = k0.id.parse::<xuid::Xuid>().unwrap().uuid().as_bytes().to_vec();
+        let legacy = keystore::password_to_ed25519_legacy(OLD_PW, &uuid).unwrap();
+        env.exec(
+            r#"UPDATE "WalletKey" SET "Key" = ?1, "Data" = ?2 WHERE "Id" = ?3"#,
+            vec![
+                crate::SqlValue::Text(keystore::public_key_to_pkix_b64(&legacy.public()).unwrap()),
+                crate::SqlValue::Blob(keystore::seal(payload.as_bytes(), &[legacy.public()]).unwrap()),
+                crate::SqlValue::Text(k0.id.clone()),
+            ],
+        )
+        .unwrap();
+        let wallet = crate::models::wallet::fetch(&env, &created.id).unwrap().unwrap();
+
+        // Run an all-local FROST reshare to `new`, unlocking with `old_pw`.
+        let reshare = |old_pw: &str, new: serde_json::Value| -> Result<()> {
+            let old = keys(json!([{"Type": "Password", "Id": wallet.keys[0].id, "Key": old_pw}, {"Id": wallet.keys[1].id}]));
+            let new = keys(new);
+            let threshold = check_reshare(&wallet, "ed25519", "frost", &old, &new)?;
+            let plan = ResharePlan::new(&wallet, &old, &new)?;
+            let mut parties = start_frost_parties(&plan, &wallet, &old, threshold)?;
+            let mut spins = 0;
+            while !parties.poll().map_err(Error::Env)? {
+                spins += 1;
+                assert!(spins < 100_000, "ceremony stalled at {:?}", parties.progress());
+            }
+            let shares = parties.into_shares();
+            crate::models::wallet::persist_reshared_frost(&env, &wallet, &old, &new, &plan.new_wk_ids, &plan.new_parties, &shares)
+        };
+        let unchanged = || {
+            let now = crate::models::wallet::fetch(&env, &wallet.id).unwrap().unwrap();
+            assert_eq!(now.generation, wallet.generation);
+            assert!(now.keys.iter().zip(&wallet.keys).all(|(a, b)| a.id == b.id));
+        };
+
+        // A wrong password never gets to keep anything.
+        assert!(reshare("abc124", json!([{"Type": "Password", "Key": "abc124"}, {"Type": "Plain"}, {"Type": "Plain"}])).is_err());
+        unchanged();
+        // A new password, even alongside the kept one, must pass the policy.
+        let e = reshare(OLD_PW, json!([{"Type": "Password", "Key": OLD_PW}, {"Type": "Password", "Key": "12345678"}, {"Type": "Plain"}]))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("password policy"), "{e}");
+        unchanged();
+
+        // The original password is kept, next to a new strong one.
+        reshare(OLD_PW, json!([{"Type": "Password", "Key": OLD_PW}, {"Type": "Password", "Key": "a long new passphrase"}, {"Type": "Plain"}])).unwrap();
+        let after = crate::models::wallet::fetch(&env, &wallet.id).unwrap().unwrap();
+        assert_eq!(after.pubkey, wallet.pubkey);
+        assert_eq!(after.generation, wallet.generation + 1);
+        // The new share opens with it, and now sits on the current KDF.
+        assert!(open_local_share(&after.keys[0], OLD_PW).is_ok());
+        assert!(open_local_share(&after.keys[0], "abc124").is_err());
+        assert_eq!(keystore::share_kdf(&after.keys[0].data).unwrap(), Some(keystore::PasswordKdf::CURRENT));
+        assert!(open_local_share(&after.keys[1], "a long new passphrase").is_ok());
     }
 
     #[test]

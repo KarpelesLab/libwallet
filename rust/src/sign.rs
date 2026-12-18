@@ -48,4 +48,16 @@ impl KeyDescription {
             other => Err(KeystoreError::Decode(format!("unknown key description type {other}"))),
         }
     }
+
+    /// [`Self::resolve`] for a share that replaces one this same password
+    /// has just opened (see [`keystore::password_to_ed25519_reseal`]): the
+    /// password isn't new, so the password policy doesn't apply to it. Other
+    /// types resolve as usual.
+    pub fn resolve_kept(&self, salt: &[u8]) -> Result<Recipient, KeystoreError> {
+        if self.kind != "Password" {
+            return self.resolve(salt);
+        }
+        let k = keystore::password_to_ed25519_reseal(&self.key, salt)?;
+        Ok(Recipient::Encrypt(k.public(), Some(keystore::PasswordKdf::CURRENT)))
+    }
 }

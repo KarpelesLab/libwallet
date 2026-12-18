@@ -215,11 +215,20 @@ fn legacy_shares_open_and_recrypt_upgrades_them() {
     assert_eq!(c.kdf, Some("pbkdf2"));
     assert_eq!((c.kdf_params.as_deref(), c.kdf_upgrade), (Some("pbkdf2-sha256$i=4096"), Some(true)));
 
-    // Re-sealing to the same short password is refused (the floor is 8 now);
-    // nothing changes.
+    // A NEW password this short is refused (the floor is 8 now); nothing
+    // changes.
     let before = wallet::fetch_key(&env, &id).unwrap().unwrap();
-    assert!(wallet::recrypt_key(&env, &id, &pw("short77"), &pw("short77")).is_err());
+    assert!(wallet::recrypt_key(&env, &id, &pw("short77"), &pw("short78")).is_err());
     assert_eq!(wallet::fetch_key(&env, &id).unwrap().unwrap(), before);
+
+    // Re-sealing to the SAME short password is a KDF upgrade, not a new
+    // password: it just opened the share, so it is kept.
+    wallet::recrypt_key(&env, &id, &pw("short77"), &pw("short77")).unwrap();
+    let c = wallet::verify_key(&env, &id, Some(&pw("short77"))).unwrap();
+    assert!(c.valid);
+    assert_eq!((c.kdf, c.kdf_upgrade), (Some("argon2id"), Some(false)));
+    assert!(signs(&env, &a.id, &a.address, &id, "short77"));
+    assert!(!signs(&env, &a.id, &a.address, &id, "short78"));
 
     // Recrypt to a real password: the share moves to Argon2id and still signs.
     wallet::recrypt_key(&env, &id, &pw("short77"), &pw("a longer password")).unwrap();
@@ -383,4 +392,35 @@ fn weak_passwords_are_refused_for_new_shares_only() {
     wallet::recrypt_key(&env, &id, &pw("password1"), &pw("a long new passphrase")).unwrap();
     assert!(signs(&env, &a.id, &a.address, &id, "a long new passphrase"));
     assert!(!signs(&env, &a.id, &a.address, &id, "password1"));
+}
+
+/// Promoting an imported key to an MPC committee, and upgrading a share's KDF,
+/// keep the password the key is already under, whatever the policy says of it
+/// now (here six characters, the floor before 0.5.17, and common). A password
+/// that is new to the wallet still has to pass.
+#[test]
+fn a_verified_password_is_kept_by_promote_and_recrypt() {
+    let env = env();
+    const OLD: &str = "abc123";
+    let plain = KeyDescription { kind: "Plain".into(), ..Default::default() };
+
+    let w = wallet::import_private_key(&env, "k", "secp256k1", &[0x73u8; 32], &pw(PW)).unwrap();
+    let id = w.keys[0].id.clone();
+    make_legacy(&env, &id, PW, OLD);
+    // Same password, new KDF.
+    wallet::recrypt_key(&env, &id, &pw(OLD), &pw(OLD)).unwrap();
+    assert_eq!(header(&env, &id).as_deref(), Some("argon2id$v=19$m=65536,t=3,p=1"));
+    assert!(wallet::verify_key(&env, &id, Some(&pw(OLD))).unwrap().valid);
+
+    // Promote: a second, new password must pass the policy...
+    let unlock = [(id.clone(), OLD.to_owned())];
+    let e = wallet::promote(&env, &w.id, &unlock, &[pw(OLD), pw("12345678"), plain.clone()], 1).unwrap_err().to_string();
+    assert!(e.contains("password policy"), "{e}");
+    // ...and so does the kept one when it did not open the imported key.
+    assert!(wallet::promote(&env, &w.id, &[(id.clone(), "abc124".into())], &[pw("abc124"), plain.clone(), plain.clone()], 1).is_err());
+    // The original password stays.
+    let p = wallet::promote(&env, &w.id, &unlock, &[pw(OLD), pw("a long new passphrase"), plain], 1).unwrap();
+    assert_eq!(p.pubkey, w.pubkey);
+    assert!(wallet::verify_key(&env, &p.keys[0].id, Some(&pw(OLD))).unwrap().valid);
+    assert!(wallet::verify_key(&env, &p.keys[1].id, Some(&pw("a long new passphrase"))).unwrap().valid);
 }

@@ -577,6 +577,13 @@ class WalletApi {
 
   /// Reshare wallet keys. Yields progress updates, then the regenerated
   /// wallet with its new key shares.
+  ///
+  /// A Password entry of [newKeys] that carries the same password as a
+  /// Password entry of [oldKeys] keeps it: that password has just unlocked
+  /// the old share, so the password policy is not applied to it. This is how
+  /// a wallet restored from a backup, whose password may predate the policy,
+  /// gets a share for the new device. Any other password in [newKeys] is new
+  /// and must pass the policy (check it first with `Password:check`).
   Stream<ProgressOr<Wallet>> reshare(
     String walletId, {
     required List<KeyDescription> oldKeys,

@@ -262,14 +262,22 @@ pub fn password_to_ed25519(password: &str, salt: &[u8]) -> Result<PrivateKey, Ke
     PasswordKdf::CURRENT.derive(&bytes, salt)
 }
 
-/// [`password_to_ed25519`] without the [`crate::password_policy`] check, for
-/// re-sealing a share under the password it is ALREADY sealed to (a KDF
-/// upgrade through `Wallet/Key:recrypt` with the same old and new password):
-/// that password is not new, and refusing it would leave the share on its
-/// old KDF. The length floor still applies.
+/// [`password_to_ed25519`] for a password that is NOT new: one that has just
+/// opened the share it protects, and is kept for the share that replaces it.
+/// Two places: `Wallet/Key:recrypt` with the same old and new password (a KDF
+/// upgrade), and a reshare whose new committee keeps an old Password share's
+/// password.
+///
+/// Neither the [`crate::password_policy`] nor the 8-character floor for new
+/// passwords applies, only the floor a share can be opened with: refusing
+/// the password here would not make the user pick a better one, it would
+/// leave the share on its old KDF, or a restored wallet unable to reshare at
+/// all. The new share records its KDF, so it opens whatever the length.
+///
+/// The caller must have opened a share with this password first.
 pub fn password_to_ed25519_reseal(password: &str, salt: &[u8]) -> Result<PrivateKey, KeystoreError> {
     let bytes = password_bytes(password)?;
-    if bytes.len() < MIN_SEAL_PASSWORD_LEN {
+    if bytes.len() < MIN_LEGACY_PASSWORD_LEN {
         return Err(KeystoreError::PasswordTooShort);
     }
     PasswordKdf::CURRENT.derive(&bytes, salt)
