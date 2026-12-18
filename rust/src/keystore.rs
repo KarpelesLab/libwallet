@@ -105,11 +105,11 @@ pub fn store_key_bytes_to_ed25519(k: &[u8]) -> Result<PrivateKey, KeystoreError>
     Ok(ed25519_from_seed(*seed))
 }
 
-/// Shortest password a NEW Password share may be sealed to. Shares sealed
-/// before 0.5.11 accepted 6 characters and still open with them.
+/// Shortest password a NEW Password share may be sealed to. This, like the
+/// rest of the password policy, is a rule for choosing a password: a password
+/// entered to open an existing share is never checked against any rule. It
+/// opens the share or it doesn't.
 pub const MIN_SEAL_PASSWORD_LEN: usize = 8;
-/// Shortest password the legacy (PBKDF2) derivation accepts.
-const MIN_LEGACY_PASSWORD_LEN: usize = 6;
 
 /// Cleartext header on a sealed Password share naming the KDF its key was
 /// derived with, e.g. `argon2id$v=19$m=65536,t=3,p=1`. It sits on the outer
@@ -268,18 +268,15 @@ pub fn password_to_ed25519(password: &str, salt: &[u8]) -> Result<PrivateKey, Ke
 /// upgrade), and a reshare whose new committee keeps an old Password share's
 /// password.
 ///
-/// Neither the [`crate::password_policy`] nor the 8-character floor for new
-/// passwords applies, only the floor a share can be opened with: refusing
-/// the password here would not make the user pick a better one, it would
-/// leave the share on its old KDF, or a restored wallet unable to reshare at
-/// all. The new share records its KDF, so it opens whatever the length.
+/// No rule applies to it, neither the [`crate::password_policy`] nor any
+/// length floor: refusing the password here would not make the user pick a
+/// better one, it would leave the share on its old KDF, or a restored wallet
+/// unable to reshare at all. The new share records its KDF, so it opens
+/// whatever the length.
 ///
 /// The caller must have opened a share with this password first.
 pub fn password_to_ed25519_reseal(password: &str, salt: &[u8]) -> Result<PrivateKey, KeystoreError> {
     let bytes = password_bytes(password)?;
-    if bytes.len() < MIN_LEGACY_PASSWORD_LEN {
-        return Err(KeystoreError::PasswordTooShort);
-    }
     PasswordKdf::CURRENT.derive(&bytes, salt)
 }
 
@@ -303,6 +300,9 @@ pub fn share_kdf(sealed: &[u8]) -> Result<Option<PasswordKdf>, KeystoreError> {
 /// `sealed_to` means legacy, as before. A wrong password yields a key that
 /// fails to open the share.
 ///
+/// No rule is applied to the password, not even a minimum length: this is an
+/// existing password, and whether it is right is for the share to say.
+///
 /// A vault reference is unsealed once, whichever derivation is used.
 pub fn password_unlock_key(
     password: &str,
@@ -312,9 +312,6 @@ pub fn password_unlock_key(
 ) -> Result<(PrivateKey, PasswordKdf), KeystoreError> {
     let recorded = share_kdf(sealed)?;
     let bytes = password_bytes(password)?;
-    if bytes.len() < MIN_LEGACY_PASSWORD_LEN {
-        return Err(KeystoreError::PasswordTooShort);
-    }
     if let Some(kdf) = recorded {
         return Ok((kdf.derive(&bytes, salt)?, kdf));
     }
@@ -333,9 +330,6 @@ pub fn password_unlock_key(
 /// and testing old shares: never seal a new share to it.
 pub fn password_to_ed25519_legacy(password: &str, salt: &[u8]) -> Result<PrivateKey, KeystoreError> {
     let bytes = password_bytes(password)?;
-    if bytes.len() < MIN_LEGACY_PASSWORD_LEN {
-        return Err(KeystoreError::PasswordTooShort);
-    }
     PasswordKdf::LEGACY.derive(&bytes, salt)
 }
 

@@ -142,7 +142,13 @@ refuses passwords shorter than **8 characters**, and passwords the password
 policy refuses (a common password, a trivial pattern such as `12345678` or
 `qwertyui`): check one first with `Password:check`.
 
-Those rules are for **new** passwords. A password that has just opened the
+Those rules are for **new** passwords. A password entered to open an existing
+share is never checked against any of them, not even a minimum length: it
+opens the share or it is wrong. Do the same in your UI: an "enter your
+password" field must not validate what is typed, only a "choose a password"
+field should.
+
+A password that has just opened the
 share it protects is not new, and is kept as it is, even if it is shorter
 than 8 characters or the policy would refuse it today:
 

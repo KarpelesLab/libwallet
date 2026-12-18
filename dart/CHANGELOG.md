@@ -13,6 +13,10 @@
     to be refused and now upgrades the share's KDF.
   - Pass the kept password identically in `Old` and `New`. Any other password
     in `New` must still pass the policy.
+  - A password entered to unlock an existing share is no longer checked
+    against any rule, including the old 6-character minimum: it opens the
+    share or it is a wrong password. Password rules are for choosing a new
+    password only.
 - **(new) Security refusals explain themselves.** When libwallet declines to
   sign a swap transaction, the error now says what was refused, with the
   amounts and addresses involved, and carries technical details for support.

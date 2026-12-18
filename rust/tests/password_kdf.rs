@@ -424,3 +424,30 @@ fn a_verified_password_is_kept_by_promote_and_recrypt() {
     assert!(wallet::verify_key(&env, &p.keys[0].id, Some(&pw(OLD))).unwrap().valid);
     assert!(wallet::verify_key(&env, &p.keys[1].id, Some(&pw("a long new passphrase"))).unwrap().valid);
 }
+
+/// A password entered to open an existing share is checked against the share
+/// and nothing else: no minimum length, no policy. A short one that is right
+/// opens it, and a short one that is wrong fails as any wrong password does,
+/// not with a complaint about the password itself.
+#[test]
+fn an_existing_password_is_never_rule_checked() {
+    let env = env();
+    let w = wallet::import_private_key(&env, "k", "secp256k1", &[0x74u8; 32], &pw(PW)).unwrap();
+    let a = account::create(&env, &w.id, "", "ethereum", 0).unwrap();
+    let id = w.keys[0].id.clone();
+    // However the share came to be under a 3-character password.
+    make_legacy(&env, &id, PW, "abc");
+
+    assert!(signs(&env, &a.id, &a.address, &id, "abc"));
+    assert!(wallet::verify_key(&env, &id, Some(&pw("abc"))).unwrap().valid);
+    for wrong in ["", "ab", "abd", "12345678"] {
+        assert!(!wallet::verify_key(&env, &id, Some(&pw(wrong))).unwrap().valid, "{wrong:?}");
+        let e = libwallet::evm::personal_sign(&env, &a.id, &[(id.clone(), wrong.into())], b"hi").unwrap_err().to_string();
+        assert!(!e.contains("too short") && !e.contains("policy"), "{wrong:?}: {e}");
+    }
+    // And it can be kept through a KDF upgrade.
+    wallet::recrypt_key(&env, &id, &pw("abc"), &pw("abc")).unwrap();
+    assert!(signs(&env, &a.id, &a.address, &id, "abc"));
+    // As a NEW password it is refused.
+    assert!(wallet::recrypt_key(&env, &id, &pw("abc"), &pw("abd")).is_err());
+}
