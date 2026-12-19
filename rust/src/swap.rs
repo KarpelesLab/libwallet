@@ -1111,6 +1111,13 @@ pub fn execute_solana_guarded(
         "amount": amount_in,
         "userWalletAddress": acct.address,
         "slippagePercent": okx_slippage_percent(slippage_bps),
+        // Pinned: OKX also builds v1 transactions (`V1`, returned as base64),
+        // which this code signs and checks, but OKX's broadcast gateway hands
+        // `signedTx` to its node as base58, capped at 1232 raw bytes, and a v1
+        // swap with every account inline tends to exceed that (verified
+        // 2026-12-20 with a 1310-byte v1 transaction: refused either way).
+        // Stay on v0 until OKX can broadcast v1, whatever the proxy's default.
+        "solanaTransactionVersion": "V0",
     });
 
     let mut last_err: Option<Error> = None;

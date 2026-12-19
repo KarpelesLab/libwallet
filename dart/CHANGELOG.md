@@ -18,6 +18,9 @@
   - Signed dapp transactions are now sent to the node as base64, since the
     node caps base58 payloads at 1232 bytes.
   - History sync asks the node for `maxSupportedTransactionVersion` 1.
+  - OKX swaps keep requesting v0 transactions explicitly
+    (`solanaTransactionVersion: V0`): OKX's broadcast gateway cannot yet carry
+    a v1 transaction over 1232 bytes.
 
 - **Fix OKX Solana swaps still refused over the router's temporary wSOL
   account.** 0.5.20 accepted the router's per-wallet wSOL address only when

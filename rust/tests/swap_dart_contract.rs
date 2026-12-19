@@ -365,6 +365,8 @@ fn sol_to_spl_quote_and_execute_with_dart_params() {
     assert_eq!(swap["amount"], "1000000000");
     assert_eq!(swap["userWalletAddress"], w.address.as_str());
     assert_eq!(swap["slippagePercent"], "0.5");
+    // Pinned to v0 until OKX's gateway can broadcast large v1 transactions.
+    assert_eq!(swap["solanaTransactionVersion"], "V0");
     let bcast = &seen_for(&seen, "Crypto/Okx:broadcastTransaction")[0];
     assert_eq!(bcast["quoteId"], quote_id.as_str());
     assert_eq!(bcast["address"], w.address.as_str());
