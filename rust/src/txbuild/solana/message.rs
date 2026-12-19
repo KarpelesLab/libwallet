@@ -22,8 +22,11 @@
 
 use super::Pubkey;
 
-/// The largest serialised transaction a node accepts (`PACKET_DATA_SIZE`).
+/// The largest serialised legacy / v0 transaction a node accepts
+/// (`PACKET_DATA_SIZE`).
 pub(crate) const MAX_TX_SIZE: usize = 1232;
+/// The largest serialised v1 transaction (SIMD-0385 / SIMD-0296).
+pub(crate) const MAX_TX_SIZE_V1: usize = 4096;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct AccountMeta {
@@ -98,15 +101,73 @@ pub(crate) struct LookupTable {
     pub readonly: Vec<u8>,
 }
 
+/// A v1 message's transaction-wide configuration (SIMD-0385
+/// `TransactionConfigMask` + values): what ComputeBudget instructions carry
+/// in older formats. Each `Some` is a set mask bit.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct TxConfig {
+    /// Bits 0 and 1 (always together): the total priority fee in lamports.
+    pub priority_fee_lamports: Option<u64>,
+    /// Bit 2.
+    pub compute_unit_limit: Option<u32>,
+    /// Bit 3.
+    pub loaded_accounts_data_size_limit: Option<u32>,
+    /// Bit 4: heap size in bytes, a multiple of 1 KiB from 32 KiB to 256 KiB.
+    pub heap_size: Option<u32>,
+}
+
+impl TxConfig {
+    fn mask(&self) -> u32 {
+        (if self.priority_fee_lamports.is_some() { 0b11 } else { 0 })
+            | (if self.compute_unit_limit.is_some() { 1 << 2 } else { 0 })
+            | (if self.loaded_accounts_data_size_limit.is_some() { 1 << 3 } else { 0 })
+            | (if self.heap_size.is_some() { 1 << 4 } else { 0 })
+    }
+
+    /// The values `mask` announces, in bit order, 4 bytes per set bit.
+    fn parse(mask: u32, r: &mut Reader) -> Result<Self, String> {
+        if mask >> 5 != 0 {
+            return Err(format!("unknown transaction config bits in mask {mask:#x}"));
+        }
+        if mask & 0b11 != 0 && mask & 0b11 != 0b11 {
+            return Err("the priority fee takes both mask bits 0 and 1".into());
+        }
+        let u32_at = |r: &mut Reader| -> Result<u32, String> { Ok(u32::from_le_bytes(r.take(4)?.try_into().expect("4 bytes"))) };
+        let priority_fee_lamports = if mask & 0b11 != 0 { Some(u64::from_le_bytes(r.take(8)?.try_into().expect("8 bytes"))) } else { None };
+        let compute_unit_limit = if mask & (1 << 2) != 0 { Some(u32_at(r)?) } else { None };
+        let loaded_accounts_data_size_limit = if mask & (1 << 3) != 0 { Some(u32_at(r)?) } else { None };
+        let heap_size = if mask & (1 << 4) != 0 { Some(u32_at(r)?) } else { None };
+        if let Some(h) = heap_size {
+            if h % 1024 != 0 || !(32 * 1024..=256 * 1024).contains(&h) {
+                return Err(format!("heap size {h} is not a multiple of 1 KiB between 32 KiB and 256 KiB"));
+            }
+        }
+        Ok(Self { priority_fee_lamports, compute_unit_limit, loaded_accounts_data_size_limit, heap_size })
+    }
+
+    fn serialize(&self, out: &mut Vec<u8>) {
+        if let Some(v) = self.priority_fee_lamports {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        for v in [self.compute_unit_limit, self.loaded_accounts_data_size_limit, self.heap_size].into_iter().flatten() {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Message {
-    /// `None` for a legacy message, `Some(0)` for v0.
+    /// `None` for a legacy message, `Some(0)` for v0, `Some(1)` for v1.
     pub version: Option<u8>,
     pub header: Header,
     pub account_keys: Vec<Pubkey>,
+    /// v1 calls it the lifetime specifier: same bytes, same meaning.
     pub recent_blockhash: [u8; 32],
     pub instructions: Vec<CompiledInstruction>,
+    /// v0 only.
     pub lookups: Vec<LookupTable>,
+    /// v1 only (always `Some` there).
+    pub config: Option<TxConfig>,
 }
 
 /// Append a compact-u16 (shortvec) length.
@@ -247,10 +308,13 @@ impl Message {
             num_readonly_unsigned: u8::try_from(ro_unsigned.len()).map_err(|_| "too many read-only accounts")?,
         };
         let version = tables.map(|_| 0);
-        Ok(Message { version, header, account_keys: keys, recent_blockhash: *recent_blockhash, instructions: compiled, lookups })
+        Ok(Message { version, header, account_keys: keys, recent_blockhash: *recent_blockhash, instructions: compiled, lookups, config: None })
     }
 
     pub(crate) fn serialize(&self) -> Vec<u8> {
+        if self.version == Some(1) {
+            return self.serialize_v1();
+        }
         let mut m = Vec::new();
         if let Some(v) = self.version {
             m.push(0x80 | v);
@@ -282,15 +346,42 @@ impl Message {
         m
     }
 
-    /// Parse a serialised message, legacy or v0, requiring every byte to be
-    /// consumed and every index to be in range.
+    /// v1 (SIMD-0385): `[0x81][header][config mask u32][lifetime 32]
+    /// [n instructions u8][n keys u8][keys][config values]
+    /// [instruction headers (program u8, n accounts u8, n data u16 LE)]
+    /// [instruction payloads: accounts, data]`.
+    fn serialize_v1(&self) -> Vec<u8> {
+        let config = self.config.unwrap_or_default();
+        let mut m = vec![crate::solana::V1_VERSION_BYTE, self.header.num_required_signatures, self.header.num_readonly_signed, self.header.num_readonly_unsigned];
+        m.extend_from_slice(&config.mask().to_le_bytes());
+        m.extend_from_slice(&self.recent_blockhash);
+        m.push(self.instructions.len() as u8);
+        m.push(self.account_keys.len() as u8);
+        for k in &self.account_keys {
+            m.extend_from_slice(k);
+        }
+        config.serialize(&mut m);
+        for ix in &self.instructions {
+            m.push(ix.program_index);
+            m.push(ix.accounts.len() as u8);
+            m.extend_from_slice(&(ix.data.len() as u16).to_le_bytes());
+        }
+        for ix in &self.instructions {
+            m.extend_from_slice(&ix.accounts);
+            m.extend_from_slice(&ix.data);
+        }
+        m
+    }
+
+    /// Parse a serialised message, legacy, v0 or v1, requiring every byte to
+    /// be consumed and every index to be in range.
     pub(crate) fn parse(bytes: &[u8]) -> Result<Self, String> {
         let mut r = Reader { b: bytes, pos: 0 };
         let first = *bytes.first().ok_or("empty message")?;
         let version = if first & 0x80 != 0 {
             r.pos = 1;
             let v = first & 0x7f;
-            if v != 0 {
+            if v > 1 {
                 return Err(format!("unsupported message version {v}"));
             }
             Some(v)
@@ -298,6 +389,30 @@ impl Message {
             None
         };
         let header = Header { num_required_signatures: r.u8()?, num_readonly_signed: r.u8()?, num_readonly_unsigned: r.u8()? };
+        if version == Some(1) {
+            let mask = u32::from_le_bytes(r.take(4)?.try_into().expect("4 bytes"));
+            let recent_blockhash = r.key()?;
+            let n_ix = r.u8()? as usize;
+            let n_keys = r.u8()? as usize;
+            let account_keys = (0..n_keys).map(|_| r.key()).collect::<Result<Vec<_>, _>>()?;
+            let config = TxConfig::parse(mask, &mut r)?;
+            let mut heads = Vec::with_capacity(n_ix);
+            for _ in 0..n_ix {
+                heads.push((r.u8()?, r.u8()? as usize, u16::from_le_bytes([r.u8()?, r.u8()?]) as usize));
+            }
+            let mut instructions = Vec::with_capacity(n_ix);
+            for (program_index, n_accounts, n_data) in heads {
+                let accounts = r.take(n_accounts)?.to_vec();
+                let data = r.take(n_data)?.to_vec();
+                instructions.push(CompiledInstruction { program_index, accounts, data });
+            }
+            if r.pos != bytes.len() {
+                return Err(format!("{} trailing bytes after the message", bytes.len() - r.pos));
+            }
+            let m = Message { version, header, account_keys, recent_blockhash, instructions, lookups: Vec::new(), config: Some(config) };
+            m.check()?;
+            return Ok(m);
+        }
         let n_keys = r.len()?;
         let account_keys = (0..n_keys).map(|_| r.key()).collect::<Result<Vec<_>, _>>()?;
         let recent_blockhash = r.key()?;
@@ -325,7 +440,7 @@ impl Message {
         if r.pos != bytes.len() {
             return Err(format!("{} trailing bytes after the message", bytes.len() - r.pos));
         }
-        let m = Message { version, header, account_keys, recent_blockhash, instructions, lookups };
+        let m = Message { version, header, account_keys, recent_blockhash, instructions, lookups, config: None };
         m.check()?;
         Ok(m)
     }
@@ -435,8 +550,15 @@ impl Transaction {
     }
 
     /// Parse a serialised transaction whose signature count matches the
-    /// message header.
+    /// message header. A v1 transaction is `[message][signatures]`.
     pub(crate) fn parse(bytes: &[u8]) -> Result<Self, String> {
+        if crate::solana::is_v1(bytes) {
+            let (start, end) = crate::solana::tx_sig_layout(bytes).ok_or("truncated signatures")?;
+            let message_bytes = bytes[..start].to_vec();
+            let message = Message::parse(&message_bytes)?;
+            let signatures = bytes[start..end].chunks_exact(64).map(|s| s.try_into().expect("64 bytes")).collect();
+            return Ok(Self { signatures, message, message_bytes });
+        }
         let (n, used) = crate::solana::read_compact_u16(bytes).ok_or("bad signature count")?;
         let n = n as usize;
         let start = used + n * 64;
@@ -457,8 +579,20 @@ impl Transaction {
         Self::parse(bytes).or_else(|e| Self::from_message_bytes(bytes.to_vec()).map_err(|_| format!("not a Solana transaction or message: {e}")))
     }
 
+    /// The size a node accepts for this transaction's format.
+    pub(crate) fn max_size(&self) -> usize {
+        if self.message.version == Some(1) { MAX_TX_SIZE_V1 } else { MAX_TX_SIZE }
+    }
+
     pub(crate) fn serialize(&self) -> Vec<u8> {
         let mut t = Vec::with_capacity(3 + 64 * self.signatures.len() + self.message_bytes.len());
+        if self.message.version == Some(1) {
+            t.extend_from_slice(&self.message_bytes);
+            for s in &self.signatures {
+                t.extend_from_slice(s);
+            }
+            return t;
+        }
         shortvec(self.signatures.len(), &mut t);
         for s in &self.signatures {
             t.extend_from_slice(s);

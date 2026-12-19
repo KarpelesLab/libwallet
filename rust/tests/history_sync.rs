@@ -165,7 +165,7 @@ fn solana_detail_failure_retries_the_incomplete_page() {
         ("getSignaturesForAddress", json!(["owner", opts]), Some(result))
     };
     let detail = |sig: &str, ok: bool| {
-        ("getTransaction", json!([sig, {"encoding":"jsonParsed","maxSupportedTransactionVersion":0}]),
+        ("getTransaction", json!([sig, {"encoding":"jsonParsed","maxSupportedTransactionVersion":1}]),
             ok.then(|| json!({"transaction":{"message":{"instructions":[
                 {"program":"system","parsed":{"type":"transfer",
                     "info":{"source":"owner","destination":"other","lamports":42}}}

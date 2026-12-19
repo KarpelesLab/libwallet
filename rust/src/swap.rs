@@ -761,7 +761,9 @@ pub fn decode_solana_tx_data(s: &str, signer: &[u8; 32]) -> Result<Vec<u8>> {
 ///   not pinned (see below): it already runs with the user's signature.
 ///
 /// Accounts loaded through a v0 address-lookup table can't be resolved here;
-/// where the check needs one to be the user, it fails closed. Programs other
+/// where the check needs one to be the user, it fails closed. A v1 message
+/// (SIMD-0385) has no lookup tables and carries its compute budget in the
+/// header, so every account it names is checked. Programs other
 /// than System / SPL Token / Token-2022 (the router, ComputeBudget, the ATA
 /// program) are not restricted: no OKX router program id is pinned in this
 /// repo to build an allowlist from.
@@ -769,30 +771,75 @@ pub fn okx_check_solana_message(message: &[u8], user: &[u8; 32]) -> Result<()> {
     use crate::solana::read_compact_u16;
     use crate::solana_spl::{program_id, SPL_TOKEN_PROGRAM_B58, TOKEN_2022_PROGRAM_B58};
     let bad = || Error::Env("okx solana tx: malformed message".into());
-    let mut pos = 0usize;
-    if *message.first().ok_or_else(bad)? & 0x80 != 0 {
-        if message[0] & 0x7f != 0 {
-            let version = message[0] & 0x7f;
-            return Err(Refusal::new(
-                "solana.unsupported_version",
-                format!("okx solana tx: refusing to sign: unsupported transaction version {version} (only legacy and v0 can be checked)"),
-            )
-            .with("version", version)
-            .into());
-        }
-        pos = 1;
+    // Each instruction: its program, account indexes and data.
+    type Ix<'a> = (&'a [u8; 32], &'a [u8], &'a [u8]);
+    let version = crate::solana::message_version(message);
+    if let Some(version @ 2..) = version {
+        return Err(Refusal::new(
+            "solana.unsupported_version",
+            format!("okx solana tx: refusing to sign: unsupported transaction version {version} (only legacy, v0 and v1 can be checked)"),
+        )
+        .with("version", version)
+        .into());
     }
+    let mut pos = if version.is_some() { 1 } else { 0 };
     pos += 3; // header
-    let (nkeys, c) = read_compact_u16(message.get(pos..).ok_or_else(bad)?).ok_or_else(bad)?;
-    pos += c;
-    let keys_end = pos + nkeys as usize * 32;
-    let keys: Vec<[u8; 32]> = message
-        .get(pos..keys_end)
-        .ok_or_else(bad)?
-        .chunks_exact(32)
-        .map(|k| k.try_into().unwrap_or([0u8; 32]))
-        .collect();
-    pos = keys_end + 32; // recent blockhash
+    let keys: Vec<[u8; 32]>;
+    let mut ixs: Vec<Ix> = Vec::new();
+    if version == Some(1) {
+        // v1 (SIMD-0385): [config mask u32][lifetime 32][n instructions u8]
+        // [n keys u8][keys][config values 4 × popcount(mask)]
+        // [instruction headers (program u8, n accounts u8, n data u16 LE)]
+        // [instruction payloads: accounts then data]. No lookup tables.
+        let mask = u32::from_le_bytes(message.get(pos..pos + 4).ok_or_else(bad)?.try_into().unwrap_or([0; 4]));
+        pos += 4 + 32;
+        let nix = *message.get(pos).ok_or_else(bad)? as usize;
+        let nkeys = *message.get(pos + 1).ok_or_else(bad)? as usize;
+        pos += 2;
+        keys = message
+            .get(pos..pos + nkeys * 32)
+            .ok_or_else(bad)?
+            .chunks_exact(32)
+            .map(|k| k.try_into().unwrap_or([0u8; 32]))
+            .collect();
+        pos += nkeys * 32 + 4 * mask.count_ones() as usize;
+        let headers = message.get(pos..pos + nix * 4).ok_or_else(bad)?;
+        pos += nix * 4;
+        for h in headers.chunks_exact(4) {
+            let (prog, na, nd) = (h[0] as usize, h[1] as usize, u16::from_le_bytes([h[2], h[3]]) as usize);
+            let accts = message.get(pos..pos + na).ok_or_else(bad)?;
+            pos += na;
+            let data = message.get(pos..pos + nd).ok_or_else(bad)?;
+            pos += nd;
+            ixs.push((keys.get(prog).ok_or_else(bad)?, accts, data));
+        }
+    } else {
+        let (nkeys, c) = read_compact_u16(message.get(pos..).ok_or_else(bad)?).ok_or_else(bad)?;
+        pos += c;
+        let keys_end = pos + nkeys as usize * 32;
+        keys = message
+            .get(pos..keys_end)
+            .ok_or_else(bad)?
+            .chunks_exact(32)
+            .map(|k| k.try_into().unwrap_or([0u8; 32]))
+            .collect();
+        pos = keys_end + 32; // recent blockhash
+        let (nix, c) = read_compact_u16(message.get(pos..).ok_or_else(bad)?).ok_or_else(bad)?;
+        pos += c;
+        for _ in 0..nix {
+            let prog = *message.get(pos).ok_or_else(bad)? as usize;
+            pos += 1;
+            let (na, c) = read_compact_u16(message.get(pos..).ok_or_else(bad)?).ok_or_else(bad)?;
+            pos += c;
+            let accts = message.get(pos..pos + na as usize).ok_or_else(bad)?;
+            pos += na as usize;
+            let (nd, c) = read_compact_u16(message.get(pos..).ok_or_else(bad)?).ok_or_else(bad)?;
+            pos += c;
+            let data = message.get(pos..pos + nd as usize).ok_or_else(bad)?;
+            pos += nd as usize;
+            ixs.push((keys.get(prog).ok_or_else(bad)?, accts, data));
+        }
+    }
 
     let system = [0u8; 32];
     let spl = program_id(SPL_TOKEN_PROGRAM_B58);
@@ -802,25 +849,6 @@ pub fn okx_check_solana_message(message: &[u8], user: &[u8; 32]) -> Result<()> {
     // loaded from a lookup table).
     let key = |accts: &[u8], i: usize| accts.get(i).and_then(|&k| keys.get(k as usize));
     let is_user = |k: Option<&[u8; 32]>| k == Some(user);
-
-    let (nix, c) = read_compact_u16(message.get(pos..).ok_or_else(bad)?).ok_or_else(bad)?;
-    pos += c;
-    // Each instruction: its program, account indexes and data.
-    type Ix<'a> = (&'a [u8; 32], &'a [u8], &'a [u8]);
-    let mut ixs: Vec<Ix> = Vec::new();
-    for _ in 0..nix {
-        let prog = *message.get(pos).ok_or_else(bad)? as usize;
-        pos += 1;
-        let (na, c) = read_compact_u16(message.get(pos..).ok_or_else(bad)?).ok_or_else(bad)?;
-        pos += c;
-        let accts = message.get(pos..pos + na as usize).ok_or_else(bad)?;
-        pos += na as usize;
-        let (nd, c) = read_compact_u16(message.get(pos..).ok_or_else(bad)?).ok_or_else(bad)?;
-        pos += c;
-        let data = message.get(pos..pos + nd as usize).ok_or_else(bad)?;
-        pos += nd as usize;
-        ixs.push((keys.get(prog).ok_or_else(bad)?, accts, data));
-    }
 
     // Whether `to`, the destination of the SOL transfer at instruction `at`,
     // is a temporary token account this message sets up for the user.

@@ -324,7 +324,7 @@ pub fn backfill_solana_signatures(env: &Env, address: &str, net: &Network, rpc: 
 /// row (Go `fetchAndBuildSolanaTx`): prefer an SPL transfer touching `owner`,
 /// else a system SOL transfer, else the net SOL balance delta ("other").
 fn fetch_and_build_solana_tx(rpc: &str, net: &crate::models::network::Network, owner: &str, signature: &str, block_time: Option<i64>) -> Result<Option<Transaction>> {
-    let parsed = crate::rpc::call(rpc, "getTransaction", json!([signature, { "encoding": "jsonParsed", "maxSupportedTransactionVersion": 0 }]))?;
+    let parsed = crate::rpc::call(rpc, "getTransaction", json!([signature, { "encoding": "jsonParsed", "maxSupportedTransactionVersion": 1 }]))?;
     if parsed.is_null() {
         return Ok(None);
     }

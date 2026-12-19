@@ -290,7 +290,10 @@ async fn solana_serialized(env: &Env, account: &Account, protocol: &str, params:
         if missing > 0 {
             return Err(ApiError::new(400, format!("the transaction still needs {missing} other signature(s): sign it with signTransaction and send it once complete")));
         }
-        let sent = crate::rpc::call_async(url, "sendTransaction", json!([raw_b58, { "encoding": "base58" }])).await.map_err(|e| ApiError::new(502, e.to_string()))?;
+        // base64: base58 is capped at 1232 bytes, under a v1 transaction's 4096.
+        use base64::Engine as _;
+        let raw_b64 = base64::engine::general_purpose::STANDARD.encode(&signed);
+        let sent = crate::rpc::call_async(url, "sendTransaction", json!([raw_b64, { "encoding": "base64" }])).await.map_err(|e| ApiError::new(502, e.to_string()))?;
         if let Some(id) = sent.as_str() {
             out["signature"] = json!(id);
         }

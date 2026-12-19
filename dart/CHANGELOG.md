@@ -1,5 +1,24 @@
 ## Unreleased
 
+- **Solana transaction v1 (SIMD-0385) is accepted everywhere a serialized
+  transaction is signed, checked or previewed.** v1 went live on mainnet in
+  September 2026: the version byte opens the transaction, signatures trail
+  the message, the compute budget sits in a header config instead of
+  ComputeBudget instructions, there are no address lookup tables, and a
+  transaction may be 4096 bytes. Until now a v1 transaction was refused as
+  "unsupported message version 1" by `signTransaction`, the OKX swap policy
+  check and the transaction preview, and history sync stopped on the first v1
+  transaction in an account's history.
+  - The OKX swap policy applies the same rules to v1 messages; versions after
+    1 are still refused.
+  - `Transaction` previews of a v1 transaction report `"version": 1` and a
+    new `transactionConfig` object (`priorityFeeLamports`,
+    `computeUnitLimit`, `loadedAccountsDataSizeLimit`, `heapSize`); it is
+    `null` for legacy and v0.
+  - Signed dapp transactions are now sent to the node as base64, since the
+    node caps base58 payloads at 1232 bytes.
+  - History sync asks the node for `maxSupportedTransactionVersion` 1.
+
 - **Fix OKX Solana swaps still refused over the router's temporary wSOL
   account.** 0.5.20 accepted the router's per-wallet wSOL address only when
   set up through `create_token_account_with_seed`. OKX routes for SOL to and

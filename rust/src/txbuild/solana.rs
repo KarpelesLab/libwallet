@@ -143,9 +143,9 @@ pub(crate) fn compile(spec: &MessageSpec) -> Result<Compiled, String> {
         Message::compile(&lowered.fee_payer, &lowered.instructions, &lowered.blockhash)?
     };
     let tx = Transaction::from_message(msg);
-    if tx.size() > message::MAX_TX_SIZE {
+    if tx.size() > tx.max_size() {
         let hint = if lowered.v0 { "" } else { "; a v0 message with address lookup tables is smaller" };
-        return Err(format!("transaction too large: {} bytes (at most {}){hint}", tx.size(), message::MAX_TX_SIZE));
+        return Err(format!("transaction too large: {} bytes (at most {}){hint}", tx.size(), tx.max_size()));
     }
     Ok(Compiled { tx, warnings, tables: lowered.tables })
 }
@@ -230,8 +230,8 @@ pub(crate) fn output(tx: &Transaction, signed: &sign::Signed, mut warnings: Vec<
     if let Some(w) = preview["warnings"].as_array() {
         warnings.extend(w.iter().filter_map(|w| w.as_str().map(String::from)));
     }
-    if tx.size() > message::MAX_TX_SIZE {
-        warnings.push(format!("transaction too large: {} bytes (at most {})", tx.size(), message::MAX_TX_SIZE));
+    if tx.size() > tx.max_size() {
+        warnings.push(format!("transaction too large: {} bytes (at most {})", tx.size(), tx.max_size()));
     }
     let missing = preview["missingSigners"].clone();
     let complete = missing.as_array().is_some_and(|m| m.is_empty());

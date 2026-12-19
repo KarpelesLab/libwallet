@@ -1167,7 +1167,10 @@ async fn solana_send_async(env: &Env, account: &crate::models::account::Account,
     if solana_serialized_input(tx)?.is_some() {
         let signed = sign_tx_solana(env, account, params)?;
         let tx_b58 = signed["raw"].as_str().ok_or_else(|| ApiError::new(500, "no raw tx"))?;
-        let signature = crate::rpc::call_async(url, "sendTransaction", serde_json::json!([tx_b58, {"encoding":"base58"}]))
+        // Sent as base64: base58 is capped at 1232 bytes, under a v1
+        // transaction's 4096.
+        let tx_b64 = signed["transaction"].as_str().ok_or_else(|| ApiError::new(500, "no raw tx"))?;
+        let signature = crate::rpc::call_async(url, "sendTransaction", serde_json::json!([tx_b64, {"encoding":"base64"}]))
             .await
             .map_err(ApiError::internal)?;
         return Ok(serde_json::json!({ "signature": signature, "raw": tx_b58, "transaction": signed["transaction"] }));

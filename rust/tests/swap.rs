@@ -737,6 +737,69 @@ fn okx_solana_message_check_refuses_authority_grabs() {
 /// instruction 3; 0.5.20 refused both with `solana.sol_transfer_foreign`.
 /// Both simulated successfully on mainnet (`simulateTransaction`,
 /// `replaceRecentBlockhash`) at the time; see `examples/okx_solana_check.rs`.
+/// A v1 message (SIMD-0385) over `keys`: one signer, config with a priority
+/// fee and a compute-unit limit, then `ixs` as (program index, accounts, data).
+fn sol_msg_v1(keys: &[[u8; 32]], ixs: &[(u8, Vec<u8>, Vec<u8>)]) -> Vec<u8> {
+    let mut m = vec![0x81, 1, 0, (keys.len() - 1) as u8];
+    m.extend_from_slice(&0b111u32.to_le_bytes());
+    m.extend_from_slice(&[7u8; 32]);
+    m.push(ixs.len() as u8);
+    m.push(keys.len() as u8);
+    for k in keys {
+        m.extend_from_slice(k);
+    }
+    m.extend_from_slice(&5_000u64.to_le_bytes());
+    m.extend_from_slice(&200_000u32.to_le_bytes());
+    for (p, a, d) in ixs {
+        m.push(*p);
+        m.push(a.len() as u8);
+        m.extend_from_slice(&(d.len() as u16).to_le_bytes());
+    }
+    for (_, a, d) in ixs {
+        m.extend_from_slice(a);
+        m.extend_from_slice(d);
+    }
+    m
+}
+
+#[test]
+fn okx_solana_message_check_reads_v1_messages() {
+    use libwallet::solana_spl::{program_id, SPL_TOKEN_PROGRAM_B58, TOKEN_2022_PROGRAM_B58};
+    let user = [3u8; 32];
+    let other = [9u8; 32];
+    let ata = wsol_ata(&user);
+    let spl = program_id(SPL_TOKEN_PROGRAM_B58);
+    let t22 = program_id(TOKEN_2022_PROGRAM_B58);
+    let router = [42u8; 32];
+    // keys: 0 user, 1 wSOL ATA, 2 other, 3 system, 4 spl, 5 token-2022, 6 router
+    let keys = [user, ata, other, [0u8; 32], spl, t22, router];
+    let transfer = |to: u8| {
+        let mut d = 2u32.to_le_bytes().to_vec();
+        d.extend_from_slice(&500u64.to_le_bytes());
+        (3u8, vec![0, to], d)
+    };
+    let check = |ixs: &[(u8, Vec<u8>, Vec<u8>)]| swap::okx_check_solana_message(&sol_msg_v1(&keys, ixs), &user);
+    // The swap plumbing, as in the legacy test: wrap, SyncNative, router, close.
+    check(&[transfer(1), (4, vec![1], vec![17]), (6, vec![0, 1], vec![1, 2, 3]), (4, vec![1, 0, 0], vec![9])]).unwrap();
+    // The same rules apply: SOL to a stranger is refused, naming the
+    // instruction by its v1 position.
+    let err = check(&[(4, vec![1], vec![17]), transfer(2)]).unwrap_err().to_string();
+    assert!(err.contains("not its own") && err.contains("instruction 1 of 2"), "{err}");
+    // A token account initialized for someone else, read through the v1
+    // instruction headers.
+    let err = check(&[(4, vec![1, 1, 2, 3], vec![1])]).unwrap_err().to_string();
+    assert!(err.contains("owner other than the wallet"), "{err}");
+    // Truncated: the headers promise more payload than there is.
+    let mut short = sol_msg_v1(&keys, &[transfer(1)]);
+    short.truncate(short.len() - 1);
+    assert!(swap::okx_check_solana_message(&short, &user).is_err());
+    // Versions after 1 are refused outright.
+    let mut v2 = sol_msg_v1(&keys, &[transfer(1)]);
+    v2[0] = 0x82;
+    let err = swap::okx_check_solana_message(&v2, &user).unwrap_err().to_string();
+    assert!(err.contains("unsupported transaction version 2"), "{err}");
+}
+
 #[test]
 fn okx_solana_message_check_accepts_real_pumpswap_routes() {
     let cases: [(&str, &str); 2] = [

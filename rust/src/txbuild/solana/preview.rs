@@ -331,6 +331,14 @@ pub(crate) fn preview_with(tx: &Transaction, tables: &[TableContents]) -> Value 
     }
     json!({
         "version": match m.version { None => json!("legacy"), Some(v) => json!(v) },
+        // v1 only: the compute budget the header carries in place of
+        // ComputeBudget instructions.
+        "transactionConfig": m.config.map(|c| json!({
+            "priorityFeeLamports": c.priority_fee_lamports,
+            "computeUnitLimit": c.compute_unit_limit,
+            "loadedAccountsDataSizeLimit": c.loaded_accounts_data_size_limit,
+            "heapSize": c.heap_size,
+        })),
         "feePayer": b58(m.fee_payer()),
         "recentBlockhash": b58(&m.recent_blockhash),
         "durableNonce": durable,

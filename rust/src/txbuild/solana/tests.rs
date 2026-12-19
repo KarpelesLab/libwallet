@@ -894,3 +894,47 @@ async fn prepare_fetches_lookup_tables() {
     .unwrap();
     assert!(online::prepare(&rpc, &mut legacy).await.unwrap_err().contains("need version"));
 }
+
+/// A mainnet v1 transaction (signature 46N3Ck3a…, slot 483413336), see
+/// `solana.rs` tests: `[message][2 signatures]`, 29 keys, 3 instructions,
+/// config mask 15 (priority fee, compute-unit limit, loaded-data limit).
+#[test]
+fn v1_transaction_parses_and_round_trips() {
+    use base64::Engine;
+    let raw = base64::engine::general_purpose::STANDARD.decode(include_str!("../../../tests/data/solana_v1_tx.b64").trim()).unwrap();
+    let tx = message::Transaction::parse(&raw).unwrap();
+    assert_eq!(tx.signatures.len(), 2);
+    assert_eq!(tx.message_bytes.len(), 1182);
+    let m = &tx.message;
+    assert_eq!(m.version, Some(1));
+    assert_eq!((m.header.num_required_signatures, m.header.num_readonly_signed, m.header.num_readonly_unsigned), (2, 1, 14));
+    assert_eq!(m.account_keys.len(), 29);
+    assert_eq!(m.instructions.len(), 3);
+    assert!(m.lookups.is_empty());
+    let c = m.config.unwrap();
+    assert!(c.priority_fee_lamports.is_some() && c.compute_unit_limit.is_some() && c.loaded_accounts_data_size_limit.is_some());
+    assert_eq!(c.heap_size, None);
+    // Byte-exact both ways, and the signed bytes are the message.
+    assert_eq!(m.serialize(), tx.message_bytes);
+    assert_eq!(tx.serialize(), raw);
+    assert_eq!(tx.max_size(), message::MAX_TX_SIZE_V1);
+    assert!(crate::tss::ed25519_verify(&m.account_keys[0], &tx.message_bytes, &tx.signatures[0]));
+    assert_eq!(message::Transaction::parse_any(&tx.message_bytes).unwrap().signatures, vec![[0u8; 64]; 2]);
+    // A compute-budget-free message of our own survives the v1 codec too.
+    let mut own = m.clone();
+    own.config = Some(message::TxConfig { heap_size: Some(64 * 1024), ..Default::default() });
+    assert_eq!(message::Message::parse(&own.serialize()).unwrap(), own);
+    // Malformed configs are refused: a lone priority-fee bit, unknown bits,
+    // an odd heap size.
+    let mut bad = tx.message_bytes.clone();
+    bad[4] = 0b1101;
+    assert!(message::Message::parse(&bad).unwrap_err().contains("both mask bits"));
+    bad[4] = 0b10_1111;
+    assert!(message::Message::parse(&bad).unwrap_err().contains("unknown transaction config bits"));
+    own.config = Some(message::TxConfig { heap_size: Some(64 * 1024 + 1), ..Default::default() });
+    assert!(message::Message::parse(&own.serialize()).unwrap_err().contains("heap size"));
+    // Trailing bytes are not a transaction.
+    let mut long = raw.clone();
+    long.push(0);
+    assert!(message::Transaction::parse(&long).is_err());
+}

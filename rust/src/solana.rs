@@ -44,38 +44,67 @@ pub fn read_compact_u16(bytes: &[u8]) -> Option<(u16, usize)> {
     }
 }
 
-/// If `pubkey` appears in a serialized Solana message's account-keys within the
-/// required-signers range, return its slot (Go `solanaFindSignerSlot`). A
-/// versioned message's leading version byte is skipped.
-pub fn find_signer_slot(msg: &[u8], pubkey: &[u8; 32]) -> Option<usize> {
-    if msg.is_empty() {
-        return None;
-    }
-    let mut pos = if msg[0] & 0x80 != 0 { 1 } else { 0 };
-    if msg.len() < pos + 3 {
-        return None;
-    }
-    let num_required_signatures = msg[pos] as usize;
-    pos += 3; // numRequiredSignatures, numReadonlySigned, numReadonlyUnsigned
+/// The version byte opening a v1 transaction and its message (SIMD-0385).
+/// A v1 transaction is `[message][signatures]`, so unlike v0's `0x80`, which
+/// opens the message after the signatures, this byte is also the first byte
+/// of the transaction.
+pub const V1_VERSION_BYTE: u8 = 0x81;
 
-    let (num_keys, consumed) = read_compact_u16(&msg[pos..])?;
-    pos += consumed;
-    let num_keys = num_keys as usize;
-    if pos + num_keys * 32 > msg.len() {
-        return None;
-    }
-    for i in 0..num_keys {
-        let start = pos + i * 32;
-        if &msg[start..start + 32] == pubkey.as_slice() {
-            return if i < num_required_signatures { Some(i) } else { None };
-        }
-    }
-    None
+/// Whether `bytes` open a v1 message, or a v1 transaction (same prefix).
+pub fn is_v1(bytes: &[u8]) -> bool {
+    bytes.first() == Some(&V1_VERSION_BYTE)
+}
+
+/// A message's version: `None` for legacy, `Some(v)` for a versioned message
+/// (first byte `0x80 | v`).
+pub fn message_version(msg: &[u8]) -> Option<u8> {
+    msg.first().filter(|b| *b & 0x80 != 0).map(|b| b & 0x7f)
+}
+
+/// Offset of a message's 3-byte header: after the version byte of a versioned
+/// message, 0 for legacy.
+fn header_offset(msg: &[u8]) -> Option<usize> {
+    Some(if *msg.first()? & 0x80 != 0 { 1 } else { 0 })
+}
+
+/// A message's required-signer count and static account keys (32 bytes
+/// each). Legacy / v0: `[header][compact-u16 n][n keys]`. v1: `[0x81][header]
+/// [config mask u32][lifetime 32][num instructions u8][num keys u8][keys]`.
+pub fn message_signers_and_keys(msg: &[u8]) -> Option<(usize, &[u8])> {
+    let h = header_offset(msg)?;
+    let num_required_signatures = *msg.get(h)? as usize;
+    let (num_keys, keys_start) = if is_v1(msg) {
+        (*msg.get(41)? as usize, 42)
+    } else {
+        let (n, c) = read_compact_u16(msg.get(h + 3..)?)?;
+        (n as usize, h + 3 + c)
+    };
+    let keys = msg.get(keys_start..keys_start + num_keys * 32)?;
+    Some((num_required_signatures, keys))
+}
+
+/// If `pubkey` appears in a serialized Solana message's account-keys within the
+/// required-signers range, return its slot (Go `solanaFindSignerSlot`). Legacy,
+/// v0 and v1 messages.
+pub fn find_signer_slot(msg: &[u8], pubkey: &[u8; 32]) -> Option<usize> {
+    let (num_required_signatures, keys) = message_signers_and_keys(msg)?;
+    keys.chunks_exact(32).position(|k| k == pubkey).filter(|&i| i < num_required_signatures)
+}
+
+/// Where a v1 transaction's message ends and its signatures start: the
+/// header's required signers, 64 bytes each, trail the message.
+fn v1_message_end(tx: &[u8]) -> Option<usize> {
+    let end = tx.len().checked_sub(*tx.get(1)? as usize * 64)?;
+    // At least the fixed prefix through the key count.
+    (end >= 42).then_some(end)
 }
 
 /// Strip the signature array from a full serialized transaction, returning the
 /// message bytes (Go `solanaExtractMessage`).
 pub fn extract_message(tx: &[u8]) -> Option<&[u8]> {
+    if is_v1(tx) {
+        return v1_message_end(tx).map(|end| &tx[..end]);
+    }
     let (num_sigs, consumed) = read_compact_u16(tx)?;
     let sig_end = consumed + num_sigs as usize * 64;
     if sig_end > tx.len() {
@@ -101,10 +130,15 @@ pub fn payload_is_signable_tx(payload: &[u8], pubkey: &[u8; 32]) -> bool {
     false
 }
 
-/// The signature layout of a serialized transaction: `(first_signature_offset,
-/// message_start)`. The message (what each signer signs) is `tx[message_start..]`
-/// and signature slot 0 lives at `[first_signature_offset .. +64]`.
+/// The signature range of a serialized transaction, `(start, end)`, with at
+/// least one signature. Legacy / v0 `[compact-u16 n][n × 64][message]` carry
+/// it first; v1 `[message][n × 64]` last, `n` being the header's required
+/// signers. The message is the rest: [`tx_message`].
 pub fn tx_sig_layout(raw_tx: &[u8]) -> Option<(usize, usize)> {
+    if is_v1(raw_tx) {
+        let start = v1_message_end(raw_tx)?;
+        return (start < raw_tx.len()).then_some((start, raw_tx.len()));
+    }
     let (num_sigs, consumed) = read_compact_u16(raw_tx)?;
     if num_sigs < 1 {
         return None;
@@ -116,9 +150,12 @@ pub fn tx_sig_layout(raw_tx: &[u8]) -> Option<(usize, usize)> {
     Some((consumed, sigs_end))
 }
 
-/// The message bytes of a serialized transaction (what the fee-payer signs).
+/// The message bytes of a serialized transaction: what every signer signs. For
+/// v1 that includes the version byte (the whole transaction before the
+/// signatures).
 pub fn tx_message(raw_tx: &[u8]) -> Option<&[u8]> {
-    tx_sig_layout(raw_tx).map(|(_, start)| &raw_tx[start..])
+    let (start, end) = tx_sig_layout(raw_tx)?;
+    Some(if is_v1(raw_tx) { &raw_tx[..start] } else { &raw_tx[end..] })
 }
 
 /// Splice a 64-byte signature into slot 0 of a serialized transaction (Go
@@ -140,16 +177,15 @@ pub fn splice_signature_at(raw_tx: &[u8], slot: usize, sig: &[u8; 64]) -> Option
     Some(out)
 }
 
-/// The signature slot `pubkey` fills in a serialized (legacy or v0)
-/// transaction, checking the signature array is sized to the message header's
-/// `numRequiredSignatures` — otherwise a slot index would point at the wrong
-/// signer. Signers are always static account keys, so v0 address-lookup
-/// tables never matter here.
+/// The signature slot `pubkey` fills in a serialized transaction, checking the
+/// signature array is sized to the message header's `numRequiredSignatures` —
+/// otherwise a slot index would point at the wrong signer. Signers are always
+/// static account keys, so v0 address-lookup tables never matter here.
 pub fn tx_signer_slot(raw_tx: &[u8], pubkey: &[u8; 32]) -> Option<usize> {
-    let (num_sigs, _) = read_compact_u16(raw_tx)?;
+    let (start, end) = tx_sig_layout(raw_tx)?;
     let msg = tx_message(raw_tx)?;
-    let header = if *msg.first()? & 0x80 != 0 { 1 } else { 0 };
-    if *msg.get(header)? as usize != num_sigs as usize {
+    let (required, _) = message_signers_and_keys(msg)?;
+    if required * 64 != end - start {
         return None;
     }
     find_signer_slot(msg, pubkey)
@@ -288,7 +324,17 @@ pub fn pubkey_from_b64url(b64: &str) -> Option<[u8; 32]> {
 }
 
 /// Assemble a signed wire transaction: `[shortvec(1)][signature(64)][message]`.
+/// A v1 message instead gets its signatures appended: `signature` in slot 0,
+/// the header's other required slots left empty.
 pub fn assemble_tx(message: &[u8], signature: &[u8]) -> Vec<u8> {
+    if is_v1(message) {
+        let required = message.get(1).copied().unwrap_or(1).max(1) as usize;
+        let mut tx = Vec::with_capacity(message.len() + required * 64);
+        tx.extend_from_slice(message);
+        tx.extend_from_slice(signature);
+        tx.resize(message.len() + required * 64, 0);
+        return tx;
+    }
     let mut tx = Vec::with_capacity(1 + 64 + message.len());
     shortvec(1, &mut tx);
     tx.extend_from_slice(signature);
@@ -455,6 +501,62 @@ mod tests {
         let data_start = m.len() - 12;
         assert_eq!(&m[data_start..data_start + 4], &[2, 0, 0, 0]);
         assert_eq!(&m[data_start + 4..], &1_000_000u64.to_le_bytes());
+    }
+
+    /// A mainnet v1 transaction (signature 46N3Ck3aSUseARjxAY3kJKva9B7b1niqGhCe
+    /// 642P1cZT7FGSEhVAbtpHT8W1iZzgDcDqUbp4aUPBeG6epiHP1yqf, slot 483413336):
+    /// 1310 bytes, 2 signers, 29 keys, 3 instructions, config mask 15.
+    fn v1_fixture() -> Vec<u8> {
+        use base64::Engine as _;
+        base64::engine::general_purpose::STANDARD.decode(include_str!("../tests/data/solana_v1_tx.b64").trim()).unwrap()
+    }
+
+    #[test]
+    fn v1_transaction_layout_and_signed_bytes() {
+        let tx = v1_fixture();
+        assert_eq!(tx.len(), 1310);
+        assert!(is_v1(&tx));
+        assert_eq!(message_version(&tx), Some(1));
+        assert_eq!(tx_sig_layout(&tx), Some((1182, 1310)));
+        let msg = tx_message(&tx).unwrap();
+        assert_eq!(msg.len(), 1182);
+        assert_eq!(extract_message(&tx), Some(msg));
+        let (required, keys) = message_signers_and_keys(msg).unwrap();
+        assert_eq!((required, keys.len()), (2, 29 * 32));
+        for i in 0..2 {
+            let pk: [u8; 32] = keys[i * 32..][..32].try_into().unwrap();
+            let sig: [u8; 64] = tx[1182 + i * 64..][..64].try_into().unwrap();
+            // Each signature covers the whole message, version byte included.
+            assert!(crate::tss::ed25519_verify(&pk, msg, &sig));
+            assert!(!crate::tss::ed25519_verify(&pk, &msg[1..], &sig));
+            assert_eq!(find_signer_slot(msg, &pk), Some(i));
+            assert_eq!(tx_signer_slot(&tx, &pk), Some(i));
+            assert!(payload_is_signable_tx(&tx, &pk));
+            assert!(payload_is_signable_tx(msg, &pk));
+        }
+        let third: [u8; 32] = keys[64..96].try_into().unwrap();
+        assert_eq!(find_signer_slot(msg, &third), None);
+        assert!(!payload_is_signable_tx(&tx, &third));
+        // Splicing touches exactly the requested slot.
+        let spliced = splice_signature_at(&tx, 1, &[9u8; 64]).unwrap();
+        assert_eq!(&spliced[..1246], &tx[..1246]);
+        assert_eq!(&spliced[1246..], &[9u8; 64]);
+        assert!(splice_signature_at(&tx, 2, &[9u8; 64]).is_none());
+        // Assembling from the message appends slot 0 and an empty slot 1.
+        let assembled = assemble_tx(msg, &[7u8; 64]);
+        assert_eq!(assembled.len(), 1310);
+        assert_eq!(&assembled[..1182], msg);
+        assert_eq!(&assembled[1182..1246], &[7u8; 64]);
+        assert!(assembled[1246..].iter().all(|b| *b == 0));
+        // Both encodings decode for a signer.
+        let pk0: [u8; 32] = keys[..32].try_into().unwrap();
+        use base64::Engine as _;
+        assert_eq!(decode_tx_for_signer(&base64::engine::general_purpose::STANDARD.encode(&tx), &pk0), Some(tx.clone()));
+        assert_eq!(decode_tx_for_signer(&bs58::encode(&tx).into_string(), &pk0), Some(tx.clone()));
+        // Too short for its own prefix or signatures.
+        assert!(tx_sig_layout(&[0x81, 2, 0, 0]).is_none());
+        assert!(tx_sig_layout(&tx[..169]).is_none()); // 2 signatures leave less than the fixed prefix
+        assert!(find_signer_slot(&tx[..60], &pk0).is_none());
     }
 
     #[test]
