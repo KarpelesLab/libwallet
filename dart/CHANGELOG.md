@@ -7,6 +7,10 @@
   address is `[wSOL mint, wallet, bump]`, and were refused with
   `solana.sol_transfer_foreign`. The check now re-derives and accepts that
   address too. SOL sent anywhere else is still refused.
+  - Verified against the live OKX transactions for both directions, which
+    also simulate successfully on mainnet. `cargo run --example
+    okx_solana_check` in `rust/` replays a reported transaction through the
+    check and `simulateTransaction` for future reports.
 
 ## 0.5.20
 

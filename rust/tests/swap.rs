@@ -730,6 +730,55 @@ fn okx_solana_message_check_refuses_authority_grabs() {
     assert!(swap::okx_check_solana_message(&[1, 0, 0, 5, 1], &user).is_err());
 }
 
+/// The two unsigned transactions OKX built on 2026-12-20 for SOL <-> ChiefPussy
+/// (DRtvTCzfiKGhCVREmBbZdN9sB8PHeq9KdRZ3VmFhpump) through PumpSwap, exactly as
+/// `Crypto/Okx:swap` returned them. Both fund the router's seedless
+/// `create_token_account(bump)` wSOL PDA at instruction 2 and set it up at
+/// instruction 3; 0.5.20 refused both with `solana.sol_transfer_foreign`.
+/// Both simulated successfully on mainnet (`simulateTransaction`,
+/// `replaceRecentBlockhash`) at the time; see `examples/okx_solana_check.rs`.
+#[test]
+fn okx_solana_message_check_accepts_real_pumpswap_routes() {
+    let cases: [(&str, &str); 2] = [
+        // 0.01 SOL -> ChiefPussy, wallet 3pheJRuDgCxk5nXSvwzTRRFTUM8KtmhnTqVEReX87itJ.
+        ("3pheJRuDgCxk5nXSvwzTRRFTUM8KtmhnTqVEReX87itJ", concat!(
+            "4cu4NL5UDmKUhpqGC2qqwfCkPQTDWhr2i1Mq6D3JdMpsxiM1dyxa7iARpU2ZJLdCT8zmvGcT6sjrYUJx34t9Ck6JUMXngsWF",
+            "dju1J7w7wBvZdX1np9Bqvx4pdEk2WUeFbsheNfwvDj922Axnb8SwTSGSMrtFjS1fGKnTCHCRNdkLSkSxFY2b4zX8S8bbmoMY",
+            "kxxsEhMtr4j9xGkQW3SVsDQCBYDe2RuPMuM2XKex1JCKuZyTn979WjFjaTEoTxvNVhwGa5FpC1CKkq71wW3s9inKnMTJLpbk",
+            "fwAZ167XSiUgumn5V7A9KTZvUwL1cFVQPnL6RcATDRdP7hE8pek3Rno6PHSDjVYShXYurWvAV2oBKujsjcFYcDt5ADsCBR8M",
+            "K4eDRoFxJ4Q5Q8d9PaVYbgwnn9YuV9WBiPRWE9r1JjyUAiyoUJr9btzbH1phks67UAkVpVbb7AJtHkga85Za4Q1FPxx8zYup",
+            "4yTSNuadcg4xkjCqb9hYoV5dcMQZ6yJ6peeYZS9aZgcX38PzE7fi5QWDisk9MMba3fyaK1LyfurNUSLw3AZTRTkqkZtGQZh7",
+            "KsFoWqwFEY8KDSawiJL4yxqaFu7jnCyCSjcPrrUH12R8zr1hjP8F9bJV8kFD7PJXQyXBDV4Pgbi57gRVFXCmJ3hWgSuCTjC3",
+            "EJ1s9t8dVj6pegoKYEiVNnu3QEJhFgjGVA7dDoc3VkGXQZbY9pThuv6kYd4CMY3HZ5KP5UuwcMAT8QvCXfeF9WPr83HQifWb",
+            "rdvS9sExnhebAPojRnDP7BP6Hq9R95faD8QC1et9faF3qwigtUFGabwVKHDvfF3Y6SkmZV4PLEee9E6pbABNGYDRvk4SL5q3",
+            "1byyjaVDYgPwctXbbs3Ze96eakPhe6Bwc5VRQw5uv1WmTU9vSp3aPsxQMW8scYRGXRgYZNSAhjAUj5JmNho2f2yakCwswuMR",
+            "N4miDotNuTMBSrU5VXu3NkUSc8QEqdKz7rgAYdZezcDBHnbj8MmNB1YgazbfaoAQrFFNcUsrPGqhzCdwgyq6jCRf87FamzXG",
+            "yuhCCEn6KNTXf4WJMbWkgkQgBo3cVNhSoNee1xhVKq4MGiK6NcK",
+        )),
+        // 3000 ChiefPussy -> SOL, wallet 7JQeyNK55fkUPUmEotupBFpiBGpgEQYLe8Ht1VdSfxcP.
+        ("7JQeyNK55fkUPUmEotupBFpiBGpgEQYLe8Ht1VdSfxcP", concat!(
+            "PMPnRwxfjsC4qVvTSeNXry5SbaDtD2d8aJ68WiF4A1RJGn3tzDoLLCi2bX72zonXoAQqSnfY8nqSb8Q4WiLXHDtEq6TtHxT5",
+            "dHwaFx9cGgGxaRp9jeu9EM1dESK8XvzkUPu41Rbroo3aZ8nBZAFj7ugheJ4tgC5a3L93X6CmEXeLDwa9iw5fUhDsi3pqEkob",
+            "RB6DVJREqnhXSjm6BWHoSBo8dqF8fKfcgNx7BVVZFawMY4MyeTB8qkt3qMC9hQCcoLYytfa5N6box5BwojuYxF1QBz4FsgwR",
+            "F2tX6tguTWbvu2uDPm2tbiXH6Sh37o2YSvGFkNgZBEsPnFau65QtY8LPJjNfiehfnRVaKCkRxpUeT7jdS3z4PMmjXhDGDNzP",
+            "zhpKec74KrRUA49cr9PJGp66TfHmyYtJuxSXacMauUhWb1yC7EFb5crb5KYPtyiso9xPqVdHmQCCrcQACLHz1Hv17sdPPw73",
+            "g8feKLp7mk6eMhweevJXyTEkAmKwFFBk1Lb87rR2h9PdDfCWuhkKDawTEcA4CeNNs2mVYbei6E9zd1M1Jxq5eSN6xCikLRXB",
+            "rD7WSArLUyjxWo3KsSvV4z665tQFAeHU22KmGosqFnJYA1VZ5VuqtCHt9D3gRNUvwaYmh7rTQnmXyLio84D5UcbFKQj7qx3T",
+            "RLy9pYDgmbgzkHurAJkGUs42Di95ZAVMCRnGBqi93gGQN1Kpb5cM9TQdTWPmq7ow7TcxvXQqquGHTfZynrRS9GxLgLr2Dbp3",
+            "5MPj2GE1TwZSwiUf4G9xeKSZcqePj8Jr6J34xxbWjMHKREvNheYJXPZYPJBLLpxtEoJQm7jC5QJGGCuxWSPiMMFvnchqznmy",
+            "6nLiU956hzvJmjqvaioaMngu8HknodVXUSLNZZaf8WAxrjpE58FuV1ZctaJVzTiZnTtyRmZokkrsqbtKwPXf5yyfJC4mPzco",
+            "thsJLwGJjWyA9WA513uAQYKq9qWUaoqg2VnBhPjbPc3Vk1HKiGWcz16cDAXFNF1d2UifefKZdJ29EsU5h",
+        )),
+    ];
+    for (wallet, tx) in cases {
+        let user: [u8; 32] = bs58::decode(wallet).into_vec().unwrap().try_into().unwrap();
+        let raw = bs58::decode(tx).into_vec().unwrap();
+        let (nsig, c) = libwallet::solana::read_compact_u16(&raw).unwrap();
+        let message = &raw[c + nsig as usize * 64..];
+        swap::okx_check_solana_message(message, &user).unwrap_or_else(|e| panic!("{wallet}: {e}"));
+    }
+}
+
 #[test]
 fn execute_solana_refuses_tx_draining_the_wallet() {
     use libwallet::models::{account, wallet};
