@@ -1,3 +1,13 @@
+## Unreleased
+
+- **Fix OKX Solana swaps still refused over the router's temporary wSOL
+  account.** 0.5.20 accepted the router's per-wallet wSOL address only when
+  set up through `create_token_account_with_seed`. OKX routes for SOL to and
+  from PumpSwap tokens use the plain `create_token_account(bump)` call, whose
+  address is `[wSOL mint, wallet, bump]`, and were refused with
+  `solana.sol_transfer_foreign`. The check now re-derives and accepts that
+  address too. SOL sent anywhere else is still refused.
+
 ## 0.5.20
 
 - **Fix restored wallets stuck behind the password policy.** A wallet

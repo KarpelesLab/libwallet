@@ -694,7 +694,31 @@ fn okx_solana_message_check_refuses_authority_grabs() {
     // Without the call's discriminator the instruction says nothing.
     let mut wrong = create(bump, &seed);
     wrong.2[0] ^= 1;
-    assert!(with_dest(pda, &[fund, wrong]).is_err());
+    assert!(with_dest(pda, &[fund.clone(), wrong]).is_err());
+
+    // The seedless create_token_account(bump): PDA [wSOL mint, user, bump].
+    // OKX funds it before the call that sets it up (seen on SOL <-> PumpSwap
+    // tokens in both directions).
+    let plain_pda_of = |owner: &[u8; 32]| {
+        (0u8..=255)
+            .rev()
+            .find_map(|b| libwallet::solana_spl::create_program_address(&[&wsol, owner, &[b]], &router).map(|a| (b, a)))
+            .unwrap()
+    };
+    let (pbump, ppda) = plain_pda_of(&user);
+    let create_plain = |bump: u8| (6u8, vec![0, 0, 2, 1, 4, 3], vec![147u8, 241, 123, 100, 244, 132, 174, 118, bump]);
+    with_dest(ppda, &[fund.clone(), create_plain(pbump), (4, vec![2], vec![17]), (6, vec![0, 2], vec![1, 2, 3]), (4, vec![2, 0, 0], vec![9])]).unwrap();
+    with_dest(ppda, &[create_plain(pbump), fund.clone()]).unwrap();
+    let (obump, opda) = plain_pda_of(&other);
+    assert!(with_dest(opda, &[fund.clone(), create_plain(obump)]).is_err());
+    assert!(with_dest(other, &[fund.clone(), create_plain(pbump)]).is_err());
+    // The two calls don't vouch for each other's address.
+    assert!(with_dest(ppda, &[fund.clone(), create(bump, &seed)]).is_err());
+    assert!(with_dest(pda, &[fund.clone(), create_plain(pbump)]).is_err());
+    // A bump byte alone, with the with-seed discriminator, is not a call.
+    let mut short = create(bump, &seed);
+    short.2.truncate(9);
+    assert!(with_dest(ppda, &[fund, short]).is_err());
 
     // v0: a transfer whose destination comes from a lookup table can't be
     // shown to be the user's own, so it is refused.

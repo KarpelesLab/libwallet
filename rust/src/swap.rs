@@ -750,10 +750,12 @@ pub fn decode_solana_tx_data(s: &str, signer: &[u8; 32]) -> Result<Vec<u8>> {
 ///   token owner (the `CreateAccountWithSeed` + `InitializeAccount` wrap),
 ///   and no `CloseAccount` on it sits between that and the transfer;
 /// - it is the router's own per-wallet wSOL account: a top-level
-///   `create_token_account_with_seed(bump, seed)` call to some program whose
-///   PDA for `[wSOL mint, user, seed LE, bump]` is exactly that account. The
+///   `create_token_account(bump)` or `create_token_account_with_seed(bump,
+///   seed)` call to some program whose PDA for `[wSOL mint, user, bump]`
+///   resp. `[wSOL mint, user, seed LE, bump]` is exactly that account. The
 ///   router allocates and initializes it for the user inside that call and
-///   leaves the funding to a plain `Transfer`. The address is re-derived
+///   leaves the funding to a plain `Transfer`, which may come before the
+///   call in the same message. The address is re-derived
 ///   here, never taken from the instruction's account list, so a destination
 ///   that merely sits next to such a call is still refused. The program is
 ///   not pinned (see below): it already runs with the user's signature.
@@ -842,13 +844,18 @@ pub fn okx_check_solana_message(message: &[u8], user: &[u8; 32]) -> Result<()> {
                 };
                 i < at && owner_is_user && key(accts, 0) == Some(to)
             } else {
-                // The router's per-wallet wSOL PDA: [disc, bump u8, seed u32 LE].
-                data.len() == 13
-                    && data[..8] == OKX_CREATE_TOKEN_ACCOUNT_WITH_SEED
-                    && crate::solana_spl::create_program_address(
-                        &[&wsol_mint, user, &data[9..13], &data[8..9]],
-                        program,
-                    ) == Some(*to)
+                // The router's per-wallet wSOL PDA, from either of its two
+                // calls: create_token_account [disc, bump u8] derives
+                // [wSOL mint, user, bump]; create_token_account_with_seed
+                // [disc, bump u8, seed u32 LE] derives [wSOL mint, user, seed, bump].
+                let seeds: Option<Vec<&[u8]>> = match data.len() {
+                    9 if data[..8] == OKX_CREATE_TOKEN_ACCOUNT => Some(vec![&wsol_mint, user, &data[8..9]]),
+                    13 if data[..8] == OKX_CREATE_TOKEN_ACCOUNT_WITH_SEED => {
+                        Some(vec![&wsol_mint, user, &data[9..13], &data[8..9]])
+                    }
+                    _ => None,
+                };
+                seeds.is_some_and(|s| crate::solana_spl::create_program_address(&s, program) == Some(*to))
             }
         })
     };
@@ -1019,6 +1026,10 @@ pub fn okx_check_solana_message(message: &[u8], user: &[u8; 32]) -> Result<()> {
     }
     Ok(())
 }
+
+/// Anchor discriminator of the OKX Solana router's
+/// `create_token_account(bump: u8)`: `sha256("global:create_token_account")[..8]`.
+const OKX_CREATE_TOKEN_ACCOUNT: [u8; 8] = [147, 241, 123, 100, 244, 132, 174, 118];
 
 /// Anchor discriminator of the OKX Solana router's
 /// `create_token_account_with_seed(bump: u8, seed: u32)`:
