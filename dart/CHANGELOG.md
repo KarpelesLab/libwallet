@@ -1,4 +1,4 @@
-## Unreleased
+## 0.5.21
 
 - **Solana transaction v1 (SIMD-0385) is accepted everywhere a serialized
   transaction is signed, checked or previewed.** v1 went live on mainnet in
